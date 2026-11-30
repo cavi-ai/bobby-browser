@@ -56,7 +56,7 @@ async-trait = "0.1"
 agent-client-protocol = "5"
 axum = "0.8"
 base64 = "0.23"
-jiff = { version = "0.2.35", features = ["serde"] }
+jiff = { version = "1.0.3", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 chromiumoxide = { package = "bobby-chromiumoxide", version = "0.9.1", path = "vendor/chromiumoxide" }
 futures = "0.3"
