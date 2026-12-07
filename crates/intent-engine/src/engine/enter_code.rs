@@ -49,11 +49,11 @@ pub(super) fn target_spec(target: &FormControlTarget) -> TargetSpec {
     dom_engine::control_target_spec(target)
 }
 
-/// `text` with every occurrence of `code` masked. Codes shorter than four
-/// characters are too short to mask without mangling the text.
+/// Short codes can occur throughout unrelated text. Withhold the whole
+/// message when it includes a short code.
 fn mask(text: &str, code: &str) -> String {
-    if code.chars().count() < 4 {
-        return text.to_owned();
+    if code.chars().count() < 4 && text.contains(code) {
+        return "[redacted]".into();
     }
     text.replace(code, "[redacted]")
 }
@@ -61,6 +61,12 @@ fn mask(text: &str, code: &str) -> String {
 /// `evidence` with `code` masked out of every string it carries. An item that
 /// cannot be re-read after masking is dropped rather than risk the code.
 fn mask_evidence(evidence: Vec<Evidence>, code: &str) -> Vec<Evidence> {
+    // Replacing a short code throughout serialized evidence can corrupt
+    // discriminants and identifiers. The caller adds its own execution
+    // record after projecting the worker and page evidence.
+    if code.chars().count() < 4 {
+        return Vec::new();
+    }
     fn walk(value: &mut serde_json::Value, code: &str) {
         match value {
             serde_json::Value::String(text) => *text = mask(text, code),
@@ -118,7 +124,8 @@ impl Run<'_> {
     ) -> IntentOutcome {
         let mut all = self.resolutions.clone();
         all.append(&mut evidence);
-        all.push(intent_evidence(execution_record(
+        let mut projected = mask_evidence(all, &self.code);
+        projected.push(intent_evidence(execution_record(
             KIND,
             Some("enter the one-time code".into()),
             self.summary.clone(),
@@ -131,7 +138,7 @@ impl Run<'_> {
                 message: mask(&error.message, &self.code),
                 ..error
             },
-            evidence: mask_evidence(all, &self.code),
+            evidence: projected,
         }
     }
 
@@ -146,7 +153,7 @@ impl Run<'_> {
 
     async fn locate(&mut self, target: &FormControlTarget) -> Result<LocatedTarget, IntentOutcome> {
         let spec = target_spec(target);
-        let located = locate(
+        let located = match locate(
             self.page_id,
             self.browser,
             // The code never leaves for a vision provider.
@@ -159,7 +166,14 @@ impl Run<'_> {
                 mode: LocateMode::Standard,
             },
         )
-        .await?;
+        .await
+        {
+            Ok(located) => located,
+            Err(IntentOutcome::Failed { error, evidence }) => {
+                return Err(self.failed(error, evidence, "targetFailed"));
+            }
+            Err(outcome) => return Err(outcome),
+        };
         self.resolutions.push(Evidence::Resolution {
             target: Box::new(spec),
             fingerprint: Box::new(fingerprint(self.page_id, &located.candidate)),
@@ -629,6 +643,7 @@ pub(super) async fn execute_enter_code(
         }
     }
 
+    let mut evidence = mask_evidence(evidence, &code);
     evidence.push(intent_evidence(execution_record(
         KIND,
         Some("enter the one-time code".into()),
@@ -637,9 +652,7 @@ pub(super) async fn execute_enter_code(
         wait_elapsed_ms,
         verification,
     )));
-    IntentOutcome::Completed {
-        evidence: mask_evidence(evidence, &code),
-    }
+    IntentOutcome::Completed { evidence }
 }
 
 impl Run<'_> {
@@ -701,5 +714,36 @@ impl Run<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_codes_are_not_echoed_in_messages_or_evidence() {
+        for code in ["Q", "QZ", "QZX", "Ω"] {
+            let message = format!("worker echoed <{code}>");
+            assert!(!mask(&message, code).contains(&format!("<{code}>")));
+            let evidence = vec![Evidence::Configuration {
+                name: "workerMessage".into(),
+                value: message,
+            }];
+            assert!(mask_evidence(evidence, code).is_empty());
+        }
+    }
+
+    #[test]
+    fn longer_codes_are_masked_without_hiding_other_evidence() {
+        let evidence = vec![Evidence::Configuration {
+            name: "workerMessage".into(),
+            value: "worker echoed <QZXE>".into(),
+        }];
+        assert!(matches!(
+            mask_evidence(evidence, "QZXE").as_slice(),
+            [Evidence::Configuration { name, value }]
+                 if name == "workerMessage" && value == "worker echoed <[redacted]>"
+        ));
     }
 }

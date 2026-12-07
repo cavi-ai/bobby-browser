@@ -59,7 +59,10 @@ def tree_hashes(root: Path) -> dict[str, str]:
     }
 
 
-def run_installer(repo_root: Path, asset_os: str, archive: Path, version: str, root: Path) -> None:
+def run_installer(
+    repo_root: Path, asset_os: str, archive: Path, version: str, root: Path,
+    *, check: bool = True, path_prefix: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     env = os.environ.copy()
     env.update(
         {
@@ -69,6 +72,8 @@ def run_installer(repo_root: Path, asset_os: str, archive: Path, version: str, r
             "BOBBY_SHARE_DIR": str(root / "share" / "bobby-browser"),
         }
     )
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
     if asset_os == "windows":
         command = [
             "powershell.exe",
@@ -81,7 +86,7 @@ def run_installer(repo_root: Path, asset_os: str, archive: Path, version: str, r
         ]
     else:
         command = ["bash", str(repo_root / "scripts" / "install.sh")]
-    subprocess.run(command, env=env, check=True)
+    return subprocess.run(command, env=env, check=check)
 
 
 def verify_install(stage: Path, asset_os: str, version: str, root: Path) -> None:
@@ -163,7 +168,47 @@ def main() -> None:
         if operator_file.read_text(encoding="utf-8") != "old":
             raise RuntimeError("upgrade changed an operator-owned file")
 
-    print(f"certified {archive.name}: clean install and upgrade")
+        blocked = root / "blocked"
+        (blocked / "bin").mkdir(parents=True)
+        for name in ("bobby", "mcp-gateway", "acp-gateway"):
+            (blocked / "bin" / f"{name}{binary_suffix}").write_bytes(b"previous release")
+        blocked_share = blocked / "share" / "bobby-browser"
+        blocked_share.parent.mkdir()
+        blocked_share.write_bytes(b"operator-owned file")
+        before = tree_hashes(blocked)
+        failed = run_installer(repo_root, args.asset_os, archive, args.version, blocked, check=False)
+        if failed.returncode == 0 or tree_hashes(blocked) != before:
+            raise RuntimeError("failed upgrade did not preserve the previous installation")
+
+        if args.asset_os != "windows":
+            rollback = root / "rollback"
+            previous = [rollback / "bin" / name for name in ("bobby", "mcp-gateway", "acp-gateway")]
+            previous.extend(
+                rollback / "share" / "bobby-browser" / component / "previous"
+                for component in ("scripts/vision-mlx", "firefox-companion")
+            )
+            for path in previous:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"previous release")
+            before = tree_hashes(rollback)
+            tools = root / "fault-tools"
+            tools.mkdir()
+            move = tools / "mv"
+            move.write_text(
+                "#!/bin/sh\n"
+                'case "$1:$2" in */pending:*/firefox-companion|*.new.*:*/firefox-companion) exit 97;; esac\n'
+                'exec /bin/mv "$@"\n',
+                encoding="utf-8",
+            )
+            move.chmod(0o755)
+            failed = run_installer(
+                repo_root, args.asset_os, archive, args.version, rollback,
+                check=False, path_prefix=tools,
+            )
+            if failed.returncode != 97 or tree_hashes(rollback) != before:
+                raise RuntimeError("late installer failure did not roll back every component")
+
+    print(f"certified {archive.name}: clean install, upgrade and failed upgrade")
 
 
 if __name__ == "__main__":
