@@ -30,6 +30,8 @@ For a recurring job, have the agent turn the observed steps into a [named workfl
 
 For forms, ask the agent to fill the fields and show their state before submitting. Submission is a separate step: check the confirmation the actual site returns. See [intent commands](docs/bobby-browser/source/pages/guides/intents.md).
 
+[Watch the form walkthrough](assets/form-walkthrough.mp4) for a synthetic example. It shows how to reveal fields, correct required-field failures, and verify a saved receipt after submitting.
+
 ## Benchmark
 
 Bobby against other agent browser tools on five sign-in-gated journeys (cookie banner, sign-in and authenticator code, then the task), with Claude Sonnet 5 driving each tool, 5 runs per tool. All four tools completed every journey.
@@ -59,7 +61,9 @@ The setup checklist creates a credential and connects your agent host. Firefox r
 
 Restart your agent host, then give it the task above.
 
-[Linux, Windows, release archives and source installation](docs/bobby-browser/source/pages/introduction/installation.md) · [First browser session](docs/bobby-browser/source/pages/introduction/quickstart.md)
+- [Linux, Windows, release archives and source installation](docs/bobby-browser/source/pages/introduction/installation.md)
+- [Run a first browser workflow from an agent host](docs/bobby-browser/source/pages/introduction/quickstart.md)
+- [Open a first browser session from code](docs/bobby-browser/source/pages/introduction/first-session.md)
 
 After an upgrade, restart the running runtime to activate the new build. See [installation](docs/bobby-browser/source/pages/introduction/installation.md).
 
