@@ -3576,7 +3576,9 @@ pub async fn omitted_controls_need_a_whole_tree(rig: &Rig) {
 /// `intent_extract` reads a link's href and a named attribute off the
 /// controls it resolves.
 pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
-    let body = r#"<main><a href="/profile/42" data-user-id="42">View profile</a></main>"#;
+    let body = r#"<main><a href="/profile/42" data-user-id="42">View profile</a></main>
+        <table><tr><td>Entry</td></tr></table><ul aria-label="Choices"><li>Alpha</li></ul>
+        <a href="/elsewhere">Other profile</a>"#;
     let site = FixtureSite::spawn(vec![("/home", Route::Html(page("Home", body)))]).await;
     let live = Live::open(rig, &site.url("/home")).await;
     let extracted = live
@@ -3589,7 +3591,11 @@ pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
                      "hints":{"role":"link","accessibleName":"View profile"},"value":{"kind":"href"}},
                     {"name":"user","purpose":"profile user id",
                      "hints":{"role":"link","accessibleName":"View profile"},
-                     "value":{"kind":"attribute","attribute":"data-user-id"}}
+                     "value":{"kind":"attribute","attribute":"data-user-id"}},
+                    {"name":"main","purpose":"read the main region", "hints":{"role":"main"},"value":{"kind":"text"}},
+                    {"name":"table","purpose":"read the table", "hints":{"role":"table"},"value":{"kind":"text"}},
+                    {"name":"list","purpose":"read the list", "hints":{"role":"list","accessibleName":"Choices"},"value":{"kind":"text"}},
+                    {"name":"legacy","purpose":"View profile", "hints":{"role":"link"},"value":{"kind":"href"}}
                 ]
             }),
         )
@@ -3614,6 +3620,14 @@ pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
         Some(json!("42")),
         "attribute extraction: {extracted}"
     );
+    assert_eq!(value("legacy"), Some(json!("/profile/42")), "{extracted}");
+    for (field, expected) in [
+        ("main", "View profile"),
+        ("table", "Entry"),
+        ("list", "Alpha"),
+    ] {
+        assert_eq!(value(field), Some(json!(expected)), "{field}: {extracted}");
+    }
     live.close().await;
 }
 
