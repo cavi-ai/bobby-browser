@@ -824,7 +824,12 @@ pub fn control_action_evidence(
         (
             ControlAction::SetText { value, clear_first },
             FormControlState::Text { value: actual },
-        ) => value == actual || (!clear_first && actual.ends_with(value.as_str())),
+        ) => {
+            value == actual
+                || (control.control_kind == FormControlKind::ContentEditable
+                    && actual.split_whitespace().eq(value.split_whitespace()))
+                || (!clear_first && actual.ends_with(value.as_str()))
+        }
         (ControlAction::SetText { value, .. }, FormControlState::Empty) => value.is_empty(),
         (ControlAction::SetText { value, .. }, FormControlState::Redacted { present }) => {
             *present != value.is_empty()
