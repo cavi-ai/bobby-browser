@@ -6497,6 +6497,7 @@ pub async fn select_one_picks_the_exact_option_of_an_aria_combobox(rig: &Rig) {
             for (const item of items) {
               const option = document.createElement("li");
               option.setAttribute("role", "option");
+              option.setAttribute("aria-selected", "false");
               option.textContent = item;
               option.addEventListener(event, (press) => {
                 press.preventDefault();
