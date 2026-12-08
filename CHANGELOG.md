@@ -22,6 +22,13 @@
 
 ### Fixed
 
+- Rich-text `setText` verifies whitespace-equivalent paragraph text while preserving the value read from the editor.
+- Form and extraction intents use the same duplicate-field-name error message.
+- Custom listboxes omit unsupported native `selectMany` and `clear` operations from `supportedOperations`.
+- `intent_extract` reads unnamed `main` and `table` regions from role-only hints and retains purpose-based named-link matching.
+- Chromium page settlement counts initial text-only loading updates until content structure or controls appear.
+- Chromium `selectOne` keeps waiting for its option when a loading row appears alongside other options.
+- Chromium `selectOne` verifies committed single-select values when options expose `aria-selected` highlight state.
 - The TypeScript SDK accepts candidate ordinals in locate and fill evidence so clients can use the retry target.
 - The Python SDK requests lost session IDs in both runtime info methods.
 - MCP advertises `screenshot` as write-capable because `saveAs` can write to disk.
