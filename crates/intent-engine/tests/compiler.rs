@@ -47,6 +47,7 @@ fn compile_complete_form_preserves_order_and_rejects_duplicate_names() {
         fields: vec![field("name", "Full name"), field("name", "Email address")],
     }))
     .unwrap_err();
+    assert_eq!(error.to_string(), "duplicate field name: name");
     assert!(matches!(error, CompileError::DuplicateFieldName(name) if name == "name"));
 }
 
