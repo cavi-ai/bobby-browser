@@ -3932,8 +3932,18 @@ async fn execute_extract(
 
     let mut evidence = Vec::new();
     let mut missing_fields = Vec::new();
-    for field in &fields {
-        let mut field_evidence = resolve_extract_field(page_id, browser, vision, field).await;
+    for (index, field) in fields.iter().enumerate() {
+        let mut field = field.clone();
+        if let IntentCommand::Extract(extract) = intent {
+            if extract.fields.get(index).is_some_and(|declared| {
+                declared.hints.role.is_some()
+                    && declared.hints.accessible_name.is_none()
+                    && declared.hints.near_text.is_none()
+            }) {
+                field.target.accessible_name = None;
+            }
+        }
+        let mut field_evidence = resolve_extract_field(page_id, browser, vision, &field).await;
         if matches!(
             field_evidence.last(),
             Some(Evidence::Extraction { value: None, .. })
@@ -3968,10 +3978,25 @@ async fn resolve_extract_field(
     vision: &VisionContext,
     field: &ExtractFieldPlan,
 ) -> Vec<Evidence> {
-    let located = match locate::decide(page_id, browser, &field.target, None).await {
+    let mut located = match locate::decide(page_id, browser, &field.target, None).await {
         Ok(located) => located,
         Err(error) => return vec![missing_extraction(&field.name, Some(error.code))],
     };
+    if field.target.role.is_some()
+        && field.target.accessible_name.is_none()
+        && field.target.text.is_none()
+        && field.target.attributes.is_empty()
+        && field.target.ordinal.is_none()
+    {
+        // Keep the purpose-as-name preference while allowing unnamed regions
+        // to resolve by their explicit role.
+        let mut named = field.target.clone();
+        named.accessible_name = Some(field.purpose.clone());
+        let resolution = locate::decide_candidates(&named, &located.census, None);
+        if matches!(resolution, Ok(ResolutionDecision::Resolved { .. })) {
+            located.resolution = resolution;
+        }
+    }
     let candidates = located.census;
 
     // An `a11y_snapshot` node passed verbatim can name a role the element
