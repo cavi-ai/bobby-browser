@@ -9440,6 +9440,12 @@ pub async fn a_combobox_waits_through_its_loading_row(rig: &Rig) {
             option.textContent = text;
             if (pick) option.addEventListener("mousedown", (press) => { press.preventDefault(); pick(); });
             box.append(option);
+            if (!pick) {
+              const dismiss = document.createElement("li");
+              dismiss.setAttribute("role", "option");
+              dismiss.textContent = "Dismiss";
+              box.append(dismiss);
+            }
             portal.append(box);
           };
           let search = 0;
