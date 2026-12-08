@@ -46,6 +46,7 @@ cases::every_case!(
     control_ids_stay_on_unnamed_controls_when_the_form_grows,
     aria_checkboxes_and_radios_take_set_checked,
     editable_regions_read_back_their_typed_text,
+    complete_form_verifies_reformatted_editor_paragraphs,
     type_text_replaces_a_prefilled_value,
     an_exact_name_outranks_one_with_a_required_marker,
     snapshot_targets_reach_controls_inside_custom_elements,
