@@ -656,6 +656,7 @@ fn supported_operations(
         FormControlKind::SelectOne | FormControlKind::Combobox => {
             vec![FormControlOperation::SelectOne, FormControlOperation::Clear]
         }
+        FormControlKind::Listbox if !tag.eq_ignore_ascii_case("select") => Vec::new(),
         FormControlKind::SelectMultiple | FormControlKind::Listbox => {
             vec![
                 FormControlOperation::SelectMany,
@@ -1454,6 +1455,38 @@ mod tests {
         assert!(!serde_json::to_string(&evidence)
             .unwrap()
             .contains("never-retained"));
+    }
+
+    #[test]
+    fn custom_listboxes_do_not_advertise_native_select_operations() {
+        let mut calendar = raw_control("calendar", "Month");
+        calendar.tag = "div".into();
+        calendar.input_type = None;
+        calendar.explicit_role = Some("listbox".into());
+        let mut native = calendar.clone();
+        native.key = "choices".into();
+        native.accessible_name = Some("Choices".into());
+        native.tag = "select".into();
+        native.multiple = true;
+        let snapshot = normalize_form_snapshot(
+            PageId::new(),
+            RawFormSnapshot {
+                forms: Vec::new(),
+                groups: Vec::new(),
+                controls: vec![calendar, native],
+                truncated: false,
+            },
+            512,
+        )
+        .unwrap();
+        assert!(snapshot.unowned_controls[0].supported_operations.is_empty());
+        assert_eq!(
+            snapshot.unowned_controls[1].supported_operations,
+            vec![
+                FormControlOperation::SelectMany,
+                FormControlOperation::Clear
+            ]
+        );
     }
 
     /// A SelectOne requested by label must verify against the committed
