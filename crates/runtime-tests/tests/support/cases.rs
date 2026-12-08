@@ -7159,6 +7159,40 @@ pub async fn editable_regions_read_back_their_typed_text(rig: &Rig) {
     live.close().await;
 }
 
+pub async fn complete_form_verifies_reformatted_editor_paragraphs(rig: &Rig) {
+    let body = r#"<div id="body" role="textbox" contenteditable="plaintext-only"
+        aria-label="Message" style="min-height:2em;border:1px solid"></div>
+        <script>
+          const editor = document.getElementById('body');
+          editor.addEventListener('input', () => {
+            if (editor.innerText.replace(/\s+/g, ' ').trim() === 'First paragraph Second paragraph') {
+              editor.textContent = 'First paragraph\n\n\nSecond paragraph';
+            }
+          });
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/editor", Route::Html(page("Editor", body)))]).await;
+    let live = Live::open(rig, &site.url("/editor")).await;
+    let filled = live.call("intent_complete_form", json!({
+        "purpose":"fill the message",
+        "fields":[{"name":"message", "purpose":"enter the message", "hints":{"role":"textbox","accessibleName":"Message"},
+                   "value":{"kind":"setText","value":"First paragraph\n\nSecond paragraph"}}]
+    })).await;
+    assert_eq!(filled["status"], "completed", "{filled}");
+    let snapshot = live.call("form_snapshot", json!({})).await;
+    assert_eq!(
+        snapshot_control(&snapshot, "contentEditable", "Message")["state"],
+        json!({"kind":"text","value":"First paragraph   Second paragraph"}),
+        "{snapshot}"
+    );
+    let changed = live.call("intent_complete_form", json!({
+        "purpose":"replace the message",
+        "fields":[{"name":"message", "purpose":"replace the message", "hints":{"role":"textbox","accessibleName":"Message"},
+                   "value":{"kind":"setText","value":"First paragraph\n\nSecond paragraphX"}}]
+    })).await;
+    assert_ne!(changed["status"], "completed", "{changed}");
+    live.close().await;
+}
+
 /// type_text replaces a prefilled value unless told to append, and a value of
 /// only a line break presses Enter on the text already there.
 pub async fn type_text_replaces_a_prefilled_value(rig: &Rig) {
