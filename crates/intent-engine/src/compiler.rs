@@ -95,7 +95,7 @@ pub enum CompileError {
     TooManyFormFields,
     #[error("extract field name must not be empty")]
     EmptyFieldName,
-    #[error("duplicate extract field name: {0}")]
+    #[error("duplicate field name: {0}")]
     DuplicateFieldName(String),
     #[error("the code must be 1 to {MAX_ONE_TIME_CODE_CHARS} printable characters once spaces and dashes are removed")]
     InvalidCode,
