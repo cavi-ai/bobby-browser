@@ -1459,7 +1459,7 @@ const COMBOBOX_OPTION_FOUND: &str = r#"
     if (!match) {
         const busy = n => n.getAttribute?.('aria-busy') === 'true';
         const loading = busy(el) || roots.some(busy) ||
-            (options.length > 0 && options.every(o => /^(loading|searching|please wait)\b/i.test(norm(o.textContent))));
+            options.some(o => /^(loading|searching|please wait)\b/i.test(norm(o.textContent)));
         return {shown: options.slice(0, 10).map(o => norm(o.textContent).slice(0, 80)), loading};
     }
     match.scrollIntoView({block: 'nearest'});
