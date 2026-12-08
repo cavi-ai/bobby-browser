@@ -1466,7 +1466,8 @@ const COMBOBOX_OPTION_FOUND: &str = r#"
     const r = match.getBoundingClientRect();
     return {
         text: norm(match.textContent), x: r.left + r.width / 2, y: r.top + r.height / 2,
-        tracks_selection: match.hasAttribute('aria-selected') || match.hasAttribute('aria-checked')
+        tracks_selection: match.hasAttribute('aria-checked') || (match.hasAttribute('aria-selected') &&
+            match.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true')
     };
 "#;
 
