@@ -4,11 +4,11 @@ Give your agents the browser work.
 
 ![Bobby Browser: a cartoon bee takes on a stack of browser tasks.](assets/bobby-browser-hero.png)
 
-[![Release](https://img.shields.io/github/v/release/cavi-ai/bobby-browser)](https://github.com/cavi-ai/bobby-browser/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.28.0-blue)](https://cavi-ai.xyz/runtimes/bobby-browser/)
 [![TypeScript SDK downloads per week](https://img.shields.io/npm/dw/@cavi-ai/bobby-browser?label=TypeScript%20SDK%2Fweek)](https://www.npmjs.com/package/@cavi-ai/bobby-browser)
 [![Python SDK downloads per week](https://img.shields.io/pypi/dw/bobby-browser?label=Python%20SDK%2Fweek)](https://pypi.org/project/bobby-browser/)
 [![Rust SDK](https://img.shields.io/crates/v/bobby-browser-client?label=Rust%20SDK)](https://crates.io/crates/bobby-browser-client)
-[![License: MIT](https://img.shields.io/github/license/cavi-ai/bobby-browser)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Bobby automates Firefox and Chromium for AI agents and applications. Turn recurring web tasks into reusable workflows, retain useful site structure and continue interrupted work from recorded progress.
 
@@ -107,9 +107,9 @@ Full documentation: [cavi-ai.xyz/docs/bobby-browser](https://cavi-ai.xyz/docs/bo
 - [MCP tools](docs/bobby-browser/source/pages/surfaces/mcp-tools.md) and [CDP support](docs/cdp-support.json)
 - [Evidence and checkpoints](docs/bobby-browser/source/pages/concepts/evidence-checkpoints.md)
 - [Troubleshooting](docs/bobby-browser/source/pages/guides/troubleshooting.md)
-- [Report an issue](https://github.com/cavi-ai/bobby-browser/issues) or [contribute](CONTRIBUTING.md)
+- [Report an issue](https://cavi-ai.xyz/about/) or [contribute](CONTRIBUTING.md)
 
-Bobby is in alpha; interfaces may change before 1.0. Released builds are available on [GitHub Releases](https://github.com/cavi-ai/bobby-browser/releases).
+Bobby is in alpha; interfaces may change before 1.0. Released builds are available on the [download page](https://cavi-ai.xyz/runtimes/bobby-browser/).
 
 ## Development
 

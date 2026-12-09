@@ -1,6 +1,6 @@
 # @cavi-ai/bobby-browser
 
-Typed client for the [Bobby Browser](https://github.com/cavi-ai/bobby-browser)
+Typed client for the [Bobby Browser](https://cavi-ai.xyz/products/bobby-browser/)
 runtime: a browser automation runtime with authenticated, capability-scoped
 control surfaces. Every call carries a bearer token, a deadline, and a
 correlation id, and authentication fails closed.
@@ -126,10 +126,10 @@ execution policy.
 ## Links
 
 - [Documentation](https://cavi-ai.xyz/docs/bobby-browser)
-- [TypeScript SDK reference](https://github.com/cavi-ai/bobby-browser/blob/main/docs/bobby-browser/source/pages/surfaces/typescript-sdk.md)
-- [Intent commands](https://github.com/cavi-ai/bobby-browser/blob/main/docs/bobby-browser/source/pages/guides/intents.md)
-- [Source](https://github.com/cavi-ai/bobby-browser)
-- [Changelog](https://github.com/cavi-ai/bobby-browser/blob/main/CHANGELOG.md)
-- [Security policy](https://github.com/cavi-ai/bobby-browser/blob/main/SECURITY.md)
+- [TypeScript SDK reference](https://cavi-ai.xyz/docs/bobby-browser/surfaces/typescript-sdk/)
+- [Intent commands](https://cavi-ai.xyz/docs/bobby-browser/guides/intents/)
+- [Downloads](https://cavi-ai.xyz/runtimes/bobby-browser/)
+- [Version and support](https://cavi-ai.xyz/docs/bobby-browser/release/version-and-support/)
+- [Security policy](https://cavi-ai.xyz/security/)
 
 MIT licensed.
