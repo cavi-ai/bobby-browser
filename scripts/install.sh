@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Install bobby (+ mcp-gateway, acp-gateway) from the latest (or $BOBBY_VERSION)
-# GitHub Release archive.
+# release archive on cavi-ai.xyz, verified against its published SHA-256.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/cavi-ai/bobby-browser/main/scripts/install.sh | bash
+#   curl -fsSL https://cavi-ai.xyz/downloads/bobby-browser/install.sh | bash
 # Optional env:
-#   BOBBY_VERSION=0.6.0   # without leading v; default = latest release tag
+#   BOBBY_VERSION=0.6.0   # without leading v; default = latest release
 #   INSTALL_DIR=~/.local/bin
 #   BOBBY_SHARE_DIR=~/.local/share/bobby-browser
 #   BOBBY_ARCHIVE=/path/to/release.tar.gz
+#   BOBBY_DOWNLOAD_BASE=https://cavi-ai.xyz/downloads/bobby-browser
 set -euo pipefail
 
-REPO="${BOBBY_REPO:-cavi-ai/bobby-browser}"
+DOWNLOAD_BASE="${BOBBY_DOWNLOAD_BASE:-https://cavi-ai.xyz/downloads/bobby-browser}"
+DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BOBBY_SHARE_DIR="${BOBBY_SHARE_DIR:-$(dirname "$INSTALL_DIR")/share/bobby-browser}"
 
@@ -52,14 +54,17 @@ else
     exit 1
   fi
   need curl
-  need python3
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
-  VERSION="${TAG#v}"
+  VERSION="$(curl -fsSL "${DOWNLOAD_BASE}/LATEST")"
+  VERSION="${VERSION#v}"
+  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "install.sh: ${DOWNLOAD_BASE}/LATEST is not a version: ${VERSION}" >&2
+    exit 1
+  fi
+  TAG="v${VERSION}"
 fi
 
 ASSET="bobby-browser-${VERSION}-${asset_os}-${asset_arch}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+URL="${DOWNLOAD_BASE}/${TAG}/${ASSET}"
 STAGE="bobby-browser-${VERSION}-${asset_os}-${asset_arch}"
 
 tmpdir="$(mktemp -d)"
@@ -114,7 +119,23 @@ else
   need curl
   archive="${tmpdir}/${ASSET}"
   echo "install.sh: fetching ${URL}"
-  curl -fsSL -o "$archive" "$URL"
+  if ! curl -fsSL -o "$archive" "$URL"; then
+    echo "install.sh: no ${asset_os}-${asset_arch} archive for ${VERSION} at ${DOWNLOAD_BASE}/${TAG}/" >&2
+    exit 1
+  fi
+  expected="$(curl -fsSL "${URL}.sha256")"
+  expected="${expected%%[[:space:]]*}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive")"
+  else
+    need shasum
+    actual="$(shasum -a 256 "$archive")"
+  fi
+  actual="${actual%%[[:space:]]*}"
+  if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+    echo "install.sh: SHA-256 mismatch for ${ASSET}" >&2
+    exit 1
+  fi
 fi
 tar -xzf "$archive" -C "$tmpdir"
 
