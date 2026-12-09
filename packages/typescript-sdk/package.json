@@ -4,14 +4,10 @@
   "description": "Typed client for the authenticated Bobby Browser runtime interface",
   "license": "MIT",
   "author": "Sasan Sotoodehfar",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cavi-ai/bobby-browser.git",
-    "directory": "packages/typescript-sdk"
-  },
   "homepage": "https://cavi-ai.xyz/docs/bobby-browser",
   "bugs": {
-    "url": "https://github.com/cavi-ai/bobby-browser/issues"
+    "url": "https://cavi-ai.xyz/about/",
+    "email": "zigzagzig@agentmail.to"
   },
   "keywords": [
     "browser-automation",
