@@ -20,6 +20,7 @@
     "docs:build": "node scripts/docs/build-bobby-browser.mjs",
     "docs:verify": "node scripts/docs/verify-bobby-browser.mjs",
     "docs:test": "node --test --test-concurrency=1 scripts/docs/*.test.mjs",
+    "install:test": "node --test scripts/install.test.mjs",
     "docs:release-artifact": "node scripts/docs/release-artifact.mjs",
     "docs:release-envelope": "node scripts/docs/create-release-envelope.mjs",
     "format": "cargo fmt --all --check",
