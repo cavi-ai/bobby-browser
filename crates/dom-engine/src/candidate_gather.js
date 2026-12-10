@@ -62,7 +62,9 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
       const id=stamped&&/^bobby-\d+-\d+$/.test(stamped)&&!stamps.has(stamped)?stamped:prefix+(++n);
       if(prefix){stamps.add(id);if(id!==stamped)element.setAttribute('data-bobby-target',id);}
       const style=getComputedStyle(element), rect=element.getBoundingClientRect();
-      const visible=style.visibility!=='hidden'&&style.display!=='none'&&rect.width>0&&rect.height>0;
+      // An unfocusable element clipped to a pixel is text for screen readers only.
+      const visible=style.visibility!=='hidden'&&style.display!=='none'&&rect.width>0&&rect.height>0&&
+        !(rect.width<=1&&rect.height<=1&&element.tabIndex<0);
       const tag=element.localName;
       const role=element.getAttribute('role')||implicitRole(element);
       const rawLabel=element.labels?.length ? controlLabel(element) : null;

@@ -3797,6 +3797,10 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         Ok(())
     }
 
+    async fn leave(&self, prepared: &ChromiumPreparedControl) -> Result<bool, CommandError> {
+        prepared.resolved.leave(&prepared.page).await
+    }
+
     async fn type_text(
         &self,
         _page_id: &PageId,
@@ -3805,14 +3809,7 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         value: &str,
         clear_first: bool,
     ) -> Result<(), CommandError> {
-        refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
-        if prepared
-            .resolved
-            .close_foreign_popup(&prepared.page)
-            .await?
-        {
-            refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
-        }
+        clear_way_to_field(prepared).await?;
         if crate::SessionSettings::humanization_enabled(self) {
             self.humanized_type_text(&prepared.page, &prepared.resolved, value, clear_first)
                 .await?;
@@ -3848,6 +3845,7 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         kind: types::FormControlKind,
     ) -> Result<String, CommandError> {
         if crate::presses_options(kind) {
+            clear_way_to_field(prepared).await?;
             prepared
                 .resolved
                 .select_combobox_option(&prepared.page, value)
@@ -5232,6 +5230,20 @@ async fn refuse_dialog_covered_field(
         layer: ErrorLayer::Driver,
         retryable: false,
     })
+}
+
+/// Before keys or a press reach the field: refuses a field a dialog covers
+/// and closes a menu another control left open over it.
+async fn clear_way_to_field(prepared: &ChromiumPreparedControl) -> Result<(), CommandError> {
+    refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
+    if prepared
+        .resolved
+        .close_foreign_popup(&prepared.page)
+        .await?
+    {
+        refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
+    }
+    Ok(())
 }
 
 fn screenshot_error(error: chromiumoxide::error::CdpError) -> CommandError {
