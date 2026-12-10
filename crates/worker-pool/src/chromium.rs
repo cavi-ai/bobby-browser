@@ -3777,13 +3777,13 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         target: &FormControlTarget,
         require_visible: bool,
         activated: bool,
-    ) -> Result<Option<types::FormControl>, CommandError> {
+    ) -> Result<Option<(ChromiumPreparedControl, types::FormControl)>, CommandError> {
         let prepared = match self.resolve(page_id, target, require_visible).await {
             Ok(prepared) => prepared,
             Err(_) => return Ok(None),
         };
         match self.describe(&prepared, target).await {
-            Ok(control) => Ok(control),
+            Ok(control) => Ok(control.map(|control| (prepared, control))),
             Err(_) if activated => Ok(None),
             Err(error) => Err(error),
         }

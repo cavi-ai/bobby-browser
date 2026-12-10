@@ -71,14 +71,14 @@ pub trait ControlActionAdapter: Send + Sync {
         target: &FormControlTarget,
     ) -> Result<Option<FormControl>, CommandError>;
 
-    /// Re-read the control after dispatch when the first read misses it.
+    /// Re-resolve and read the control after dispatch when the first read misses it.
     async fn recover(
         &self,
         page_id: &PageId,
         target: &FormControlTarget,
         require_visible: bool,
         activated: bool,
-    ) -> Result<Option<FormControl>, CommandError>;
+    ) -> Result<Option<(Self::Prepared, FormControl)>, CommandError>;
 
     async fn before_primitive(&self, _prepared: &Self::Prepared) -> Result<(), CommandError> {
         Ok(())
@@ -204,7 +204,7 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     // Uploads must still reach inputs hidden behind a visible upload button.
     let require_visible = !matches!(command.action, ControlAction::SetFiles { .. })
         && command.target.attributes.get("type").map(String::as_str) != Some("file");
-    let prepared = adapter
+    let mut prepared = adapter
         .resolve(page_id, &command.target, require_visible)
         .await?;
     let before = adapter.read_snapshot(page_id, false).await?;
@@ -304,7 +304,7 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
         adapter,
         page_id,
         command,
-        &prepared,
+        &mut prepared,
         require_visible,
         activated,
     )
@@ -321,10 +321,11 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                 control_action_evidence(control, matched.as_ref(), false, None).is_ok()
             });
             if !landed {
-                if let Ok(prepared) = adapter
+                if let Ok(retry_target) = adapter
                     .resolve(page_id, &command.target, require_visible)
                     .await
                 {
+                    prepared = retry_target;
                     let control = adapter
                         .describe(&prepared, &command.target)
                         .await?
@@ -334,9 +335,15 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                     adapter
                         .type_text(page_id, &prepared, &command.target, value, true)
                         .await?;
-                    (after, after_control) =
-                        read_after(adapter, page_id, command, &prepared, require_visible, false)
-                            .await?;
+                    (after, after_control) = read_after(
+                        adapter,
+                        page_id,
+                        command,
+                        &mut prepared,
+                        require_visible,
+                        false,
+                    )
+                    .await?;
                 }
             }
         }
@@ -355,43 +362,35 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
         node_replaced,
         committed.as_deref(),
     )?;
-    action.revealed_controls = revealed_controls(&before, after.as_ref());
-    // Value landed is `control_action_evidence`. Validity, committed
-    // selection, and redaction stay on the evidence for the caller to read.
-    verify_evidence(&command.action, &action)?;
     if let ControlAction::SetText { value, .. } = &command.action {
-        if emptied_on_leave(adapter, &prepared, &command.target, value).await {
-            return Err(postcondition(
-                "the field emptied when focus left it; a suggestion box keeps only a picked suggestion, so use selectOne",
-            ));
+        // A line break can submit a form. Keep that path to one dispatch.
+        if !value.is_empty() && !value.contains(['\n', '\r']) && adapter.leave(&prepared).await? {
+            let (after_blur, control) = read_after(
+                adapter,
+                page_id,
+                command,
+                &mut prepared,
+                require_visible,
+                false,
+            )
+            .await?;
+            let control =
+                control.ok_or_else(|| postcondition("the field disappeared when focus left it"))?;
+            if matches!(&control.state, FormControlState::Empty)
+                || matches!(&control.state, FormControlState::Text { value } if value.is_empty())
+            {
+                return Err(postcondition(
+                    "the field emptied when focus left it; a suggestion box keeps only a picked suggestion, so use selectOne",
+                ));
+            }
+            let matched = evidence_action(&command.action, &control);
+            action = control_action_evidence(&control, matched.as_ref(), false, None)?;
+            after = after_blur;
         }
     }
+    action.revealed_controls = revealed_controls(&before, after.as_ref());
+    verify_evidence(&command.action, &action)?;
     Ok(adapter.decorate(vec![Evidence::ControlAction { action }]))
-}
-
-/// Leaves a field that took text and reads whether the page then emptied it,
-/// as a suggestion box does with text no suggestion was picked for. A line
-/// break may already have submitted the form, so that field stays focused.
-async fn emptied_on_leave<A: ControlActionAdapter + ?Sized>(
-    adapter: &A,
-    prepared: &A::Prepared,
-    target: &FormControlTarget,
-    value: &str,
-) -> bool {
-    if value.is_empty() || value.contains(['\n', '\r']) {
-        return false;
-    }
-    if !adapter.leave(prepared).await.unwrap_or(false) {
-        return false;
-    }
-    match adapter.describe(prepared, target).await {
-        Ok(Some(control)) => match control.state {
-            FormControlState::Empty => true,
-            FormControlState::Text { value } => value.is_empty(),
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 /// The page and the control after a primitive; the control is `None` when its
@@ -400,7 +399,7 @@ async fn read_after<A: ControlActionAdapter + ?Sized>(
     adapter: &A,
     page_id: &PageId,
     command: &ControlActionCommand,
-    prepared: &A::Prepared,
+    prepared: &mut A::Prepared,
     require_visible: bool,
     activated: bool,
 ) -> Result<(Option<FormSnapshot>, Option<FormControl>), CommandError> {
@@ -411,11 +410,13 @@ async fn read_after<A: ControlActionAdapter + ?Sized>(
     };
     let after_control = match adapter.describe(prepared, &command.target).await {
         Ok(Some(control)) => Some(control),
-        _ => {
-            adapter
-                .recover(page_id, &command.target, require_visible, activated)
-                .await?
-        }
+        _ => adapter
+            .recover(page_id, &command.target, require_visible, activated)
+            .await?
+            .map(|(live_target, control)| {
+                *prepared = live_target;
+                control
+            }),
     };
     Ok((after, after_control))
 }
@@ -682,7 +683,7 @@ mod tests {
             _target: &FormControlTarget,
             _require_visible: bool,
             _activated: bool,
-        ) -> Result<Option<FormControl>, CommandError> {
+        ) -> Result<Option<(Self::Prepared, FormControl)>, CommandError> {
             Ok(None)
         }
 
