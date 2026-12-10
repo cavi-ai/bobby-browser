@@ -5710,9 +5710,14 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         target: &FormControlTarget,
         require_visible: bool,
         _activated: bool,
-    ) -> Result<Option<FormControl>, CommandError> {
+    ) -> Result<Option<(FirefoxPreparedControl, FormControl)>, CommandError> {
         match self.resolve(page_id, target, require_visible).await {
-            Ok(prepared) => Ok(self.describe(&prepared, target).await.ok().flatten()),
+            Ok(prepared) => Ok(self
+                .describe(&prepared, target)
+                .await
+                .ok()
+                .flatten()
+                .map(|control| (prepared, control))),
             Err(_) => Ok(None),
         }
     }
