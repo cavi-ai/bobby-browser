@@ -16,6 +16,11 @@ pub const FOREIGN_FRAME_FOCUS_SCRIPT: &str = "const a=el.ownerDocument.activeEle
 pub const PAGE_IDLE_SCRIPT: &str =
     "new Promise(resolve=>requestIdleCallback(()=>resolve(true),{timeout:100}))";
 
+/// Function body with `el` bound: moves focus off `el` when it has it, then
+/// resolves, once the page has run its blur work (100 ms at most), to whether
+/// it had focus.
+pub const LEAVE_FIELD_SCRIPT: &str = "const a=el.getRootNode().activeElement;if(!a||(a!==el&&!el.contains(a)))return false;a.blur();return new Promise(resolve=>requestIdleCallback(()=>resolve(true),{timeout:100}));";
+
 /// Function body with `doc` bound: the value of the focused input or text
 /// area, or the text of the focused editable region.
 pub const FOCUSED_TEXT_SCRIPT: &str = "let a=doc.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;if(!a)return '';if('value'in a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'))return String(a.value);return a.isContentEditable?String(a.innerText||a.textContent||''):'';";
