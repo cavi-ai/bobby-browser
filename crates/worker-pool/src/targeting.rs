@@ -641,6 +641,13 @@ impl ResolvedTarget {
         eval_scoped(self.execution_page(page), &self.locator.scope, expression).await
     }
 
+    /// Moves focus off the target as a user leaving the field does; returns
+    /// whether it had focus.
+    pub async fn leave(&self, page: &Page) -> Result<bool, CommandError> {
+        self.eval(page, crate::typed_focus::LEAVE_FIELD_SCRIPT)
+            .await
+    }
+
     /// Types into the target and returns whether a page-swapped replacement
     /// control took focus, and the keys, instead of the target.
     pub async fn type_text(
@@ -1518,9 +1525,11 @@ const COMBOBOX_SHOWS_SCRIPT: &str = r#"
         (allowDismissal && !options.some(readsChoice)))) return {chosen: true, value};
     const words = s => s.split(' ').filter(Boolean);
     const compact = s => s.replace(/\s/g, '');
-    const showsLabel = shown && (shown === label || (!value &&
-        (words(shown).every(w => words(label).includes(w)) || compact(label).includes(compact(shown)))));
-    if (showsLabel && (!before || shown !== before.shown)) return {chosen: true, value: shown};
+    const reads = (s, v) => Boolean(s) && (s === label || (!v &&
+        (words(s).every(w => words(label).includes(w)) || compact(label).includes(compact(s)))));
+    // Pressing the option a control already shows leaves its text unchanged.
+    if (reads(shown, value) && (!before || shown !== before.shown ||
+        reads(before.shown, key(before.own)))) return {chosen: true, value: shown};
     if (before) return {chosen: false, value};
 
     let node = el.parentElement;
