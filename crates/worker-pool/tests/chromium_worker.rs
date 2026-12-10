@@ -1773,6 +1773,23 @@ async fn control_action_set_text_fails_when_leaving_the_field_clears_it() {
     worker.close().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn control_action_set_text_fails_when_blur_replaces_the_value() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        "<input aria-label=Location onblur=\"this.value='Existing city'\">",
+    )
+    .await;
+    let result = set_text_by_name(worker.as_ref(), &page_id, "Location", "New city").await;
+    worker.close().await.unwrap();
+    assert_eq!(
+        result.map_err(|error| error.code),
+        Err(ErrorCode::VerificationFailed)
+    );
+}
+
 /// Text comboboxes with ids that open a menu on focus and show the chosen
 /// option in a span beside the input, hidden while the input holds a query.
 const COMBO_WIDGET: &str = "<style>.w{position:relative;width:320px;margin-bottom:12px}.m{position:absolute;top:24px;left:0;width:320px;background:white;z-index:5}.m div{height:30px}</style><script>function combo(name,items,chosen){const w=document.createElement('div');w.className='w';const shown=document.createElement('span');shown.textContent=chosen;const input=document.createElement('input');input.id='field-'+name;input.setAttribute('role','combobox');input.setAttribute('aria-label',name);input.setAttribute('aria-expanded','false');input.setAttribute('aria-controls',name+'-menu');input.autocomplete='off';const menu=document.createElement('div');menu.id=name+'-menu';menu.className='m';menu.setAttribute('role','listbox');menu.hidden=true;const close=()=>{menu.hidden=true;input.setAttribute('aria-expanded','false')};const render=()=>{shown.hidden=Boolean(input.value);menu.innerHTML='';for(const item of items.filter(i=>i.toLowerCase().includes(input.value.toLowerCase()))){const o=document.createElement('div');o.setAttribute('role','option');o.textContent=item;o.addEventListener('mousedown',e=>{e.preventDefault();shown.textContent=item;input.value='';shown.hidden=false;close()});menu.append(o)}};const open=()=>{menu.hidden=false;input.setAttribute('aria-expanded','true');render()};input.addEventListener('focus',open);input.addEventListener('input',open);input.addEventListener('blur',close);input.addEventListener('keydown',e=>{if(e.key==='Escape')close()});w.append(shown,input,menu);document.body.append(w)}</script><body>";
@@ -1875,6 +1892,23 @@ async fn select_one_accepts_the_option_an_open_combobox_already_shows() {
     let chosen = select_by_name(worker.as_ref(), &page_id, "Country", "United States +1").await;
     assert_eq!(chosen.as_deref(), Ok("United States +1"));
     worker.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn select_one_rejects_an_unchanged_partial_label() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        "<div><span>Basic</span><input aria-label=Plan role=combobox aria-expanded=true aria-controls=plans autocomplete=off><div id=plans role=listbox><div role=option>Basic</div><div role=option>Basic Plus</div></div></div>",
+    )
+    .await;
+    let result = select_by_name(worker.as_ref(), &page_id, "Plan", "Basic Plus").await;
+    worker.close().await.unwrap();
+    assert_eq!(
+        result.map_err(|error| error.code),
+        Err(ErrorCode::VerificationFailed)
+    );
 }
 
 #[tokio::test]
