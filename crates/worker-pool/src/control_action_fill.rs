@@ -84,6 +84,12 @@ pub trait ControlActionAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Moves focus off the control as a user leaving the field does, once the
+    /// page has handled it; `true` when the control had focus.
+    async fn leave(&self, _prepared: &Self::Prepared) -> Result<bool, CommandError> {
+        Ok(false)
+    }
+
     async fn type_text(
         &self,
         page_id: &PageId,
@@ -353,7 +359,39 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     // Value landed is `control_action_evidence`. Validity, committed
     // selection, and redaction stay on the evidence for the caller to read.
     verify_evidence(&command.action, &action)?;
+    if let ControlAction::SetText { value, .. } = &command.action {
+        if emptied_on_leave(adapter, &prepared, &command.target, value).await {
+            return Err(postcondition(
+                "the field emptied when focus left it; a suggestion box keeps only a picked suggestion, so use selectOne",
+            ));
+        }
+    }
     Ok(adapter.decorate(vec![Evidence::ControlAction { action }]))
+}
+
+/// Leaves a field that took text and reads whether the page then emptied it,
+/// as a suggestion box does with text no suggestion was picked for. A line
+/// break may already have submitted the form, so that field stays focused.
+async fn emptied_on_leave<A: ControlActionAdapter + ?Sized>(
+    adapter: &A,
+    prepared: &A::Prepared,
+    target: &FormControlTarget,
+    value: &str,
+) -> bool {
+    if value.is_empty() || value.contains(['\n', '\r']) {
+        return false;
+    }
+    if !adapter.leave(prepared).await.unwrap_or(false) {
+        return false;
+    }
+    match adapter.describe(prepared, target).await {
+        Ok(Some(control)) => match control.state {
+            FormControlState::Empty => true,
+            FormControlState::Text { value } => value.is_empty(),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The page and the control after a primitive; the control is `None` when its

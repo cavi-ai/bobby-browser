@@ -29,6 +29,9 @@
 - Chromium page settlement counts initial text-only loading updates until content structure or controls appear.
 - Chromium `selectOne` keeps waiting for its option when a loading row appears alongside other options.
 - Chromium `selectOne` verifies committed single-select values when options expose `aria-selected` highlight state.
+- Chromium `selectOne` closes a menu another combobox left open over the control, and accepts the option the combobox already shows.
+- `setText` leaves the field and fails `verificationFailed`, naming `selectOne`, when the page then empties it.
+- Role and ordinal targets skip an unfocusable element clipped to one pixel, such as a screen-reader-only heading.
 - The TypeScript SDK accepts candidate ordinals in locate and fill evidence so clients can use the retry target.
 - The Python SDK requests lost session IDs in both runtime info methods.
 - MCP advertises `screenshot` as write-capable because `saveAs` can write to disk.

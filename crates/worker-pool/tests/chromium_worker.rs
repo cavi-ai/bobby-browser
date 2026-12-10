@@ -1757,6 +1757,160 @@ async fn control_action_set_text_closes_a_picker_the_previous_field_left_open() 
 
 #[tokio::test]
 #[ignore = "requires installed Chrome or Chromium"]
+async fn control_action_set_text_fails_when_leaving_the_field_clears_it() {
+    let root = tempfile::tempdir().unwrap();
+    // A suggestion box keeps only a picked suggestion: leaving it clears typed text.
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        "<input id=place aria-label=Location autocomplete=off><div id=results></div><script>let picked='';place.addEventListener('input',()=>{picked='';results.innerHTML='<div>Miami, FL, USA</div>'});place.addEventListener('blur',()=>setTimeout(()=>{if(!picked)place.value=''}))</script>",
+    )
+    .await;
+    let error = set_text_by_name(worker.as_ref(), &page_id, "Location", "Miami, FL, USA")
+        .await
+        .expect_err("the field dropped the typed text");
+    assert_eq!(error.code, ErrorCode::VerificationFailed, "{error:?}");
+    assert!(error.message.contains("selectOne"), "{error:?}");
+    worker.close().await.unwrap();
+}
+
+/// Text comboboxes with ids that open a menu on focus and show the chosen
+/// option in a span beside the input, hidden while the input holds a query.
+const COMBO_WIDGET: &str = "<style>.w{position:relative;width:320px;margin-bottom:12px}.m{position:absolute;top:24px;left:0;width:320px;background:white;z-index:5}.m div{height:30px}</style><script>function combo(name,items,chosen){const w=document.createElement('div');w.className='w';const shown=document.createElement('span');shown.textContent=chosen;const input=document.createElement('input');input.id='field-'+name;input.setAttribute('role','combobox');input.setAttribute('aria-label',name);input.setAttribute('aria-expanded','false');input.setAttribute('aria-controls',name+'-menu');input.autocomplete='off';const menu=document.createElement('div');menu.id=name+'-menu';menu.className='m';menu.setAttribute('role','listbox');menu.hidden=true;const close=()=>{menu.hidden=true;input.setAttribute('aria-expanded','false')};const render=()=>{shown.hidden=Boolean(input.value);menu.innerHTML='';for(const item of items.filter(i=>i.toLowerCase().includes(input.value.toLowerCase()))){const o=document.createElement('div');o.setAttribute('role','option');o.textContent=item;o.addEventListener('mousedown',e=>{e.preventDefault();shown.textContent=item;input.value='';shown.hidden=false;close()});menu.append(o)}};const open=()=>{menu.hidden=false;input.setAttribute('aria-expanded','true');render()};input.addEventListener('focus',open);input.addEventListener('input',open);input.addEventListener('blur',close);input.addEventListener('keydown',e=>{if(e.key==='Escape')close()});w.append(shown,input,menu);document.body.append(w)}</script><body>";
+
+const COUNTRIES: &str = "['Canada','Chile','France','Germany','India','Japan','Mexico','Spain','United Kingdom','United States +1']";
+
+/// Chooses `value` in the combobox named `name`; returns the committed text.
+async fn select_by_name(
+    worker: &dyn worker_pool::BrowserWorker,
+    page_id: &PageId,
+    name: &str,
+    value: &str,
+) -> Result<String, types::CommandError> {
+    let evidence = worker_pool::input_or_default(worker.input())
+        .control_action(
+            page_id,
+            &ControlActionCommand {
+                target: types::FormControlTarget {
+                    attributes: Default::default(),
+                    role: "combobox".into(),
+                    accessible_name: name.into(),
+                    ordinal: None,
+                    frame_path: Vec::new(),
+                    shadow_path: Vec::new(),
+                },
+                action: ControlAction::SelectOne {
+                    value: value.into(),
+                },
+            },
+        )
+        .await?;
+    Ok(evidence
+        .iter()
+        .find_map(|item| match item {
+            Evidence::ControlAction { action } => match &action.state {
+                types::FormControlState::Selection { values } => values.first().cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default())
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn select_one_closes_a_menu_the_previous_combobox_left_open() {
+    let root = tempfile::tempdir().unwrap();
+    // The first menu, left open by a failed choice, covers the second combobox.
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        &format!("{COMBO_WIDGET}<script>combo('Country',{COUNTRIES},'');combo('Sponsorship',['Yes','No'],'')</script>"),
+    )
+    .await;
+    let missing = select_by_name(worker.as_ref(), &page_id, "Country", "Atlantis").await;
+    assert_eq!(
+        missing.map_err(|error| error.code),
+        Err(ErrorCode::TargetNotFound)
+    );
+    let chosen = select_by_name(worker.as_ref(), &page_id, "Sponsorship", "Yes").await;
+    assert_eq!(chosen.as_deref(), Ok("Yes"));
+    let country = worker_pool::javascript_or_default(worker.javascript())
+        .evaluate_javascript(
+            &page_id,
+            &EvaluateJavaScriptCommand {
+                expression: "document.querySelector('[aria-label=Country]').previousElementSibling.textContent || 'nothing chosen'".into(),
+                timeout_ms: 5_000,
+                await_promise: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        format!("{country:?}").contains("nothing chosen"),
+        "the open menu took no choice: {country:?}"
+    );
+    worker.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn select_one_accepts_the_option_an_open_combobox_already_shows() {
+    let root = tempfile::tempdir().unwrap();
+    // A restored answer is shown and the menu is open, as a failed choice leaves it.
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        &format!("{COMBO_WIDGET}<script>combo('Country',{COUNTRIES},'United States +1')</script>"),
+    )
+    .await;
+    worker_pool::javascript_or_default(worker.javascript())
+        .evaluate_javascript(
+            &page_id,
+            &EvaluateJavaScriptCommand {
+                expression: "document.querySelector('[aria-label=Country]').focus() ?? true".into(),
+                timeout_ms: 5_000,
+                await_promise: false,
+            },
+        )
+        .await
+        .unwrap();
+    let chosen = select_by_name(worker.as_ref(), &page_id, "Country", "United States +1").await;
+    assert_eq!(chosen.as_deref(), Ok("United States +1"));
+    worker.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn a_heading_ordinal_skips_a_heading_only_screen_readers_get() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker, page_id) = text_fixture(
+        root.path(),
+        "<h2 style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)'>0 notifications</h2><main><h1>Profile name</h1></main>",
+    )
+    .await;
+    let target = TargetSpec {
+        role: Some("heading".into()),
+        ordinal: Some(0),
+        ..TargetSpec::default()
+    };
+    let candidates = worker_pool::observation_or_default(worker.observation())
+        .collect_candidates(&page_id, &target)
+        .await
+        .unwrap();
+    let decision = dom_engine::resolve_candidates(
+        &target,
+        &candidates,
+        &dom_engine::ResolutionPolicy::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(&decision, dom_engine::ResolutionDecision::Resolved { candidate, .. }
+            if candidate.name.as_deref() == Some("Profile name")),
+        "{decision:?}"
+    );
+    worker.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
 async fn control_action_set_text_does_not_resubmit_on_readback_mismatch() {
     let root = tempfile::tempdir().unwrap();
     let (worker, page_id) = text_fixture(

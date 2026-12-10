@@ -5717,6 +5717,28 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         }
     }
 
+    async fn leave(&self, prepared: &FirefoxPreparedControl) -> Result<bool, CommandError> {
+        let selector = serde_json::to_string(&prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let script = worker_pool::typed_focus::LEAVE_FIELD_SCRIPT;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return false;{script}}})()"),
+                    "target": {"context": prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        Ok(response
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     async fn type_text(
         &self,
         page_id: &PageId,
