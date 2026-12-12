@@ -289,7 +289,8 @@ pub struct Server {
     /// Directories `workflow_run` reads workflow files from.
     workflow_dirs: Vec<std::path::PathBuf>,
     /// Recent file-workflow runs, for reruns with `runId` and `from`.
-    workflow_runs: std::sync::Mutex<std::collections::VecDeque<dispatch_workflow_run::StoredRun>>,
+    workflow_runs:
+        std::sync::Mutex<std::collections::VecDeque<Arc<dispatch_workflow_run::StoredRun>>>,
 }
 
 impl Server {
@@ -483,6 +484,10 @@ impl Server {
             // that already completed its handshake stays ready.
             self.pending_cancellations.lock().await.clear();
             self.workflow_handles.reset();
+            self.workflow_runs
+                .lock()
+                .expect("workflow runs lock")
+                .clear();
             self.boundary_executions.lock().await.clear();
             if *lifecycle != Lifecycle::Ready {
                 *lifecycle = Lifecycle::AwaitingInitializedNotification;
