@@ -12,7 +12,7 @@ const PAGE_CHANGE_MS: u64 = 10_000;
 const CONTROL_POLL_MS: u64 = 250;
 /// A rejection is read only after this long, and only on a quiet network, so
 /// a submit still in flight is not taken for one.
-const REJECTION_AFTER: Duration = Duration::from_secs(1);
+const REJECTION_AFTER: Duration = Duration::from_millis(200);
 /// Continuous network quiet that settles a change before it is trusted.
 const NETWORK_QUIET_MS: u64 = 300;
 /// Longest a seen change waits for the network to settle.
