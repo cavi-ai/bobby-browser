@@ -2619,6 +2619,38 @@ impl FirefoxCompanionWorker {
         }
     }
 
+    async fn read_form_projection(
+        &self,
+        page_id: &PageId,
+        expression: String,
+    ) -> Result<String, CommandError> {
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": expression,
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        response
+            .pointer("/result/value")
+            .or_else(|| response.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox BiDi returned an invalid form projection",
+                    false,
+                )
+            })
+    }
+
     async fn descend_frame_context(
         &self,
         context: &str,
@@ -4692,31 +4724,13 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         max_controls: Option<u32>,
     ) -> Result<Vec<Evidence>, CommandError> {
         let max_controls = max_controls.unwrap_or(512) as usize;
-        let context = self.context(page_id).await?;
-        let response = self
-            .transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": worker_pool::form_snapshot_expression_with_limit(page_id, max_controls),
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
+        let encoded = self
+            .read_form_projection(
+                page_id,
+                worker_pool::form_snapshot_expression_with_limit(page_id, max_controls),
             )
             .await?;
-        let encoded = response
-            .pointer("/result/value")
-            .or_else(|| response.get("value"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox BiDi returned an invalid form snapshot",
-                    false,
-                )
-            })?;
-        let snapshot = worker_pool::decode_form_snapshot(page_id.clone(), encoded, max_controls)?;
+        let snapshot = worker_pool::decode_form_snapshot(page_id.clone(), &encoded, max_controls)?;
         Ok(vec![
             Evidence::FormSnapshot { snapshot },
             self.evidence(InteractionPath::EngineNative),
@@ -5704,29 +5718,14 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         )
     }
 
-    async fn read_snapshot(
+    async fn read_control_structure(
         &self,
         page_id: &PageId,
-        after: bool,
-    ) -> Result<types::FormSnapshot, CommandError> {
-        let evidence = worker_pool::ObservationEngine::form_snapshot(self, page_id, None).await?;
-        evidence
-            .into_iter()
-            .find_map(|item| match item {
-                Evidence::FormSnapshot { snapshot } => Some(snapshot),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    if after {
-                        "missing post-action form snapshot"
-                    } else {
-                        "missing form snapshot"
-                    },
-                    after,
-                )
-            })
+    ) -> Result<Vec<types::RevealedControl>, CommandError> {
+        let encoded = self
+            .read_form_projection(page_id, worker_pool::form_structure_expression())
+            .await?;
+        worker_pool::decode_form_structure(&encoded)
     }
 
     async fn resolve(
