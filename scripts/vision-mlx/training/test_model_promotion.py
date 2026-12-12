@@ -21,7 +21,7 @@ from adapter_freshness import write_promotion_assessment
 from mlx_finetune import (
     MLXFineTuneConfig,
     build_training_metadata,
-    deduplicate_examples, load_snapshot, training_manifest,
+    deduplicate_examples, load_snapshot, prepare_training, read_scope, run_mlx_finetune, training_manifest,
 )
 
 
@@ -107,7 +107,7 @@ class ModelPromotionTests(unittest.TestCase):
             check_identity(metadata, "local/base", snapshot_digest(base))
 
     def test_shadow_rejects_a_foreign_profile_origin_and_reused_run_before_loading(self):
-        from site_shadow import read_scope, prepare, snapshot_digest
+        from site_shadow import prepare, snapshot_digest
         from types import SimpleNamespace
 
         def capture(step, visit=1, journey="primary"):
@@ -119,7 +119,26 @@ class ModelPromotionTests(unittest.TestCase):
         def write(path, *rows):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
+        config = MLXFineTuneConfig(
+            schema="v1", input_path=self.corpus, snapshot=self.root / "snapshot",
+            profile_id="b"*64, site_id="a"*64, output_dir=self.root / "models",
+        )
+        for override, reason in [
+            ({"site_id": "c"*64}, "profile or origin"),
+            ({"profile_id": "c"*64}, "profile or origin"),
+            ({"corpus_schema": "diagnostic"}, "image-free"),
+            ({"stuck": "challengePresent"}, "unresolved"),
+        ]:
+            write(self.corpus, capture("a"), {**capture("b"), **override})
+            with self.assertRaisesRegex(ValueError, reason):
+                run_mlx_finetune(config)
+            self.assertFalse(config.output_dir.exists())
         write(self.corpus, capture("a"), capture("b"))
+        training, validation, _ = prepare_training(config)
+        self.assertEqual((len(training), len(validation)), (1, 1))
+        config.site_id = None
+        with self.assertRaisesRegex(ValueError, "digests"):
+            prepare_training(config)
         for profile, site in [("b"*64,"c"*64),("c"*64,"a"*64)]:
             with self.assertRaisesRegex(ValueError, "profile or origin"):
                 read_scope(self.corpus, profile, site)
