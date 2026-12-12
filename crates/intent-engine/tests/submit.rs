@@ -24,6 +24,8 @@ struct CallLog {
     clear_form_on_network_quiet: bool,
     observe_submit_disappearance: bool,
     observe_rejection: bool,
+    redirect_on_network_quiet: bool,
+    redirected: bool,
 }
 
 struct FakeBrowser {
@@ -120,22 +122,37 @@ impl IntentBrowser for FakeBrowser {
         }
         if clear_form || observe_rejection {
             match &command.condition {
+                WaitCondition::Url { .. } if observe_rejection => {
+                    let redirected = self.calls.lock().expect("call log").redirected;
+                    return Ok(vec![Evidence::Wait {
+                        condition: command.condition.clone(),
+                        elapsed_ms: 0,
+                        observations: 1,
+                        excluded_classes: Vec::new(),
+                        observed: Some(if redirected {
+                            "https://example.test/thanks".into()
+                        } else {
+                            "https://example.test/form".into()
+                        }),
+                    }]);
+                }
                 WaitCondition::Element { .. } => {
                     tokio::time::sleep(std::time::Duration::from_millis(command.timeout_ms)).await;
                     return Err(unsupported("submit control still visible"));
                 }
                 WaitCondition::NetworkQuiet { idle_ms, .. } => {
                     tokio::time::sleep(std::time::Duration::from_millis(*idle_ms)).await;
+                    let mut log = self.calls.lock().expect("call log");
+                    log.redirected = log.redirect_on_network_quiet;
                     if clear_form {
-                        self.calls.lock().expect("call log").form_snapshot =
-                            Some(types::FormSnapshot {
-                                schema_version: types::FORM_SNAPSHOT_SCHEMA_VERSION,
-                                page_id: PageId::new(),
-                                forms: Vec::new(),
-                                unowned_controls: Vec::new(),
-                                truncated: false,
-                                page_busy: false,
-                            });
+                        log.form_snapshot = Some(types::FormSnapshot {
+                            schema_version: types::FORM_SNAPSHOT_SCHEMA_VERSION,
+                            page_id: PageId::new(),
+                            forms: Vec::new(),
+                            unowned_controls: Vec::new(),
+                            truncated: false,
+                            page_busy: false,
+                        });
                     }
                     return Ok(Vec::new());
                 }
@@ -671,6 +688,46 @@ async fn implicit_rejection_can_settle_before_the_rejection_floor() {
     );
     let elapsed = started.elapsed().as_millis();
     assert!((1_000..1_200).contains(&elapsed), "rejected in {elapsed}ms");
+    assert_eq!(calls.lock().expect("call log").clicks.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redirect_during_settling_precedes_form_rejection() {
+    let calls = Arc::new(Mutex::new(CallLog {
+        form_snapshot: Some(email_snapshot(false)),
+        observe_rejection: true,
+        redirect_on_network_quiet: true,
+        ..CallLog::default()
+    }));
+    let browser = FakeBrowser {
+        candidates: Arc::new(vec![button("Submit")]),
+        calls: Arc::clone(&calls),
+        click_evidence: Vec::new(),
+        click_error: None,
+        wait_evidence: Vec::new(),
+        wait_error: None,
+    };
+    let outcome = IntentEngine::execute(
+        &IntentCommand::SubmitAndVerify(SubmitAndVerifyIntent {
+            purpose: "Submit".into(),
+            hints: IntentHints {
+                role: Some("button".into()),
+                ..IntentHints::default()
+            },
+            expected_state: None,
+        }),
+        &PageId::new(),
+        &browser,
+        &VisionContext::default(),
+    )
+    .await;
+    let IntentOutcome::Completed { evidence } = outcome else {
+        panic!("the page redirected while settling: {outcome:?}");
+    };
+    assert!(evidence.iter().any(|item| matches!(
+        item,
+        Evidence::IntentExecution { record } if record.verification == "urlChanged"
+    )));
     assert_eq!(calls.lock().expect("call log").clicks.len(), 1);
 }
 
