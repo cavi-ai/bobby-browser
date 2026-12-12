@@ -2473,7 +2473,7 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
         .ok()
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "internal".to_owned());
-    let mut diagnostic = match interface_error.required_capability {
+    let diagnostic = match interface_error.required_capability {
         Some(capability) => format!(
             "Runtime interface error: {code} (requires {})",
             capability.as_str()
@@ -2483,18 +2483,11 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
     // MCP clients are external agents: the message may carry secrets, so only
     // an allowlisted, operator-actionable diagnostic crosses this boundary.
     let safe_diagnostic = browser_launch_diagnostic(&interface_error.message);
-    // Hosts commonly render only `error.message`, so an allowlisted diagnostic
-    // parked in `data` reaches no one. Carry it on the message too, or the
-    // agent sees a bare code that blames its arguments for an environment fault.
-    if let Some(safe_diagnostic) = safe_diagnostic.as_deref() {
-        diagnostic.push_str(": ");
-        diagnostic.push_str(safe_diagnostic);
-    }
     interface_error.message = "runtime interface request failed".to_owned();
-    let repair = if safe_diagnostic.is_some() {
-        crate::repair::browser_launch_repair()
-    } else if interface_error.reconciliation_required {
+    let repair = if interface_error.reconciliation_required {
         crate::repair::unresolved_outcome_repair()
+    } else if safe_diagnostic.is_some() {
+        crate::repair::browser_launch_repair()
     } else {
         crate::repair::repair_for_code(&code)
             .unwrap_or_else(|| crate::repair::repair_for_rpc_code(INTERFACE_ERROR))
@@ -3091,6 +3084,13 @@ mod tests {
         let conflict = interface_error_response(json!(10), error(false));
         let message = conflict["error"]["message"].as_str().unwrap();
         assert!(message.contains("Mint a fresh"), "{message}");
+
+        let mut launch = error(true);
+        launch.message = format!("{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} {}", "x".repeat(2048));
+        let unresolved = interface_error_response(json!(11), launch);
+        let message = unresolved["error"]["message"].as_str().unwrap();
+        assert!(message.len() <= MAX_INTERFACE_ERROR_MESSAGE_BYTES);
+        assert!(message.contains("Do not retry"), "{message}");
     }
 
     #[test]
@@ -3119,7 +3119,7 @@ mod tests {
     #[test]
     fn interface_error_message_carries_the_allowlisted_diagnostic_and_repair_action() {
         let diagnostic = format!(
-            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} failed to bind companion server on 127.0.0.1:9876 (Address already in use); run `bobby doctor`"
+            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} Timeout while resolving websocket URL from browser process"
         );
         let response = interface_error_response(
             json!(9),
@@ -3136,7 +3136,8 @@ mod tests {
             },
         );
         let message = response["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&diagnostic), "{message}");
+        assert_eq!(message.matches(&diagnostic).count(), 1, "{message}");
+        assert!(!message.contains("Firefox"), "{message}");
         let repair_action = crate::repair::browser_launch_repair()["action"]
             .as_str()
             .unwrap()

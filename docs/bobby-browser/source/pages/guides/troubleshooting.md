@@ -38,7 +38,7 @@ Retention moved past your cursor. Re-read durable state and resume from the earl
 
 - The default engine is Firefox. If doctor warns about BiDi, run `bobby firefox-start` and pair again. See [Firefox companion](firefox-companion.md).
 - Chromium needs an installed browser. Set `BOBBY_CHROME_EXECUTABLE` when it is not in a standard location.
-- `engineUnreachable` means the configured engine did not answer. Run `bobby doctor`, fix what it names, and resend the request unchanged.
+- `engineUnreachable` means the configured engine did not answer. Run `bobby doctor` and resolve the reported issue before retrying session creation. Preserve existing sessions and check any unresolved outcome first.
 
 ## Configuration and credential paths
 
