@@ -211,7 +211,7 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: extract_structured_schema, args: ExtractStructuredArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (false, false, false, true) }
-    form_snapshot { order: 34, title: "Form snapshot", description: "Read form controls, values and validity (passwords redacted). Use control IDs as field names in intent_complete_form. Requires page:read.",
+    form_snapshot { order: 34, title: "Form snapshot", description: "Read form controls, values and validity (passwords redacted). Use accessible names to target fields in intent_complete_form. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: form_snapshot_input_schema, args: FormSnapshotArgs,
         phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     inspect { order: 26, title: "Inspect page", description: "Read a page's visible text, optionally scoped to one element by selector or target, with HTML on request. Requires browser:mutate.",
@@ -439,6 +439,7 @@ mod tests {
             "whole-form intent must explain that fields resolve just-in-time and name revealedBy as the activation hook for a field that only appears once revealed"
         );
         assert!(complete.contains("intent_dismiss_obstruction"));
+        assert!(tool_description("form_snapshot").contains("Use accessible names to target fields"));
         let observe = tool_description("workflow_observe");
         assert!(observe.contains("includeForms") && observe.contains("form_snapshot"));
 
