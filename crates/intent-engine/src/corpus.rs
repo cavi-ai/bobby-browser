@@ -418,33 +418,23 @@ fn has_credential_marker(text: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// Match a resolved (role, name) onto the candidates the model saw. Exact
-/// name match, then case-insensitive; duplicates resolve to the first, and
-/// the mismatch is visible via `resolved_element` in the record.
+/// Resolve a pre-action hit only when its role and name identify one prompt row.
+/// Repeated names remain unknown, including case-only variants.
 pub fn match_resolved(
     candidates: &[CorpusCandidate],
     resolved: &(String, String),
 ) -> Option<usize> {
     let (role, name) = resolved;
-    if name.is_empty() {
+    if role.trim().is_empty() || name.trim().is_empty() {
         return None;
     }
-    let role_matches =
-        |candidate: &&CorpusCandidate| role.is_empty() || candidate.role.eq_ignore_ascii_case(role);
-    candidates
+    let name = name.to_lowercase();
+    let mut matches = candidates
         .iter()
-        .position(|c| c.name.as_str() == name.as_str() && role_matches(&c))
-        .or_else(|| {
-            let lowered = name.to_lowercase();
-            candidates
-                .iter()
-                .position(|c| c.name.to_lowercase() == lowered && role_matches(&c))
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .position(|c| c.name.as_str() == name.as_str())
-        })
+        .enumerate()
+        .filter(|(_, c)| c.role.eq_ignore_ascii_case(role) && c.name.to_lowercase() == name);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 /// Serialize a vision action without runtime-owned text or extracted values.
@@ -546,10 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_resolved_role_falls_back_to_name_only() {
+    fn empty_resolved_role_is_unknown() {
         let candidates = vec![candidate("combobox", "Plan")];
         let resolved = (String::new(), "Plan".into());
-        assert_eq!(match_resolved(&candidates, &resolved), Some(0));
+        assert_eq!(match_resolved(&candidates, &resolved), None);
     }
 
     #[test]
@@ -560,10 +550,17 @@ mod tests {
     }
 
     #[test]
-    fn wrong_role_falls_back_to_name_only_match() {
+    fn wrong_role_is_unknown() {
         let candidates = vec![candidate("button", "Save")];
         let resolved = ("link".into(), "Save".into());
-        assert_eq!(match_resolved(&candidates, &resolved), Some(0));
+        assert_eq!(match_resolved(&candidates, &resolved), None);
+    }
+
+    #[test]
+    fn duplicate_role_and_name_are_unknown() {
+        let candidates = vec![candidate("button", "Save"), candidate("button", "save")];
+        let resolved = ("button".into(), "Save".into());
+        assert_eq!(match_resolved(&candidates, &resolved), None);
     }
 
     #[test]
