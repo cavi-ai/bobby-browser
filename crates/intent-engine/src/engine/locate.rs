@@ -228,9 +228,8 @@ pub(super) async fn locate(
             )),
         )
     };
-    browser.await_target(page_id, request.target).await;
     let census = browser
-        .collect_candidates(page_id, request.target)
+        .wait_and_collect_candidates(page_id, request.target)
         .await
         .map_err(|error| {
             failure(

@@ -93,24 +93,25 @@ impl Server {
                     .await
             }
             "intent_complete_form" => {
-                let mut input: IntentCompleteFormArgs = match bounded_parse(call.arguments) {
+                let input: IntentCompleteFormArgs = match bounded_parse(call.arguments) {
                     Ok(input) => input,
                     Err(()) => return invalid_params_reason(id, "malformedArguments"),
                 };
+                let mut fields: Vec<types::CompleteFormField> =
+                    input.fields.into_iter().map(Into::into).collect();
                 // `intent_fill`'s top-level `hints` shape is only unambiguous
                 // here when there is exactly one field to apply it to, and
                 // that field carries no hints of its own to be overwritten.
                 // Anything else (no single target, or a conflicting field
                 // hint already set) is rejected rather than guessed at.
-                if let Some(hints) = input.hints.take() {
-                    match input.fields.as_mut_slice() {
+                if let Some(hints) = input.hints {
+                    match fields.as_mut_slice() {
                         [field] if hints_are_empty(&field.hints) => field.hints = hints,
                         _ => return invalid_params_reason(id, "hintsPerField"),
                     }
                 }
                 let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
-                let field_names = input
-                    .fields
+                let field_names = fields
                     .iter()
                     .map(|field| field.name.clone())
                     .collect::<Vec<_>>();
@@ -133,7 +134,7 @@ impl Server {
                         })
                         .map(str::to_owned)
                 };
-                if input.fields.iter().any(|field| control_id(field).is_some()) {
+                if fields.iter().any(|field| control_id(field).is_some()) {
                     if let Ok(snapshot) = self
                         .runtime
                         .form_snapshot(
@@ -144,7 +145,7 @@ impl Server {
                         )
                         .await
                     {
-                        for field in &mut input.fields {
+                        for field in &mut fields {
                             if let Some(target) = control_id(field)
                                 .and_then(|id| control_target_from_snapshot(&snapshot, &id))
                             {
@@ -155,7 +156,7 @@ impl Server {
                 }
                 let intent = types::IntentCommand::CompleteForm(types::CompleteFormIntent {
                     purpose: input.purpose,
-                    fields: input.fields,
+                    fields,
                 });
                 match apply_idempotency_key(&mut context, input.idempotency_key) {
                     Ok(()) => {}
@@ -485,7 +486,7 @@ impl Server {
                 };
                 let intent = types::IntentCommand::Extract(types::ExtractIntent {
                     purpose: input.purpose,
-                    fields: input.fields,
+                    fields: input.fields.into_iter().map(Into::into).collect(),
                 });
                 match apply_idempotency_key(&mut context, input.idempotency_key) {
                     Ok(()) => {}

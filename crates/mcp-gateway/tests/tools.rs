@@ -3123,7 +3123,6 @@ async fn intent_complete_form_never_snapshots_for_a_plain_field_name() {
                     "purpose":"enter contact details",
                     "fields":[{
                         "name":"email",
-                        "purpose":"applicant email",
                         "value":{"kind":"setText","value":"a@example.test"}
                     }]
                 }
@@ -3131,12 +3130,60 @@ async fn intent_complete_form_never_snapshots_for_a_plain_field_name() {
         ))
         .await
         .unwrap();
-    assert!(response["error"].is_null(), "{response}");
+    let outcome = &response["result"]["structuredContent"];
+    assert_eq!(outcome["error"]["code"], "targetNotFound", "{response}");
+    assert!(
+        outcome["evidence"].as_array().unwrap().iter().any(|item| {
+            item["kind"] == "intentExecution" && item["record"]["purpose"] == "email"
+        }),
+        "{response}"
+    );
     assert_eq!(
         live.form_calls(),
         0,
         "a plain field name must never trigger a form snapshot"
     );
+}
+
+#[tokio::test]
+async fn intent_extract_uses_the_field_name_only_when_purpose_is_omitted() {
+    let live = live_server_for_control_id_resolution().await;
+    common::initialize(&live.server).await;
+    let mut next_id = 1030;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    for (field, purpose) in [
+        (json!({"name":"Display name"}), "Display name"),
+        (
+            json!({"name":"displayName","purpose":"Full name"}),
+            "Full name",
+        ),
+    ] {
+        next_id += 1;
+        let response = live
+            .server
+            .handle_message(request(
+                next_id,
+                "tools/call",
+                json!({"name":"intent_extract","arguments":{
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "purpose":"read profile",
+                    "fields":[field]
+                }}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["status"], "completed",
+            "{response}"
+        );
+        let target = live.probe.last_collect_candidates_target.lock().unwrap();
+        assert_eq!(
+            target.as_ref().and_then(|target| target.text.as_ref()),
+            Some(&types::TextMatch::Contains(purpose.to_owned())),
+        );
+    }
 }
 
 // `intent_fill`'s top-level `hints` shape also parses on
@@ -3408,7 +3455,7 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
                     "purpose":"product fields",
                     "fields":[
                         {"name":"title","purpose":"product title","value":{"kind":"text"}},
-                        {"name":"link"}
+                        {"purpose":"product link"}
                     ]
                 }
             }),
@@ -3417,7 +3464,7 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         .unwrap();
     assert_eq!(
         nested["error"]["data"]["pointer"],
-        json!("/fields/1/purpose"),
+        json!("/fields/1/name"),
         "{nested}"
     );
     assert_eq!(nested["error"]["data"]["constraint"], json!("required"));

@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
@@ -313,9 +314,12 @@ pub(crate) fn inspect_schema() -> (Value, Vec<&'static str>) {
 }
 
 pub(crate) fn intent_complete_form_schema() -> (Value, Vec<&'static str>) {
+    let mut field = complete_form_field(&["name", "value"]);
+    field["if"] = json!({"required":["purpose"]});
+    field["else"] = json!({"properties":{"name":string(1, types::MAX_INTENT_PURPOSE_BYTES)}});
     (
         intent_properties(json!({
-            "fields":nonempty_array(json!({"$ref":"#/$defs/CompleteFormField"}), MAX_COLLECTION_ITEMS),
+            "fields":nonempty_array(field, MAX_COLLECTION_ITEMS),
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
             "screenshot":{"type":"boolean"}
         })),
@@ -356,7 +360,7 @@ pub(crate) fn intent_extract_schema() -> (Value, Vec<&'static str>) {
     (
         without_property(
             intent_properties(json!({
-                "fields":nonempty_array(json!({"$ref":"#/$defs/ExtractField"}), MAX_COLLECTION_ITEMS)
+                "fields":nonempty_array(extract_field(&["name"]), MAX_COLLECTION_ITEMS)
             })),
             "hints",
         ),
@@ -682,7 +686,7 @@ pub(crate) fn workflow_recover_schema() -> (Value, Vec<&'static str>) {
 pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
-            "profile": string(1, 128),
+            "profile": {"type":"string","minLength":1,"maxLength":128,"default":"default"},
             "includePostState":{"type":"boolean","description":"Include page state"},
             "proxy": nullable(string(0, 2048)),
             "executionPolicy": object(
@@ -701,7 +705,7 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
             "url": string(1, MAX_URL_BYTES),
             "callerKey": string(1, 128)
         }),
-        vec!["profile"],
+        vec![],
     )
 }
 
@@ -712,6 +716,20 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
 /// `command_execute` escape hatch collapses `envelope.command`; primitives
 /// without a named tool are documented in `bobby://primitives`.
 pub(crate) fn advertised_tool_schema(name: &str) -> Value {
+    static CACHE: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        crate::catalog::EVERY_TOOL
+            .iter()
+            .map(|&tool| (tool, build_advertised_tool_schema(tool)))
+            .collect()
+    });
+    cache
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| build_advertised_tool_schema(name))
+}
+
+fn build_advertised_tool_schema(name: &str) -> Value {
     let mut schema = tool_schema(name);
     // The draft URL is constant and MCP does not require it per tool; the
     // validation schema keeps it. ~80 bytes x 47 tools of pure connect fat.
@@ -807,9 +825,10 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("download_url", "maxBytes") => "Largest download accepted, in bytes.",
         ("download_url", "saveAs") => "Absolute path to save the file to.",
         ("screenshot", "saveAs") => "Same rules as download_url saveAs.",
+        ("workflow_start", "profile") => "Browser profile; defaults to default.",
         ("workflow_start", "callerKey") => "Job key echoed in evidenceKey.",
         ("download_url", "expectedContentType") => "Content type the response must have.",
-        ("intent_complete_form", "fields") => "Fields to fill, in order.",
+        ("intent_complete_form", "fields") => "Fields to fill in order. Field purpose defaults to name.",
         ("workflow_run", "workflow") => "Name in bobby://workflows.",
         ("workflow_run", "inputs") => "Its inputs.",
         ("workflow_run", "runId") => "Rerun this earlier run.",
@@ -818,7 +837,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("intent_enter_code", "hints") => "Names the code field; omit to use the one the page shows.",
         ("intent_enter_code", "submit") => "Press the step's submit control; default true.",
         ("intent_enter_code", "expectedState") => "Wait that proves the code was accepted; default is the page leaving the code step.",
-        ("intent_extract", "fields") => "Named fields to read.",
+        ("intent_extract", "fields") => "Named fields to read. Field purpose defaults to name.",
         ("intent_extract" | "extract_structured", "purpose") => "What to extract, in plain words.",
         ("extract_structured", "schema") => "JSON Schema the extracted value must match.",
         ("type_text", "value") => "Text.",
@@ -1289,7 +1308,7 @@ fn tool_argument_example(name: &str) -> Option<Value> {
             "sessionId": session,
             "url": "https://example.test/"
         }),
-        "workflow_start" => json!({"profile":"default"}),
+        "workflow_start" => json!({}),
         "workflow_observe" => json!({
             "workflowHandle":"wf_0123456789abcdef0123456789abcdef"
         }),
@@ -1732,6 +1751,20 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
 /// unchanged. Every entry also drops the constant `$schema` URL (see
 /// [`advertised_tool_schema`]).
 pub(crate) fn advertised_tool_output_schema(name: &str) -> Value {
+    static CACHE: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        crate::catalog::EVERY_TOOL
+            .iter()
+            .map(|&tool| (tool, build_advertised_tool_output_schema(tool)))
+            .collect()
+    });
+    cache
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| build_advertised_tool_output_schema(name))
+}
+
+fn build_advertised_tool_output_schema(name: &str) -> Value {
     let mut schema = advertised_output_shape(name);
     compact_advertised_schema(&mut schema);
     schema
@@ -2378,8 +2411,8 @@ fn definitions() -> Value {
             "height":{"type":"number"}
         }), &["x","y","width","height"]),
         "FillValue": {"oneOf": fill_values()},
-        "CompleteFormField": complete_form_field(),
-        "ExtractField": extract_field(),
+        "CompleteFormField": complete_form_field(&["name", "purpose", "value"]),
+        "ExtractField": extract_field(&["name", "purpose"]),
         "ExtractValueKind": {"oneOf": extract_value_kinds()},
         "AccessibilityTarget": accessibility_target(),
         "ViewportSize": object(json!({
@@ -2665,7 +2698,7 @@ fn intent_commands() -> Vec<Value> {
     ]
 }
 
-fn extract_field() -> Value {
+fn extract_field(required: &[&str]) -> Value {
     object(
         json!({
             "name":string(1, 256),
@@ -2673,7 +2706,7 @@ fn extract_field() -> Value {
             "hints":{"$ref":"#/$defs/IntentHints"},
             "value":{"$ref":"#/$defs/ExtractValueKind"}
         }),
-        &["name", "purpose"],
+        required,
     )
 }
 
@@ -2749,7 +2782,7 @@ fn fill_values() -> Vec<Value> {
     ]
 }
 
-fn complete_form_field() -> Value {
+fn complete_form_field(required: &[&str]) -> Value {
     object(
         json!({
             "name":string(1, MAX_STRING_BYTES),
@@ -2758,7 +2791,7 @@ fn complete_form_field() -> Value {
             "value":{"$ref":"#/$defs/FillValue"},
             "revealedBy":{"$ref":"#/$defs/IntentHints","description":"Activate this control first; the field appears after it."}
         }),
-        &["name", "purpose", "value"],
+        required,
     )
 }
 
@@ -4602,7 +4635,7 @@ mod tests {
     #[test]
     fn workflow_contract_schemas_bound_inputs_and_define_object_outputs() {
         let start = tool_schema("workflow_start");
-        assert_eq!(start["required"], json!(["profile"]));
+        assert_eq!(start["required"], json!([]));
         assert_eq!(start["properties"]["url"]["maxLength"], MAX_URL_BYTES);
 
         let observe = tool_schema("workflow_observe");

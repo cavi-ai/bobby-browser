@@ -242,7 +242,7 @@ impl Server {
     /// A named return type keeps the recursion through `call_tool` from
     /// making its future's `Send` depend on itself.
     fn call_step(&self, id: Value, params: Value) -> Boxed<'_> {
-        Box::pin(self.call_tool(id, params))
+        Box::pin(self.call_tool(id, params, None))
     }
 
     async fn builtin_step(

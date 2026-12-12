@@ -1158,6 +1158,11 @@ async fn submit_and_verify_refuses_a_pre_satisfied_expected_state_without_clicki
     let log = calls.lock().expect("call log");
     assert!(log.clicks.is_empty(), "no click may fire: {:?}", log.clicks);
     assert_eq!(log.waits.len(), 1, "only the pre-check wait");
+    assert!(
+        log.waits[0].timeout_ms >= 2_000,
+        "pre-check must allow late-rendered static content, got {}ms",
+        log.waits[0].timeout_ms
+    );
 }
 
 #[tokio::test]

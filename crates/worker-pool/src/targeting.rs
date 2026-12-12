@@ -732,12 +732,13 @@ impl ResolvedTarget {
             .await
     }
 
-    /// Anchors with a `download` attribute trigger a download on click, which
-    /// a plain click would otherwise drop silently in headless Chromium.
-    pub async fn is_download_link(&self, page: &Page) -> Result<bool, CommandError> {
+    pub async fn click_metadata(
+        &self,
+        page: &Page,
+    ) -> Result<(bool, Option<String>), CommandError> {
         self.eval(
             page,
-            "return el instanceof HTMLAnchorElement && el.hasAttribute('download')",
+            "const dl=el instanceof HTMLAnchorElement&&el.hasAttribute('download');return [dl,dl?null:(el.innerText||'')]",
         )
         .await
     }

@@ -173,6 +173,17 @@ async fn gateway_sessions_close_after_a_clean_close() {
     let rig = rig().await;
     let mut socket = connection_with_a_session(&rig).await;
     assert_eq!(listed_sessions(&rig).await, 1);
+    send(
+        &mut socket,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"runtime_info","arguments":{}}}),
+    )
+    .await;
+    let info = response(&mut socket, 3).await;
+    assert_eq!(
+        info["result"]["structuredContent"]["operationalMetrics"]["workflowCalls"]["lifecycle"], 2,
+        "{info}"
+    );
     socket.close(None).await.unwrap();
     while socket.next().await.is_some() {}
     assert_sessions_close(&rig, "clean close").await;
