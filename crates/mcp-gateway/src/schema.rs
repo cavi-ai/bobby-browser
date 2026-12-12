@@ -4708,11 +4708,11 @@ mod tests {
         );
         assert_eq!(
             WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES,
-            [types::Capability::BrowserMutate]
+            [types::Capability::PageRead]
         );
         assert_eq!(
             WORKFLOW_OBSERVE_OPERATION,
-            types::InterfaceOperation::SubmitCommand
+            types::InterfaceOperation::ReadPage
         );
     }
 
