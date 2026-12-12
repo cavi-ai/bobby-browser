@@ -7208,6 +7208,65 @@ pub async fn complete_form_verifies_reformatted_editor_paragraphs(rig: &Rig) {
     live.close().await;
 }
 
+pub async fn complete_form_does_not_snapshot_unrelated_values(rig: &Rig) {
+    let body = r#"<form>
+        <label>Given name <input id="given"></label>
+        <label id="next" hidden>Family name <input id="family"></label>
+        <label>Unrelated <input id="unrelated"></label>
+        </form><p id="reads">Unrelated snapshot reads: 0</p>
+        <script>
+          const given = document.getElementById('given');
+          const next = document.getElementById('next');
+          given.addEventListener('blur', () => { if (given.value) next.hidden = false; });
+          const unrelated = document.getElementById('unrelated');
+          const reads = document.getElementById('reads');
+          let count = 0;
+          const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          Object.defineProperty(unrelated, 'value', {
+            get() {
+              if (new Error().stack.includes('rawControl')) {
+                reads.textContent = `Unrelated snapshot reads: ${++count}`;
+              }
+              return nativeValue.get.call(this);
+            }
+          });
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/form", Route::Html(page("Form", body)))]).await;
+    let live = Live::open(rig, &site.url("/form")).await;
+    let filled = live
+        .call(
+            "intent_complete_form",
+            json!({"purpose":"Enter names","fields":[
+                {"name":"given","hints":{"role":"textbox","accessibleName":"Given name"},
+                 "value":{"kind":"setText","value":"Ada"}},
+                {"name":"family","hints":{"role":"textbox","accessibleName":"Family name"},
+                 "value":{"kind":"setText","value":"Lovelace"}}
+            ]}),
+        )
+        .await;
+    assert_eq!(filled["status"], "completed", "{filled}");
+    let action = filled["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "controlAction")
+        .expect("revealed control receipt");
+    assert_eq!(
+        action["action"]["revealedControls"][0]["accessibleName"],
+        "Family name"
+    );
+    let post_state = filled["postState"].to_string();
+    assert!(
+        post_state.contains("\"value\":\"Lovelace\""),
+        "{post_state}"
+    );
+    assert!(
+        post_state.contains("\"Unrelated snapshot reads: 0\""),
+        "{post_state}"
+    );
+    live.close().await;
+}
+
 /// type_text replaces a prefilled value unless told to append, and a value of
 /// only a line break presses Enter on the text already there.
 pub async fn type_text_replaces_a_prefilled_value(rig: &Rig) {
