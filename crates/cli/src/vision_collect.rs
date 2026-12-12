@@ -1,8 +1,6 @@
 //! Training-data collection for vision assist journeys.
 #![allow(dead_code)]
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -147,15 +145,17 @@ impl JourneyTrainingExample {
 pub struct JourneyDataCollector {
     config: CollectConfig,
     data_collector: Arc<VisionDataCollector>,
-    output_file: Option<PathBuf>,
-    examples: Vec<JourneyTrainingExample>,
+    total: usize,
+    successful: usize,
 }
 
 impl JourneyDataCollector {
     pub fn new(config: CollectConfig) -> Result<Self> {
-        // Create output directory
-        std::fs::create_dir_all(&config.output_dir).context("failed to create output directory")?;
-        set_private_dir_permissions(&config.output_dir)?;
+        if config.enabled {
+            std::fs::create_dir_all(&config.output_dir)
+                .context("failed to create output directory")?;
+            set_private_dir_permissions(&config.output_dir)?;
+        }
 
         let data_collector = Arc::new(VisionDataCollector::new(DataCollectorConfig {
             output_dir: config.output_dir.clone(),
@@ -166,8 +166,8 @@ impl JourneyDataCollector {
         Ok(Self {
             config,
             data_collector,
-            output_file: None,
-            examples: Vec::new(),
+            total: 0,
+            successful: 0,
         })
     }
 
@@ -226,7 +226,7 @@ impl JourneyDataCollector {
                 purpose: example.purpose.clone(),
                 intent_kind: example.intent_kind.clone(),
                 stuck: example.stuck.clone(),
-                screenshot_png_b64: Some(example.image_b64.clone()),
+                screenshot_png_b64: None,
                 corpus_screenshot_png_b64: Some(example.image_b64.clone()),
                 context: None,
             },
@@ -246,7 +246,11 @@ impl JourneyDataCollector {
             Some(example.model_name.clone()),
         );
 
-        self.examples.push(example.clone());
+        self.total += 1;
+        self.successful += usize::from(example.success);
+        if self.config.flush_interval_ms == 0 {
+            self.data_collector.flush();
+        }
         Ok(example)
     }
 
@@ -254,29 +258,21 @@ impl JourneyDataCollector {
     pub fn save(&self) -> Result<PathBuf> {
         let output_path = self.config.output_dir.join("training_data.jsonl");
 
-        let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&output_path)
-            .context("failed to open training data file")?;
-        set_private_file_permissions(&output_path)?;
-
-        for example in &self.examples {
-            let json = example.to_json();
-            file.write_all(json.as_bytes())
-                .context("failed to write training data")?;
-            file.write_all(b"\n").context("failed to write newline")?;
-        }
-
-        // Print summary
-        let total = self.examples.len();
-        let success = self.examples.iter().filter(|e| e.success).count();
-        let failed = total - success;
+        // The collector already owns the append path. Reopening with truncate
+        // would overwrite earlier journeys and race pending writes.
+        self.data_collector.flush();
+        let stats = self.data_collector.collection_stats();
+        anyhow::ensure!(
+            stats.pending == 0
+                && stats.dropped == 0
+                && stats.written >= self.total
+                && output_path.is_file(),
+            "collection incomplete: {} written, {} pending, {} dropped",
+            stats.written,
+            stats.pending,
+            stats.dropped
+        );
+        let (total, success, failed) = self.stats();
 
         println!("\n=== Training Dataset Summary ===");
         println!("Total examples: {total}");
@@ -289,10 +285,7 @@ impl JourneyDataCollector {
 
     /// Get collection statistics.
     pub fn stats(&self) -> (usize, usize, usize) {
-        let total = self.examples.len();
-        let success = self.examples.iter().filter(|e| e.success).count();
-        let failed = total - success;
-        (total, success, failed)
+        (self.total, self.successful, self.total - self.successful)
     }
 }
 
@@ -329,17 +322,6 @@ fn set_private_dir_permissions(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn set_private_dir_permissions(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -482,6 +464,8 @@ mod tests {
             ..CollectConfig::default()
         })
         .unwrap();
+        let path = temp.path().join("vision/training_data.jsonl");
+        std::fs::write(&path, "{\"prior\":true}\n").unwrap();
         for kind in [
             "clickCandidate",
             "typeIntoCandidate",
@@ -507,13 +491,16 @@ mod tests {
                 .unwrap();
         }
 
-        let records = std::fs::read_to_string(temp.path().join("vision/training_data.jsonl"))
+        assert_eq!(collector.save().unwrap(), path);
+        assert_eq!(collector.save().unwrap(), path);
+        let records = std::fs::read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(records.len(), 3);
-        for (record, kind) in records.iter().zip([
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0]["prior"], true);
+        for (record, kind) in records.iter().skip(1).zip([
             "clickCandidate",
             "typeIntoCandidate",
             "extractFromCandidate",
