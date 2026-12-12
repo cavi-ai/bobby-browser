@@ -70,7 +70,7 @@ pub(crate) fn candidate_limit_repair() -> Value {
 }
 
 pub(crate) fn browser_launch_repair() -> Value {
-    repair("Environment problem, not a bad argument: run `bobby doctor`; another runtime (bobby serve/cdp/mcp-stdio or a stray mcp-gateway) may own the Firefox companion port (default 127.0.0.1:9876) or the BiDi endpoint. Stop it, start and Pair the companion if needed, or point this runtime at a free companionBind, then retry session_create.")
+    repair("Run `bobby doctor` to check the configured engine. Preserve existing sessions. Retry session creation only after resolving the reported launch issue.")
 }
 
 pub(crate) fn duplicate_request_id_repair() -> Value {
@@ -156,9 +156,7 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
         "deadlineExceeded" => {
             "Confirm the condition is reachable, then retry with a longer timeout or deadline."
         }
-        "browserLaunchFailed" => {
-            "Environment problem, not a bad call; retry session_create and escalate if it persists."
-        }
+        "browserLaunchFailed" | "engineUnreachable" => return Some(browser_launch_repair()),
         "browserCommandFailed" => {
             "Retry the same call; recreate the session or page if it keeps failing."
         }
@@ -257,9 +255,6 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
             "Match the client's interface version to the one runtime_info advertises."
         }
         "unsupportedOperation" => "Check the tool name against tools/list.",
-        "engineUnreachable" => {
-            "The configured browser engine did not answer; the call itself was fine. Run `bobby doctor`, start or re-point the engine it names, then resubmit unchanged."
-        }
         _ => return None,
     };
     Some(repair(action))

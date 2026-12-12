@@ -383,8 +383,8 @@ async fn a_launch_deadline_keeps_the_allowlisted_launch_diagnostic() {
     let types::RuntimeError::EngineUnreachable(message) = error else {
         panic!("expected EngineUnreachable, got {error:?}");
     };
-    assert!(
-        message.starts_with("browser launch failed: BiDi connection deadline exceeded;"),
-        "{message}"
+    assert_eq!(
+        message,
+        "browser launch failed: BiDi connection deadline exceeded"
     );
 }
