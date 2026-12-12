@@ -97,3 +97,27 @@ fn meter_counts_full_serialized_json_responses_in_utf8_bytes() {
         }
     );
 }
+
+#[test]
+fn observation_after_equivalent_post_state_spends_the_repeat_budget() {
+    use serde_json::json;
+    let state = json!({"status":"completed","pageId":"page","sessionId":"session","source":"live","observationOutcome":{"evidence":["before"]}});
+    let start = json!({"result":{"structuredContent":{"postStateStatus":{"status":"available"},"postState":state},"content":[{"type":"text","text":"ok"},{"type":"image","data":"AA=="}]}});
+    let mut structured = journey_budget::Trial::structured_only();
+    structured.record("workflow_start", &start);
+    assert!(structured.check(1).is_err());
+    for (changed, accepted) in [(false, false), (true, true)] {
+        let mut trial = journey_budget::Trial::default();
+        trial.record("workflow_start", &start);
+        let mut next = state.clone();
+        if changed {
+            next["observationOutcome"]["evidence"] = json!(["after"]);
+        }
+        trial.record(
+            "workflow_observe",
+            &json!({"result":{"structuredContent":next}}),
+        );
+        assert_eq!(trial.check(2).is_ok(), accepted);
+        assert_eq!((trial.text_bytes, trial.image_base64_bytes), (2, 4));
+    }
+}
