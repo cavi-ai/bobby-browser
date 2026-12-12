@@ -216,9 +216,8 @@ enum CliCommand {
         /// Override the provider model (required to select a non-default MLX model)
         #[arg(long, value_name = "MODEL")]
         vision_model: Option<String>,
-        /// OpenAI-compatible server that holds the MLX model, such as one
-        /// `mlx-agent serve` started (selects mlx; an empty value clears it)
-        #[arg(long, value_name = "URL")]
+        /// MLX server URL, or `mlx-workbench` with the exact Vision slot model path (empty clears)
+        #[arg(long, value_name = "URL|mlx-workbench")]
         vision_model_server: Option<String>,
         /// Explicitly allow downloading the selected MLX model
         #[arg(long, requires = "vision_model")]
@@ -1353,7 +1352,11 @@ fn configured_vision_proxy_args(config_cli: Option<PathBuf>) -> Result<VisionPro
         spawn_server: provider.eq_ignore_ascii_case("mlx"),
         server_script: None,
         python: config.vision.python.clone(),
-        model_server: config.vision.model_server.clone(),
+        model_server: vision_readiness::resolve_model_server_url(
+            provider,
+            &profile.model,
+            config.vision.model_server.as_deref(),
+        )?,
         collect_training_data: config.vision.collect_training_data,
         training_data_dir: config.vision.training_data_dir.display().to_string(),
         api_key_env: profile.api_key_env.clone(),
