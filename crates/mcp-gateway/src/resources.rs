@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::PathBuf,
     sync::Arc,
@@ -17,13 +17,6 @@ use types::{
 };
 
 const MAX_DOWNLOAD_PREVIEW_BYTES: usize = 4 * 1024;
-pub(crate) const MAX_LISTED_ARTIFACTS: usize = 64;
-
-#[derive(Default)]
-struct ArtifactCatalogEntries {
-    map: BTreeMap<String, (SessionId, ArtifactReference)>,
-    order: VecDeque<String>,
-}
 
 struct DownloadPreview {
     filename: String,
@@ -34,7 +27,7 @@ struct DownloadPreview {
 #[derive(Clone)]
 pub struct ArtifactResources {
     reader: Option<ArtifactReader>,
-    entries: Arc<RwLock<ArtifactCatalogEntries>>,
+    entries: Arc<RwLock<BTreeMap<String, (SessionId, ArtifactReference)>>>,
     max_entries: usize,
     artifact_store: Option<ArtifactStore>,
     downloads_root: Option<PathBuf>,
@@ -65,7 +58,7 @@ impl Default for ArtifactResources {
     fn default() -> Self {
         Self {
             reader: None,
-            entries: Arc::new(RwLock::new(ArtifactCatalogEntries::default())),
+            entries: Arc::new(RwLock::new(BTreeMap::new())),
             max_entries: 1,
             artifact_store: None,
             downloads_root: None,
@@ -81,7 +74,7 @@ impl ArtifactResources {
         assert!(max_entries > 0, "artifact resource bound must be positive");
         Self {
             reader: Some(reader),
-            entries: Arc::new(RwLock::new(ArtifactCatalogEntries::default())),
+            entries: Arc::new(RwLock::new(BTreeMap::new())),
             max_entries,
             artifact_store: None,
             downloads_root: None,
@@ -130,13 +123,10 @@ impl ArtifactResources {
     ) -> Result<(), ArtifactCatalogFull> {
         let artifact_id = reference.artifact_id().to_owned();
         let mut entries = self.entries.write().await;
-        if !entries.map.contains_key(&artifact_id) {
-            if entries.map.len() >= self.max_entries {
-                return Err(ArtifactCatalogFull);
-            }
-            entries.order.push_back(artifact_id.clone());
+        if !entries.contains_key(&artifact_id) && entries.len() >= self.max_entries {
+            return Err(ArtifactCatalogFull);
         }
-        entries.map.insert(artifact_id, (session_id, reference));
+        entries.insert(artifact_id, (session_id, reference));
         Ok(())
     }
 
@@ -344,14 +334,13 @@ impl ArtifactResources {
         Ok((record, preview))
     }
 
-    pub(crate) async fn list_recent(&self, limit: usize) -> Vec<String> {
+    pub(crate) async fn list(&self) -> Vec<String> {
         #[cfg(test)]
         if let Some(gate) = &self.list_test_gate {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        let entries = self.entries.read().await;
-        entries.order.iter().rev().take(limit).cloned().collect()
+        self.entries.read().await.keys().cloned().collect()
     }
 
     pub(crate) async fn filter_admitted(&self, ids: &BTreeSet<String>) -> Vec<String> {
@@ -365,7 +354,7 @@ impl ArtifactResources {
         }
         let entries = self.entries.read().await;
         ids.iter()
-            .filter(|id| entries.map.contains_key(id.as_str()))
+            .filter(|id| entries.contains_key(id.as_str()))
             .cloned()
             .collect()
     }
@@ -379,7 +368,7 @@ impl ArtifactResources {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
-        let Some((session_id, reference)) = self.entries.read().await.map.get(artifact_id).cloned()
+        let Some((session_id, reference)) = self.entries.read().await.get(artifact_id).cloned()
         else {
             return Ok(None);
         };
