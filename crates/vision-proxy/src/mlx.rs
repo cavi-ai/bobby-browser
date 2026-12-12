@@ -217,6 +217,15 @@ mod tests {
 
     #[tokio::test]
     async fn corpus_rows_name_the_served_model() {
+        collect_proposal(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_collector_open_failure_preserves_the_proposal() {
+        collect_proposal(true).await;
+    }
+
+    async fn collect_proposal(fail_open: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -247,9 +256,12 @@ mod tests {
                 flush_interval_ms: 0,
             },
         ));
+        if fail_open {
+            std::fs::create_dir(output_dir.join("training_data.jsonl")).unwrap();
+        }
         let served = "mlx-community/Qwen3.5-2B-4bit";
         let upstream = MlxUpstream::new(served.into(), format!("http://{address}"))
-            .with_data_collector(collector);
+            .with_data_collector(collector.clone());
 
         upstream
             .propose(ProposeInput {
@@ -263,6 +275,14 @@ mod tests {
             .await
             .unwrap();
 
+        collector.flush();
+        if fail_open {
+            let stats = collector.collection_stats();
+            assert_eq!((stats.written, stats.pending, stats.dropped), (0, 0, 1));
+            std::fs::remove_dir_all(output_dir).unwrap();
+            return;
+        }
+        assert_eq!(collector.collection_stats().written, 1);
         let rows = std::fs::read_to_string(output_dir.join("training_data.jsonl")).unwrap();
         let row: Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
         assert_eq!(row["model_name"], served);
