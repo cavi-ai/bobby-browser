@@ -228,7 +228,12 @@ impl JourneyDataCollector {
                 stuck: example.stuck.clone(),
                 screenshot_png_b64: None,
                 corpus_screenshot_png_b64: Some(example.image_b64.clone()),
-                context: None,
+                context: example
+                    .context
+                    .clone()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .context("invalid sanitized journey context")?,
             },
             example.model_response.as_ref().and_then(|r| {
                 let action = r.get("action").and_then(parse_model_action);
@@ -477,7 +482,10 @@ mod tests {
                     "target field".into(),
                     "fill".into(),
                     "targetMissing".into(),
-                    None,
+                    Some(serde_json::json!({
+                        "url": "https://example.org/form?field=value",
+                        "candidates": [{"role":"textbox", "name":"Name", "value":"private"}]
+                    })),
                     Some(serde_json::json!({
                         "confidence": 0.9,
                         "action": {"kind": kind, "index": 7},
@@ -505,6 +513,10 @@ mod tests {
             "typeIntoCandidate",
             "extractFromCandidate",
         ]) {
+            assert_eq!(record["context"]["url"], "https://example.org/form");
+            let candidate = &record["context"]["candidates"][0];
+            assert_eq!(candidate["name"], "Name");
+            assert!(candidate.get("value").is_none());
             assert_eq!(record["model_response"]["action"]["kind"], kind);
             assert_eq!(record["model_response"]["action"]["index"], 7);
         }
