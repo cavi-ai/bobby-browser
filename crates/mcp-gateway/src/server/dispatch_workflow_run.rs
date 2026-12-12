@@ -15,6 +15,9 @@ use crate::workflows::{self, Definition, LoadFailure};
 
 /// File-workflow runs a connection keeps for `runId` reruns.
 const MAX_STORED_RUNS: usize = 16;
+const HISTORY_BYTES: usize = 8 * MAX_FRAME_BYTES;
+const DETAILS_PREFIX: &str = "bobby://workflow-runs/";
+const CHUNK_BYTES: usize = MAX_FRAME_BYTES / 8;
 
 /// The settle wait `collectLinks` uses after opening the next page when
 /// `next` names none.
@@ -28,13 +31,13 @@ fn failed(code: &str, message: impl Into<String>) -> Value {
 
 /// A nested file is loaded once per enclosing step, so every iteration
 /// executes the same definition whose digest is bound to its results.
-type Dependencies = BTreeMap<String, Arc<Definition>>;
+type Dependencies = BTreeMap<String, Result<Arc<Definition>, Value>>;
 
 #[derive(Clone)]
 struct Binding {
     step: workflows::Fingerprint,
     skipped: bool,
-    children: BTreeMap<String, workflows::Fingerprint>,
+    children: BTreeMap<String, Option<workflows::Fingerprint>>,
 }
 
 struct Resume {
@@ -55,7 +58,11 @@ pub(super) struct StoredRun {
     session_id: types::SessionId,
     page_id: types::PageId,
     generation: u64,
-    entries: Vec<Value>,
+    details_id: uuid::Uuid,
+    replay_blocked: bool,
+    // Store the serialized, redacted result once, both for detail reads and
+    // reruns. In particular, do not keep an unbounded tree of cloned Values.
+    content: Box<str>,
     bindings: Vec<Binding>,
     stopped_at: Option<usize>,
 }
@@ -319,20 +326,21 @@ impl Server {
                 Err(message) => failed("workflowInputs", message),
             };
         }
-        let definition = if let Some(definition) = dependencies.get(name) {
-            Arc::clone(definition)
-        } else {
-            let definition = match workflows::load(&self.workflow_dirs, name) {
-                Ok((_, definition)) => Arc::new(definition),
-                Err(LoadFailure::NotFound) => {
-                    return failed("workflowNotFound", format!("no workflow named `{name}`"))
-                }
+        let loaded = dependencies.entry(name.to_owned()).or_insert_with(|| {
+            match workflows::load(&self.workflow_dirs, name) {
+                Ok((_, definition)) => Ok(Arc::new(definition)),
+                Err(LoadFailure::NotFound) => Err(failed(
+                    "workflowNotFound",
+                    format!("no workflow named `{name}`"),
+                )),
                 Err(LoadFailure::Invalid(_, error)) => {
-                    return failed("workflowInvalid", error.to_string())
+                    Err(failed("workflowInvalid", error.to_string()))
                 }
-            };
-            dependencies.insert(name.to_owned(), Arc::clone(&definition));
-            definition
+            }
+        });
+        let definition = match loaded {
+            Ok(definition) => Arc::clone(definition),
+            Err(reason) => return reason.clone(),
         };
         match workflows::resolve_inputs(&definition, &inputs) {
             Ok(inputs) => {
@@ -369,7 +377,7 @@ impl Server {
                     (None, None) => {}
                 }
                 if let Some(mut entry) = reused.next() {
-                    results.insert(step.id.clone(), entry["result"].clone());
+                    results.insert(step.id.clone(), entry["result"].take());
                     entry["reused"] = json!(true);
                     run.steps.push(entry);
                     continue;
@@ -425,7 +433,6 @@ impl Server {
                     (result, stop)
                 };
                 run.hoist_screenshots(&result);
-                entry["result"] = result.clone();
                 run.steps.push(entry);
                 if frame.depth == 0 {
                     bindings.push(Binding {
@@ -433,7 +440,9 @@ impl Server {
                         skipped: !runs,
                         children: loaded
                             .into_iter()
-                            .map(|(name, definition)| (name, definition.fingerprint()))
+                            .map(|(name, definition)| {
+                                (name, definition.ok().map(|file| file.fingerprint()))
+                            })
                             .collect(),
                     });
                 }
@@ -454,6 +463,12 @@ impl Server {
                     )
                 })
                 .collect();
+            // References no longer need the results. Move them into their
+            // final entries rather than holding a second full step tree.
+            for entry in &mut run.steps {
+                let id = entry["id"].as_str().expect("file step id");
+                entry["result"] = results.remove(id).expect("file step result");
+            }
             let mut value = run.into_value();
             value["outputs"] = Value::Object(outputs);
             FileRun {
@@ -502,7 +517,19 @@ impl Server {
                 Ok(inputs) => self.run_builtin(&frame, builtin, inputs).await,
                 Err(message) => return workflow_error(id, "workflowInputs", message),
             };
-            return self.tool_success(id, value).await;
+            return self
+                .finish_workflow(
+                    id,
+                    &input,
+                    workflow_id,
+                    generation,
+                    FileRun {
+                        value,
+                        bindings: Vec::new(),
+                        stopped_at: None,
+                    },
+                )
+                .await;
         }
         let definition = match workflows::load(&self.workflow_dirs, &input.workflow) {
             Ok((_, definition)) => definition,
@@ -531,30 +558,69 @@ impl Server {
                 Err(message) => return workflow_error(id, "workflowRun", message),
             },
         };
-        let run_id = input
-            .run_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let file = self
+            .run_file(&frame, &definition, inputs, resume, None)
+            .await;
+        self.finish_workflow(id, &input, workflow_id, generation, file)
+            .await
+    }
+
+    async fn finish_workflow(
+        &self,
+        id: Value,
+        input: &WorkflowRunArgs,
+        workflow_id: types::WorkflowId,
+        generation: u64,
+        run: FileRun,
+    ) -> Value {
         let FileRun {
             mut value,
             bindings,
             stopped_at,
-        } = self
-            .run_file(&frame, &definition, inputs, resume, None)
-            .await;
-        value["runId"] = json!(run_id);
-        self.store_run(StoredRun {
-            run_id,
-            workflow: definition.name,
-            workflow_id,
-            session_id: input.session_id,
-            page_id: input.page_id,
-            generation,
-            entries: value["steps"].as_array().unwrap().clone(),
-            bindings,
-            stopped_at,
-        });
-        self.tool_success(id, value).await
+        } = run;
+        let builtin = NamedWorkflow::parse(&input.workflow).is_some();
+        let run_id = input
+            .run_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if !builtin {
+            value["runId"] = json!(run_id);
+        }
+        let mut response = self.tool_success(id, value).await;
+        let result = &response["result"]["structuredContent"];
+        let Some(content) = crate::response_projection::limited_json(result, HISTORY_BYTES) else {
+            // Never let a prior prefix remain available after a larger rerun.
+            self.workflow_runs
+                .lock()
+                .expect("workflow runs lock")
+                .retain(|run| run.run_id != run_id);
+            crate::response_projection::limit_workflow(&mut response, None, None);
+            return response;
+        };
+        // Built-ins are not resumable. Only retain a potentially large one.
+        if !builtin || content.len() >= MAX_FRAME_BYTES / 4 {
+            let details_id = uuid::Uuid::new_v4();
+            let oversized = content.len() > MAX_FRAME_BYTES;
+            let kept = self.store_run(StoredRun {
+                run_id,
+                workflow: input.workflow.clone(),
+                workflow_id,
+                session_id: input.session_id.clone(),
+                page_id: input.page_id.clone(),
+                generation,
+                details_id,
+                content: content.into_boxed_str(),
+                replay_blocked: result["status"] == "needsReconciliation"
+                    || result.get("stoppedItem").is_some(),
+                bindings,
+                stopped_at,
+            });
+            if oversized {
+                let uri = kept.then(|| format!("{DETAILS_PREFIX}{details_id}/0"));
+                crate::response_projection::limit_workflow(&mut response, uri, None);
+            }
+        }
+        response
     }
 
     fn stored_run(
@@ -582,6 +648,9 @@ impl Server {
                 .is_some_and(|id| id != &stored.workflow_id)
         {
             return Err("run belongs to another session, page or workflow".into());
+        }
+        if stored.replay_blocked {
+            return Err("a stopped loop or uncertain action cannot be replayed. Check the destination and reconcile completed work first".into());
         }
         Ok(Arc::clone(stored))
     }
@@ -612,28 +681,85 @@ impl Server {
             }
             for (name, digest) in &binding.children {
                 if !workflows::load(&self.workflow_dirs, name)
-                    .is_ok_and(|(_, definition)| definition.fingerprint() == *digest)
+                    .is_ok_and(|(_, definition)| Some(definition.fingerprint()) == *digest)
                 {
                     return Err(format!("nested workflow `{name}` changed before `{from}`"));
                 }
             }
         }
+        #[derive(Deserialize)]
+        struct Saved {
+            steps: Vec<Value>,
+        }
+        let mut saved: Saved = serde_json::from_str(&stored.content)
+            .map_err(|_| "stored workflow result could not be read")?;
+        saved.steps.truncate(index);
         Ok(Resume {
-            entries: stored.entries[..index].to_vec(),
+            entries: saved.steps,
             bindings: stored.bindings[..index].to_vec(),
         })
     }
 
-    fn store_run(&self, run: StoredRun) {
+    fn store_run(&self, run: StoredRun) -> bool {
         let mut runs = self.workflow_runs.lock().expect("workflow runs lock");
         if run.generation != self.workflow_handles.generation() {
-            return;
+            return false;
         }
         runs.retain(|stored| stored.run_id != run.run_id);
-        if runs.len() == MAX_STORED_RUNS {
-            runs.pop_front();
+        let mut total =
+            run.content.len() + runs.iter().map(|item| item.content.len()).sum::<usize>();
+        while total > HISTORY_BYTES || runs.len() >= MAX_STORED_RUNS {
+            total -= runs
+                .pop_front()
+                .expect("nonempty run history")
+                .content
+                .len();
         }
         runs.push_back(Arc::new(run));
+        true
+    }
+
+    /// Called only when the final response (including optional mirrored text)
+    /// will not fit. Never point a stale receipt at a newer run's evidence.
+    pub(super) fn workflow_details_uri(&self, result: &Value) -> Option<String> {
+        let encoded = serde_json::to_string(result).ok()?;
+        let generation = self.workflow_handles.generation();
+        let runs = self.workflow_runs.lock().expect("workflow runs lock");
+        runs.iter()
+            .rev()
+            .find(|run| run.generation == generation && *run.content == encoded)
+            .map(|run| format!("{DETAILS_PREFIX}{}/0", run.details_id))
+    }
+
+    pub(super) fn workflow_details(&self, uri: &str) -> Option<Value> {
+        let location = uri.strip_prefix(DETAILS_PREFIX)?;
+        if !self.tool_available("workflow_run") {
+            return None;
+        }
+        let (id, offset) = location.split_once('/')?;
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        let start = offset.parse::<usize>().ok()?;
+        let generation = self.workflow_handles.generation();
+        let run = self
+            .workflow_runs
+            .lock()
+            .expect("workflow runs lock")
+            .iter()
+            .find(|run| run.details_id == id && run.generation == generation)
+            .cloned()?;
+        let text = &run.content;
+        if start >= text.len() || !text.is_char_boundary(start) {
+            return None;
+        }
+        let mut end = (start + CHUNK_BYTES).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut page = json!({"pageDerived":true,"chunk":&text[start..end]});
+        if end < text.len() {
+            page["nextUri"] = json!(format!("{DETAILS_PREFIX}{id}/{end}"));
+        }
+        Some(page)
     }
 }
 

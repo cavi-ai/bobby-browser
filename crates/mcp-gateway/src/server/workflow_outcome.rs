@@ -113,7 +113,9 @@ impl Run {
             self.failure = Some((tool.to_owned(), stop));
         }
         self.hoist_screenshots(&result);
-        self.steps.push(json!({"tool":tool,"result":result}));
+        let mut entry = json!({"tool":tool});
+        entry["result"] = result;
+        self.steps.push(entry);
     }
 
     pub(super) fn into_value(self) -> Value {
@@ -124,9 +126,9 @@ impl Run {
             "pageDerived":true,
             "workflow":self.workflow,
             "workflowId":self.workflow_id,
-            "steps":self.steps,
-            "evidence":self.screenshots
         });
+        value["steps"] = Value::Array(self.steps);
+        value["evidence"] = Value::Array(self.screenshots);
         if let Some((step, stop)) = self.failure {
             value["status"] = stop.status;
             value["stoppedAt"] = json!(step);
