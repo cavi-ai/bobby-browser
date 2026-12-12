@@ -1,4 +1,5 @@
 use super::*;
+use crate::targeting::TypingTarget;
 
 #[async_trait]
 impl crate::InputEngine for ChromiumWorker {
@@ -273,11 +274,17 @@ impl crate::InputEngine for ChromiumWorker {
             }
             resolved => resolved?,
         };
-        ensure_editable_control(&page, &resolved).await?;
+        let target_kind = resolved.typing_target(&page).await?;
+        if matches!(target_kind, TypingTarget::Uneditable) {
+            return Err(driver_error(
+                ErrorCode::InvalidRequest,
+                crate::typed_focus::NOT_EDITABLE_MESSAGE,
+            ));
+        }
         let _front = self.bring_page_to_front(&page).await;
         let mut humanization_evidence = None;
         let mut replaced = false;
-        let (observed, control_kind) = if resolved.is_checkable(&page).await? {
+        let (observed, control_kind) = if matches!(target_kind, TypingTarget::Checkable) {
             let checked = command.value.parse::<bool>().map_err(|_| {
                 driver_error(
                     ErrorCode::InvalidRequest,
@@ -288,7 +295,7 @@ impl crate::InputEngine for ChromiumWorker {
                 resolved.set_checked(&page, checked).await?.to_string(),
                 "checkable",
             )
-        } else if resolved.is_select(&page).await? {
+        } else if matches!(target_kind, TypingTarget::Select) {
             (
                 resolved.select_option(&page, &command.value).await?,
                 "select",

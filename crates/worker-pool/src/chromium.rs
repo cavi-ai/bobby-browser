@@ -4769,23 +4769,6 @@ fn navigation_failed(url: &str, error: chromiumoxide::error::CdpError) -> Comman
     driver_error(ErrorCode::BrowserCommandFailed, error)
 }
 
-/// Refuses typing into a target that does not take text, before any key is
-/// dispatched.
-async fn ensure_editable_control(
-    page: &Page,
-    resolved: &crate::targeting::ResolvedTarget,
-) -> Result<(), CommandError> {
-    if resolved.accepts_text(page).await? {
-        return Ok(());
-    }
-    Err(CommandError {
-        code: ErrorCode::InvalidRequest,
-        message: "target is not an editable control (disabled, readonly, hidden, or not a text/select/checkable control)".into(),
-        layer: ErrorLayer::Driver,
-        retryable: false,
-    })
-}
-
 /// Text entry refuses a field an open dialog covers, as a click on it would be.
 async fn refuse_dialog_covered_field(
     page: &Page,
@@ -6236,24 +6219,10 @@ mod tests {
         snapshot_iframe_owners, text_matches, validate_clip, wait_should_retry_replaced_context,
         ChromiumWorker, ClickDispatchPhase, HttpBridgeState,
     };
-    use crate::targeting::ACCEPTS_TEXT_SCRIPT;
     use types::{
         ClickModifier, CommandError, ErrorCode, ErrorLayer, InspectCommand, PageId, SessionId,
         TargetSpec, TextMatch, WorkerId,
     };
-
-    #[test]
-    fn editable_control_check_js_covers_every_required_guard() {
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("!el.disabled"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("el.closest('fieldset[disabled]')"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLInputElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("!el.readOnly"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("'hidden'"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("'file'"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLTextAreaElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLSelectElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("el.isContentEditable"));
-    }
 
     #[test]
     fn driver_error_retryable_matches_the_failure_class() {

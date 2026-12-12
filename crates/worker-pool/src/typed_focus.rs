@@ -10,6 +10,16 @@ pub const FOCUS_SETTLE_SCRIPT: &str = concat!(
     "\nreturn settleFocus(doc, el);",
 );
 
+pub(crate) const FOCUS_AND_SETTLE_SCRIPT: &str = concat!(
+    include_str!("page_scripts/settle_focus.js"),
+    "\nreturn focusAndSettle(el);",
+);
+
+pub const TYPING_TARGET_SCRIPT: &str = include_str!("page_scripts/typing_target.js");
+
+pub const NOT_EDITABLE_MESSAGE: &str =
+    "target is not an editable control (disabled, readonly, hidden, or not a text/select/checkable control)";
+
 /// Function body with `el` bound: whether focus left `el` for a frame from
 /// another origin, such as an inline menu opened as the field took focus.
 pub const FOREIGN_FRAME_FOCUS_SCRIPT: &str = "const a=el.ownerDocument.activeElement;if(!a||a===el||a.tagName!=='IFRAME')return false;try{return a.contentDocument===null}catch(e){return true}";
