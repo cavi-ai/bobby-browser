@@ -115,6 +115,13 @@ pub(super) async fn await_change(
         if check_rejection {
             if let submit_settlement::Observation::Looked(issues) = settlement.issues {
                 if !issues.is_empty() {
+                    // The page can navigate while the network is settling or
+                    // while validation is being read.
+                    if let Some(changed) =
+                        url_changed(page_id, browser, before, started, observations).await
+                    {
+                        return Ok(changed);
+                    }
                     return Ok(PageChange::Rejected { issues });
                 }
             }
