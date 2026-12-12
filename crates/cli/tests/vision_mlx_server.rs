@@ -355,6 +355,36 @@ async fn workbench_model_server_follows_the_saved_vision_port() {
     let saved = config::AppConfig::load(&config_path).unwrap().vision;
     assert_eq!(saved.model_server.as_deref(), Some("mlx-workbench"));
 
+    let reconnect = completion_server().await;
+    save_port(&reconnect);
+    let output = Command::new(env!("CARGO_BIN_EXE_bobby"))
+        .args([
+            "vision",
+            "connect",
+            "--yes",
+            "--provider",
+            "mlx",
+            "--activate",
+            "--config",
+        ])
+        .arg(&config_path)
+        .env("HOME", root.path())
+        .env("XDG_DATA_HOME", root.path())
+        .env_remove("BOBBY_BROWSER_CONFIG")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = config::AppConfig::load(&config_path).unwrap().vision;
+    assert_eq!(saved.selected_provider().unwrap().1.model, TEST_MODEL);
+    assert_eq!(saved.model_server.as_deref(), Some("mlx-workbench"));
+    assert_vision_probe(&reconnect);
+
     let second = completion_server().await;
     save_port(&second);
     let output = Command::new(env!("CARGO_BIN_EXE_bobby"))
