@@ -175,7 +175,7 @@ tools! {
     context_ask { order: 4, title: "Ask where a control is", description: "Memory-only control lookup. Requires page:read. Use workflow_observe with goal for live fallback.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: context_ask_schema, args: ContextAskArgs,
         phases: ACT | INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
-    context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Show the remembered form structure around a described control: its form, sibling controls, and per-intent success counters, marked as remembered rather than live-observed. Requires context:read. Returns nothing for an unknown site or control.",
+    context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Recall a control's form, siblings and per-intent success counts. Unknown sites or controls return nothing. Requires context:read.",
         capabilities: &[types::Capability::ContextRead], operation: Some(types::InterfaceOperation::ReadContext), schema: context_ask_schema, args: ContextNeighborsArgs,
         phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     control_action { order: 10, title: "Form control action", description: "Apply native action to a verbatim snapshot target and reread state. On failure with targetNotFound refresh form_snapshot. Requires browser:mutate; file:upload for setFiles.",
@@ -211,7 +211,7 @@ tools! {
     events_read { order: 25, title: "Read events", description: "Read retained events after a cursor. Requires session:read. It blocks until a newer event or deadline; notifications/bobby/event pushes the same frames. On failure, resume from the last cursor.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::SubscribeEvents), schema: events_read_schema, args: EventsReadArgs,
         phases: VERIFY, group: Workflow, hints: (true, false, false, false) }
-    extract_structured { order: 33, title: "Extract structured data", description: "Extract schema-shaped JSON from a page via the configured vision provider. Requires browser:mutate and vision:assist. Produces structured-extraction evidence with the schema-shaped value. On failure with visionAssistDenied, the session's vision policy or provider isn't enabled -- read the page with inspect or a11y_snapshot instead.",
+    extract_structured { order: 33, title: "Extract structured data", description: "Use vision to read schema-shaped JSON. Requires browser:mutate and vision:assist. On failure with visionAssistDenied, check the session policy and provider or use inspect or a11y_snapshot.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::VisionAssist,
@@ -248,13 +248,13 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_enter_code_schema, args: IntentEnterCodeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("EnterCode", "Boundary if it submits, else Reconciliable"), hints: (false, true, false, true) }
-    intent_extract { order: 14, title: "Extract fields", description: "Read named fields off the page without mutating it (Replayable). Requires browser:mutate and intent:execute. Produces one extraction result per named field, with a resolution path and error code for any that failed. On failure with notFound, the session or page id is stale -- call page_list; a single unresolved field is reported per field, not as a call failure.",
+    intent_extract { order: 14, title: "Extract fields", description: "Read named fields (Replayable). Requires browser:mutate and intent:execute. Each field reports its resolution path or error independently. On failure with notFound, refresh stale IDs via page_list.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_extract_schema, args: IntentExtractArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, page_derived: true, intent: ("Extract", "Replayable"), hints: (true, false, false, false) }
-    intent_fill { order: 15, title: "Fill control", description: "Fill one described form control and verify the value (Reconciliable). Requires browser:mutate and intent:execute. accessibleName may be a controlId from form_snapshot. Produces fill evidence carrying the browser's own validity state. On failure with verificationFailed, read the retained validation message and re-fill; on targetNotFound, take a fresh a11y_snapshot and pass the new target.",
+    intent_fill { order: 15, title: "Fill control", description: "Fill one control and verify validity (Reconciliable). Requires browser:mutate and intent:execute. accessibleName accepts a form_snapshot controlId. On failure with verificationFailed, correct the retained validation error. For targetNotFound, refresh the target via a11y_snapshot.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -266,7 +266,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_follow_schema, args: IntentFollowArgs,
         phases: EXPLORE | INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("Follow", "Boundary if `boundary: true`, else Reconciliable"), hints: (false, true, false, true) }
-    intent_locate { order: 17, title: "Locate element", description: "Locate an element by described purpose and hints, without acting on it (Replayable). Requires browser:mutate and intent:execute. Produces resolution evidence with the matched target's fingerprint. On failure with targetNotFound or targetAmbiguous, narrow the purpose or hints and retry.",
+    intent_locate { order: 17, title: "Locate element", description: "Find a target and its fingerprint without acting (Replayable). Requires browser:mutate and intent:execute. On failure with targetNotFound or targetAmbiguous, narrow the purpose or hints.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
