@@ -2571,7 +2571,7 @@ async fn execute_submit_and_verify(
     }) {
         let pre_check = WaitForCommand {
             condition: expected_state.condition.clone(),
-            timeout_ms: 2_000,
+            timeout_ms: 150,
         };
         if browser.wait_for(page_id, &pre_check).await.is_ok() {
             return IntentOutcome::Failed {
