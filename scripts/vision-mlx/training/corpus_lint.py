@@ -28,6 +28,9 @@ import argparse
 import json
 import sys
 from collections import Counter, defaultdict
+from contextlib import ExitStack
+
+from corpus_summary import summarize
 
 from corpus import (
     ACTIONABLE_ROLES, CANDIDATE_ACTION_BY_INTENT, corpus_privacy_errors,
@@ -173,7 +176,17 @@ def main():
         action="store_true",
         help="skip the training-scale class balance check for smoke corpora",
     )
+    parser.add_argument("--summary", action="store_true", help="read-only aggregate counts by private site group")
+    parser.add_argument("--compare", help="second JSONL partition for overlap counts")
     args = parser.parse_args()
+    if args.summary:
+        with ExitStack() as files:
+            source = files.enter_context(open(args.input, "rb"))
+            comparison = files.enter_context(open(args.compare, "rb")) if args.compare else None
+            print(json.dumps(summarize(source, comparison), indent=2))
+        return
+    if args.compare:
+        parser.error("--compare requires --summary")
 
     with open(args.input) as f:
         # Engine records are camelCase, scripted records snake_case; the
