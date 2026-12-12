@@ -9262,6 +9262,23 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
     assert_eq!(site.hits("/sent"), 1);
 
     inputs["nextLink"] = json!("Done");
+    let mut changed = inputs.clone();
+    changed["formUrl"] = json!(site.url("/start"));
+    let rejected = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"contact",
+                "runId":failed["runId"],"from":"reply","inputs":changed
+            }}),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["reason"], "workflowRun",
+        "{rejected}"
+    );
+    assert_eq!(site.hits("/done/7"), 0, "rejected rerun followed the reply");
+    assert_eq!(site.hits("/sent"), 1, "rejected rerun resent the form");
     let resumed = live
         .call(
             "workflow_run",
@@ -9270,6 +9287,7 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
         .await;
     assert_eq!(resumed["status"], "completed", "{resumed}");
     assert_eq!(resumed["runId"], failed["runId"], "{resumed}");
+    assert_eq!(resumed["workflowId"], failed["workflowId"]);
     assert_eq!(resumed["pageDerived"], true);
     assert_eq!(
         step_ids(&resumed),
