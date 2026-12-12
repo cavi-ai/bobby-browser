@@ -47,9 +47,20 @@ BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
   cargo test --locked -p runtime-tests --test selector_capture -- --ignored --nocapture
 ```
 
-The fixture checks the destination independently before adding a label to
-an in-memory copy. It checks separate validation, unseen and later visits,
-then discards the temporary corpus.
+The fixture runs twelve visits with a disposable profile. Five layouts or
+visits are paired with recording off and on. Two additional visits record
+absences for evaluation. Each visit checks the full accessibility snapshot
+against the fixture buttons and compares the prompt window to those buttons.
+Only the intended control can reach the expected destination. Every other
+button goes to a separate destination whose request count must stay zero.
+For an absent control the selector must answer `-1` explicitly.
+
+The verifier writes independent receipts and passes the frozen capture
+through `review_corpus.py`. Expect four verified targets and three confirmed
+absences. Two training visits and one validation visit remain after reserving
+one positive and one absence each for unseen layouts and returning visits.
+The test checks training inputs and discards the files without fitting or
+activating an adapter. These checks cover the collection process only.
 
 ## Review and reserve examples
 
