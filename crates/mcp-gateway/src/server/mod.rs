@@ -896,7 +896,7 @@ impl Server {
         {
             Ok(()) => self
                 .resources
-                .list_recent(crate::resources::MAX_LISTED_ARTIFACTS)
+                .list()
                 .await
                 .into_iter()
                 .map(|artifact_id| {
