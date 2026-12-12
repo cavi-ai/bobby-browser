@@ -11,10 +11,12 @@ import tempfile
 from pathlib import Path
 
 from corpus_lint import lint
-from mlx_finetune import normalize_corpus_example
+from selector_metrics import validate_metrics
+from mlx_finetune import load_snapshot, training_manifest
+from corpus_split import split_manifest
 
 
-ASSESSMENT_SCHEMA_VERSION = 2
+ASSESSMENT_SCHEMA_VERSION = 3
 PROMOTION_SCHEMA_VERSION = 1
 VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REQUIRED_SUITES = frozenset({"corpus", "paraphrase", "contrastive", "heldout"})
@@ -31,8 +33,11 @@ PROMOTION_FLOORS = {
         "abstain_recall": 0.66,
         "abstain_precision": 1.0,
     },
-    # Held-out abstention is reported, not gated.
-    "heldout": {"element_accuracy": 0.98},
+    # Proposed coverage and rejection limits reuse the existing operating point.
+    "heldout": {
+        "element_accuracy": 0.98, "correct_positive_rate": 0.98,
+        "answer_coverage": 0.98, "abstain_recall": 1.0, "abstain_precision": 0.95,
+    },
 }
 
 
@@ -76,32 +81,41 @@ def adapter_digest(adapter_dir) -> str:
     return digest.hexdigest()
 
 
-def _load_corpus(corpus_path: Path, label: str = "corpus") -> list[dict]:
-    rows = []
+def _load_corpus(corpus_path: Path, label: str = "corpus"):
     try:
-        with corpus_path.open() as source:
-            for line_number, line in enumerate(source, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    rows.append(normalize_corpus_example(json.loads(line)))
-                except (json.JSONDecodeError, ValueError) as error:
-                    raise PromotionError(
-                        f"invalid {label} record at line {line_number}: {error}"
-                    ) from error
-    except OSError as error:
-        raise PromotionError(f"cannot read {label}: {error}") from error
+        rows, digest = load_snapshot(corpus_path)
+    except (ValueError, OSError) as error:
+        raise PromotionError(f"invalid {label}: {error}") from error
     if not rows:
         raise PromotionError(f"{label} is empty")
     errors, _ = lint(rows)
     if errors:
         raise PromotionError(f"unsafe {label}: " + "; ".join(errors))
-    return rows
+    return rows, digest
 
 
-def _load_heldout(heldout_path: Path, corpus_rows: list[dict]) -> tuple[list[dict], list[str]]:
+def check_training(metadata, rows, digest):
+    claim = metadata.get("training_corpus")
+    if not isinstance(claim, dict) or not isinstance(claim.get("split"), dict):
+        raise PromotionError("missing training corpus manifest")
+    if claim.get("sha256") != digest:
+        raise PromotionError("training corpus digest does not match adapter metadata")
+    split = claim["split"]
+    try:
+        train, valid, expected = training_manifest(
+            rows, digest, metadata["schema"], split["train_ratio"], split["seed"],
+        )
+    except (ValueError, TypeError, KeyError) as error:
+        raise PromotionError("invalid training split") from error
+    if (json.dumps(claim, sort_keys=True) != json.dumps(expected, sort_keys=True)
+            or metadata.get("train_examples") != len(train)
+            or metadata.get("valid_examples") != len(valid)):
+        raise PromotionError("training selection does not match adapter metadata")
+
+
+def _load_heldout(heldout_path: Path, corpus_rows: list[dict]):
     """Load the held-out file; its journeys must be named and absent from the corpus."""
-    rows = _load_corpus(heldout_path, "held-out file")
+    rows, digest = _load_corpus(heldout_path, "held-out file")
     journeys = set()
     for line_number, row in enumerate(rows, start=1):
         journey = row.get("journey")
@@ -113,10 +127,19 @@ def _load_heldout(heldout_path: Path, corpus_rows: list[dict]) -> tuple[list[dic
         raise PromotionError(
             "held-out journeys appear in the training corpus: " + ", ".join(sorted(seen))
         )
-    return rows, sorted(journeys)
+    try:
+        split = split_manifest(corpus_rows, rows, "unseen-layout")
+    except ValueError as error:
+        raise PromotionError(f"unsafe held-out split: {error}") from error
+    return rows, {
+        "sha256": digest,
+        "records": len(rows),
+        "journeys": sorted(journeys),
+        "split": split,
+    }
 
 
-def _validated_suites(suites: dict) -> dict:
+def _validated_suites(suites: dict, heldout_rows=None) -> dict:
     if not isinstance(suites, dict) or not suites:
         raise PromotionError("at least one evaluation suite is required")
     missing = REQUIRED_SUITES.difference(suites)
@@ -139,20 +162,31 @@ def _validated_suites(suites: dict) -> dict:
         for metric_name, floor in floors.items():
             if floor is None:
                 continue
+            if type(floor) not in (int, float) or not 0 <= floor <= 1:
+                raise PromotionError(f"invalid floor for {metric_name}")
             value = metrics.get(metric_name)
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
+            if type(value) not in (int, float) or not 0 <= value <= 1:
                 failures.append(f"{suite_name}.{metric_name} is missing")
             elif value < floor:
                 failures.append(
                     f"{suite_name}.{metric_name}={value} below floor {floor}"
                 )
+        try:
+            validate_metrics(metrics, heldout_rows if suite_name == "heldout" else None)
+            if suite_name == "heldout" and heldout_rows is not None:
+                for site in metrics["sites"]:
+                    for key, floor in canonical_floors.items():
+                        if site.get(key) is None or site[key] < floor:
+                            failures.append(f"heldout.{key} below floor for site")
+        except ValueError as error:
+            failures.append(f"{suite_name}: {error}")
         normalized[suite_name] = {"metrics": metrics, "floors": floors}
     if failures:
         raise PromotionError("evaluation failed: " + "; ".join(failures))
     return normalized
 
 
-def _load_adapter_metadata(adapter_dir: Path) -> dict:
+def read_adapter_metadata(adapter_dir: Path) -> dict:
     try:
         metadata = json.loads((adapter_dir / "metadata.json").read_text())
     except (OSError, json.JSONDecodeError) as error:
@@ -175,11 +209,12 @@ def build_assessment(adapter_dir, corpus_path, base_model, schema, suites, heldo
     corpus_path = Path(corpus_path)
     heldout_path = Path(heldout_path)
     _validate_model_identity(base_model, schema)
-    rows = _load_corpus(corpus_path)
-    heldout_rows, heldout_journeys = _load_heldout(heldout_path, rows)
-    metadata = _load_adapter_metadata(adapter_dir)
+    rows, corpus_digest = _load_corpus(corpus_path)
+    heldout_rows, heldout = _load_heldout(heldout_path, rows)
+    metadata = read_adapter_metadata(adapter_dir)
     if metadata.get("base_model") != base_model:
         raise PromotionError("base model does not match adapter metadata")
+    check_training(metadata, rows, corpus_digest)
     if metadata.get("schema") != schema:
         raise PromotionError("schema does not match adapter metadata")
     return {
@@ -191,15 +226,11 @@ def build_assessment(adapter_dir, corpus_path, base_model, schema, suites, heldo
             "schema": schema,
         },
         "corpus": {
-            "sha256": sha256_file(corpus_path),
+            "sha256": corpus_digest,
             "records": len(rows),
         },
-        "heldout": {
-            "sha256": sha256_file(heldout_path),
-            "records": len(heldout_rows),
-            "journeys": heldout_journeys,
-        },
-        "suites": _validated_suites(suites),
+        "heldout": heldout,
+        "suites": _validated_suites(suites, heldout_rows),
     }
 
 
@@ -259,28 +290,29 @@ def promote_adapter(
         raise PromotionError("version must be a portable release identifier")
 
     assessment = _read_assessment(assessment_path)
-    rows = _load_corpus(corpus_path)
-    actual_corpus_digest = sha256_file(corpus_path)
+    rows, actual_corpus_digest = _load_corpus(corpus_path)
     if assessment.get("corpus", {}).get("sha256") != actual_corpus_digest:
         raise PromotionError("corpus digest does not match assessment")
     if assessment.get("corpus", {}).get("records") != len(rows):
         raise PromotionError("corpus record count does not match assessment")
-    heldout_rows, _ = _load_heldout(heldout_path, rows)
-    heldout_claim = assessment["heldout"]
-    if heldout_claim["sha256"] != sha256_file(heldout_path):
-        raise PromotionError("held-out digest does not match assessment")
-    if heldout_claim["records"] != len(heldout_rows):
-        raise PromotionError("held-out record count does not match assessment")
-
     actual_adapter_digest = adapter_digest(adapter_dir)
     adapter_claim = assessment.get("adapter", {})
     if adapter_claim.get("sha256") != actual_adapter_digest:
         raise PromotionError("adapter digest does not match assessment")
-    metadata = _load_adapter_metadata(adapter_dir)
+    metadata = read_adapter_metadata(adapter_dir)
+    check_training(metadata, rows, actual_corpus_digest)
     if metadata.get("base_model") != adapter_claim.get("baseModel"):
         raise PromotionError("base model does not match adapter metadata")
     if metadata.get("schema") != adapter_claim.get("schema"):
         raise PromotionError("schema does not match adapter metadata")
+
+    heldout_rows, heldout = _load_heldout(heldout_path, rows)
+    heldout_claim = assessment["heldout"]
+    if heldout_claim["sha256"] != heldout["sha256"]:
+        raise PromotionError("held-out digest does not match assessment")
+    _validated_suites(assessment["suites"], heldout_rows)
+    if heldout_claim != heldout:
+        raise PromotionError("held-out split does not match assessment")
 
     releases = store_dir / "releases"
     release = releases / version
@@ -314,6 +346,10 @@ def promote_adapter(
             os.chmod(destination, 0o600)
         shutil.copyfile(assessment_path, stage / "assessment.json")
         os.chmod(stage / "assessment.json", 0o600)
+        if adapter_digest(stage) != actual_adapter_digest or sha256_file(stage / "assessment.json") != assessment_digest:
+            raise PromotionError("candidate changed during promotion")
+        if json.loads((stage / "assessment.json").read_text()) != assessment:
+            raise PromotionError("assessment changed during promotion")
         _write_private_json(stage / "promotion.json", manifest)
         os.replace(stage, release)
     except Exception:
@@ -343,6 +379,15 @@ def activate_release(store_dir, version) -> dict:
     actual_adapter = adapter_digest(release)
     if actual_adapter != expected_adapter:
         raise PromotionError("adapter digest does not match manifest")
+    # Existing releases retain the previous rollback path. Revalidate new bindings.
+    report = json.loads((release / "assessment.json").read_text())
+    if report.get("schemaVersion") == ASSESSMENT_SCHEMA_VERSION:
+        _read_assessment(release / "assessment.json")
+        metadata = read_adapter_metadata(release)
+        if (manifest.get("corpus") != report.get("corpus")
+                or metadata.get("training_corpus", {}).get("sha256") != report["corpus"]["sha256"]
+                or report.get("adapter") != manifest.get("adapter")):
+            raise PromotionError("training manifest does not match release")
     return _set_current(store_dir, version, actual_adapter)
 
 

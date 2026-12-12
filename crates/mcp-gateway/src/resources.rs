@@ -729,10 +729,10 @@ as `data.repair`. The code, `retryable`, `retryAfterMs`, and
   nothing ran.
 - `deadlineExceeded` -- the request's deadline passed before dispatch.
   Re-issue with a longer deadline; retryable if the command is Replayable.
-- `engineUnreachable` -- the configured browser engine did not answer, so no
-  session could be opened. The call was well-formed: run `bobby doctor`, start
-  or re-point the engine it names, then resubmit unchanged. This is the
-  RPC-layer twin of the command-layer `browserLaunchFailed` below.
+- `engineUnreachable` -- the configured browser engine did not answer.
+  Run `bobby doctor` and preserve existing sessions. Resolve the reported
+  launch issue before retrying session creation. If reconciliation is
+  required, check the outcome first and do not replay the action.
 - `notFound` / `resourceExhausted` / `internal` -- see their entries below;
   the RPC-layer and command-layer meanings are called out there.
 
@@ -789,11 +789,8 @@ tools most likely to produce it.
 - `deadlineExceeded` -- the command's own deadline elapsed before it
   finished. Repair: confirm the condition is actually reachable, then retry
   with a longer timeout or deadline.
-- `browserLaunchFailed` -- launching a session's browser engine failed, at
-  any step: creating its profile or download directories, building the
-  launch configuration, or starting the engine process itself. Repair: this
-  is an environment problem, not a bad call; retry `session_create`, and
-  escalate if it persists.
+- `browserLaunchFailed` -- the browser failed to start. Follow the
+  `engineUnreachable` guidance for the configured engine.
 - `browserCommandFailed` -- the browser engine reported a driver-level
   failure executing an otherwise well-formed command. Repair: retry the same
   call; recreate the session or page if it keeps failing.

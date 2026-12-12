@@ -2638,13 +2638,20 @@ fn write_exact_file_atomic(path: &Path, contents: &[u8], mode: u32) -> std::io::
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            options.mode(0o600);
         }
         #[cfg(not(unix))]
         let _ = mode;
         let mut file = options.open(&pending)?;
         file.write_all(contents)?;
         file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Creation honors umask. Restore the intended access bits on the
+            // open file before publishing it, including on wrapper rollback.
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
         file.sync_all()?;
         drop(file);
         std::fs::rename(&pending, path)?;
@@ -5224,6 +5231,42 @@ api_key_env = "OPENAI_API_KEY"
             .unwrap()
             .detail
             .contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn serve_reads_engine_capture_from_config_independently_of_proxy_logging() {
+        use clap::Parser;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let corpus = root.path().join("selector");
+        let config = format!(
+            "[vision]\ncorpus_mode = 'structural'\ncorpus_dir = {}\n",
+            toml::Value::String(corpus.display().to_string())
+        );
+        std::fs::write(&path, config).unwrap();
+        let cli = Cli::try_parse_from([
+            "bobby",
+            "serve",
+            "--vision",
+            "--config",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(CliCommand::Serve {
+            config: Some(file),
+            vision: true,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected the configured vision route")
+        };
+        let vision = AppConfig::load(&file).unwrap().vision;
+        assert_eq!(vision.corpus_dir, Some(corpus));
+        assert_eq!(vision.corpus_mode, config::VisionCorpusMode::Structural);
+        assert!(!vision.collect_training_data);
+        assert!(
+            Cli::try_parse_from(["bobby", "serve", "--vision", "--collect-training-data"]).is_err()
+        );
     }
 
     #[test]

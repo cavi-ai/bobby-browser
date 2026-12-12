@@ -3,19 +3,24 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use context_store::{
-    ContextStore, ControlContext, FormContext, IntentStats, PageContext, SiteContext,
+    ContextStore, ControlContext, FormContext, IntentStats, LabelContext, PageContext, SiteContext,
 };
 
 // One isolated test includes Tokio's filesystem workers. The odd string size
 // distinguishes structural payload copies from serialization buffer growth.
 const PAYLOAD_LEN: usize = 10_003;
 const CONTROLS: usize = 64;
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static PAYLOAD_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 struct AllocationTracker;
 
 fn record(size: usize) {
-    if TRACKING.load(Ordering::Relaxed) && size == PAYLOAD_LEN {
+    if !TRACKING.load(Ordering::Relaxed) {
+        return;
+    }
+    ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed);
+    if size == PAYLOAD_LEN {
         PAYLOAD_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -142,4 +147,58 @@ fn listing_flush_and_retention_avoid_redundant_site_copies() {
         sweep_allocations < CONTROLS * 2,
         "retention copied the serialization payload"
     );
+
+    drop(store);
+    for other_pages in [0, 3] {
+        runtime.block_on(measure_label(other_pages));
+    }
+}
+
+async fn measure_label(other_pages: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ContextStore::open(dir.path(), "profile").await.unwrap();
+    let mut site = SiteContext::default();
+    site.pages.entry("/task".into()).or_default().labels.insert(
+        "advance".into(),
+        LabelContext {
+            role: "button".into(),
+            accessible_name: "Continue".into(),
+            ordinal: None,
+            stats: IntentStats {
+                success_count: 1,
+                last_verified_day: Some(100),
+                ..Default::default()
+            },
+        },
+    );
+    for index in 0..other_pages {
+        site.pages
+            .insert(index.to_string(), fixture().pages.remove("/form").unwrap());
+    }
+    store.upsert_site("site", site).await;
+    assert!(store.flush().await.is_empty());
+    drop(store);
+    let start = std::time::Instant::now();
+    let (store, _) = ContextStore::open(dir.path(), "profile").await.unwrap();
+    store.sweep(100, 100).await.unwrap();
+    let cold = start.elapsed();
+    let mut samples = [0; 100];
+    ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+    PAYLOAD_ALLOCATIONS.store(0, Ordering::Relaxed);
+    TRACKING.store(true, Ordering::Relaxed);
+    for sample in &mut samples {
+        let start = std::time::Instant::now();
+        let snapshot = store.site_snapshot("site").await.unwrap();
+        let label = &snapshot.pages["/task"].labels["advance"];
+        assert!(label.trusted());
+        assert_eq!(label.accessible_name, "Continue");
+        *sample = start.elapsed().as_nanos();
+    }
+    TRACKING.store(false, Ordering::Relaxed);
+    let bytes = ALLOCATED_BYTES.load(Ordering::Relaxed);
+    let copies = PAYLOAD_ALLOCATIONS.load(Ordering::Relaxed);
+    samples.sort_unstable();
+    assert_eq!(copies, 0, "read copied unrelated controls");
+    assert!(bytes < PAYLOAD_LEN, "warm reads allocated {bytes} bytes");
+    eprintln!("pages={other_pages} open+sweep={cold:?} warm hits=100 p50={}ns p95={}ns bytes={bytes} payload_copies={copies}",samples[49],samples[94]);
 }

@@ -1284,3 +1284,27 @@ async fn failed_navigating_intent_records_failure_under_source_url() {
     assert_eq!(stats.success_count, 0);
     assert!(!site.pages.contains_key("/dashboard"));
 }
+
+#[tokio::test]
+async fn neighbors_uses_the_winning_control_when_names_repeat_across_pages() {
+    let (promotion, _temp) = promotion().await;
+    let evidence = [
+        resolution("Email address", None),
+        Evidence::IntentExecution {
+            record: record("fill", IntentResolutionPath::Deterministic),
+        },
+    ];
+    let start = "https://app.example.test/account";
+    promotion.record_outcome(Some(start), &evidence, true).await;
+    promotion.record_outcome(Some(URL), &evidence, true).await;
+    assert!(promotion
+        .neighbors(Some(URL), "Email address")
+        .await
+        .is_none());
+    promotion.record_outcome(Some(URL), &evidence, true).await;
+    let result = promotion
+        .neighbors(Some(URL), "Email address")
+        .await
+        .unwrap();
+    assert_eq!(result.page_pattern, "/login");
+}

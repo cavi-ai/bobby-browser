@@ -9,18 +9,19 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 from model_promotion import (
-    PromotionError,
+    PromotionError, PROMOTION_FLOORS,
     activate_release,
     adapter_digest,
     build_assessment,
     promote_adapter,
     sha256_file,
 )
+from selector_metrics import v1_metrics
 from adapter_freshness import write_promotion_assessment
 from mlx_finetune import (
     MLXFineTuneConfig,
     build_training_metadata,
-    deduplicate_examples,
+    deduplicate_examples, load_snapshot, prepare_training, read_scope, run_mlx_finetune, training_manifest,
 )
 
 
@@ -32,14 +33,19 @@ def record(index=0, *, success=True, purpose="Choose Search", step="step", journ
         "context_url": "https://example.com/search",
         "context_candidates": [
             {"role": "button", "name": "Search"},
-            {"role": "link", "name": "Cancel"},
+            {"role": "link", "name": "Cancel " + step},
         ],
         "model_response": {
             "confidence": 1.0,
             "action": {"kind": "clickCandidate", "index": index},
         },
         "success": success,
+        "label_evidence": "verifiedTarget" if success else "confirmedAbsent",
         "journey": journey,
+        "profile_id": "one",
+        "run_id": step,
+        "site_id": "fixture",
+        "timestamp": "2026-01-01T00:00:00Z",
         "step": step,
         "privacy_version": 1,
     }
@@ -58,62 +64,111 @@ class ModelPromotionTests(unittest.TestCase):
         (self.adapter / "adapter_config.json").write_text(
             json.dumps({"fine_tune_type": "lora", "num_layers": 16})
         )
-        (self.adapter / "metadata.json").write_text(
-            json.dumps({"base_model": "local/base", "schema": "v1"})
-        )
 
         self.corpus = self.root / "vision-corpus.jsonl"
         rows = [record(step=f"positive-{i}") for i in range(4)]
         rows.append(record(None, success=False, purpose="Unknown control", step="negative"))
         self.corpus.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-        self.heldout = self.root / "heldout.jsonl"
-        self.write_heldout([record(step=f"heldout-{i}", journey="documents") for i in range(3)])
+        config = MLXFineTuneConfig(model_name="local/base", input_path=str(self.corpus), schema="v1")
+        snapshot, sha = load_snapshot(self.corpus)
+        _, _, manifest = training_manifest(snapshot, sha, "v1", config.train_ratio, config.seed)
+        self.metadata = build_training_metadata(config, manifest)
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
 
-        self.suites = {
-            "corpus": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall_production": 1.0,
-                    "abstain_recall_singletons": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 0.98,
-                    "abstain_recall_production": 1.0,
-                    "abstain_recall_singletons": 0.5,
-                    "abstain_precision": 0.95,
-                },
-            },
-            "paraphrase": {
-                "metrics": {"element_accuracy": 0.9},
-                "floors": {"element_accuracy": 0.85},
-            },
-            "contrastive": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 0.66,
-                    "abstain_precision": 1.0,
-                },
-            },
-            "heldout": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 0.98,
-                    "abstain_recall": None,
-                    "abstain_precision": None,
-                },
-            },
-        }
+        self.heldout = self.root / "heldout.jsonl"
+        heldout = [record(step=f"heldout-{i}", journey="documents") for i in range(2)]
+        heldout.append(record(None, success=False, purpose="Unknown", step="absent", journey="documents"))
+        self.write_heldout(heldout)
+        probe = heldout + [dict(heldout[-1], outcome_stage="realSiteAbsent")]
+        self.suites = {}
+        for name, floors in PROMOTION_FLOORS.items():
+            cases = heldout if name == "heldout" else probe
+            predictions = [{"prediction": {"action": {"index": r.get("target_index", -1)}}} for r in cases]
+            self.suites[name] = {"metrics": v1_metrics(predictions, cases), "floors": dict(floors)}
+
+    def test_shadow_requires_pinned_model_bytes_and_selector_schema(self):
+        from site_shadow import check_identity, snapshot_digest
+
+        base = self.root / "model"
+        base.mkdir()
+        (base / "config.json").write_text("{}")
+        weights = base / "model.safetensors"
+        weights.write_bytes(b"base")
+        sha = snapshot_digest(base)
+        metadata = dict(self.metadata, snapshot_sha256=sha)
+        check_identity(metadata, "local/base", sha)
+        for change in ({"schema": "candidate"}, {"base_model": "other"},
+                       {"training_corpus": {"prompt_version": "unknown"}}):
+            with self.assertRaises(ValueError):
+                check_identity({**metadata, **change}, "local/base", sha)
+        weights.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check_identity(metadata, "local/base", snapshot_digest(base))
+
+    def test_shadow_rejects_a_foreign_profile_origin_and_reused_run_before_loading(self):
+        from site_shadow import prepare, snapshot_digest
+        from types import SimpleNamespace
+
+        def capture(step, visit=1, journey="primary"):
+            row = record(step=step, journey=journey)
+            row.pop("context_url")
+            return dict(row, site_id="a"*64, profile_id="b"*64, corpus_schema="selector/1",
+                        run_id=step + str(visit), timestamp=f"2026-01-0{visit}T00:00:00Z")
+
+        def write(path, *rows):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        config = MLXFineTuneConfig(
+            schema="v1", input_path=self.corpus, snapshot=self.root / "snapshot",
+            profile_id="b"*64, site_id="a"*64, output_dir=self.root / "models",
+        )
+        for override, reason in [
+            ({"site_id": "c"*64}, "profile or origin"),
+            ({"profile_id": "c"*64}, "profile or origin"),
+            ({"corpus_schema": "diagnostic"}, "image-free"),
+            ({"stuck": "challengePresent"}, "unresolved"),
+        ]:
+            write(self.corpus, capture("a"), {**capture("b"), **override})
+            with self.assertRaisesRegex(ValueError, reason):
+                run_mlx_finetune(config)
+            self.assertFalse(config.output_dir.exists())
+        write(self.corpus, capture("a"), capture("b"))
+        training, validation, _ = prepare_training(config)
+        self.assertEqual((len(training), len(validation)), (1, 1))
+        config.site_id = None
+        with self.assertRaisesRegex(ValueError, "digests"):
+            prepare_training(config)
+        for profile, site in [("b"*64,"c"*64),("c"*64,"a"*64)]:
+            with self.assertRaisesRegex(ValueError, "profile or origin"):
+                read_scope(self.corpus, profile, site)
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+        rows, sha = load_snapshot(self.corpus)
+        _, _, manifest = training_manifest(rows, sha, "v1", .5, 42)
+        config = MLXFineTuneConfig(model_name="local/base", schema="v1")
+        meta = dict(build_training_metadata(config, manifest), snapshot_sha256=snapshot_digest(snapshot))
+        (self.adapter / "metadata.json").write_text(json.dumps(meta))
+        args = SimpleNamespace(corpus=self.corpus, later=self.root / "later.jsonl",
+            unseen=self.heldout, snapshot=snapshot, adapter=self.adapter, profile_id="b"*64,
+            site_id="a"*64, model="local/base", adapter_sha256=adapter_digest(self.adapter), max_calls=4)
+        write(args.later, capture("a", 2))
+        write(args.unseen, capture("c", 3, "unseen"))
+        suites, known, hashes = prepare(args)
+        self.assertEqual(len(known), 2)
+        self.assertEqual(set(suites), {"later", "unseen"})
+        self.assertEqual(hashes["adapter"], args.adapter_sha256)
+        with self.assertRaisesRegex(ValueError, "call budget"):
+            prepare(SimpleNamespace(**{**vars(args), "max_calls": 3}))
+        write(args.later, capture("a", 1))
+        with self.assertRaisesRegex(ValueError, "shared run"):
+            prepare(args)
+        write(args.later, capture("a", 2))
+        (self.adapter / "adapters.safetensors").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "adapter bytes"):
+            prepare(args)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -157,12 +212,26 @@ class ModelPromotionTests(unittest.TestCase):
             assessment["suites"]["heldout"]["floors"]["element_accuracy"], 0.98
         )
 
-    def test_heldout_abstention_is_reported_without_a_floor(self):
-        suites = copy.deepcopy(self.suites)
-        suites["heldout"]["metrics"]["abstain_recall"] = 0.1
-        assessment = self.assessment(suites)
-        self.assertEqual(assessment["verdict"], "passed")
-        self.assertEqual(assessment["suites"]["heldout"]["metrics"]["abstain_recall"], 0.1)
+    def test_heldout_missing_nonfinite_and_inconsistent_metrics_block(self):
+        for key, value in (("abstain_recall", 0.1), ("positive_examples", None),
+                           ("correct", True), ("answer_coverage", float("nan")),
+                           ("abstain_precision", float("inf")), ("sites", [])):
+            suites = copy.deepcopy(self.suites)
+            suites["heldout"]["metrics"][key] = value
+            with self.subTest(key=key), self.assertRaises(PromotionError):
+                self.assessment(suites)
+
+    def test_heldout_one_answer_out_of_a_hundred_is_insufficient(self):
+        cases = [record(step=f"case-{i}", journey="another") for i in range(100)]
+        cases.extend(record(None, success=False, step=f"absent-{i}", journey="another") for i in range(25))
+        self.write_heldout(cases)
+        picks = [{"prediction": {"action": {"index": 0 if i == 0 else -1}}} for i in range(125)]
+        metrics = v1_metrics(picks, cases)
+        self.assertEqual(metrics["element_accuracy"], 1.0)
+        self.assertEqual(metrics["correct_positive_rate"], 0.01)
+        self.suites["heldout"]["metrics"] = metrics
+        with self.assertRaisesRegex(PromotionError, "answer_coverage"):
+            self.assessment()
 
     def test_heldout_element_accuracy_below_floor_fails(self):
         suites = copy.deepcopy(self.suites)
@@ -348,26 +417,7 @@ class ModelPromotionTests(unittest.TestCase):
 
     def test_freshness_results_write_a_promotion_assessment(self):
         report = self.root / "assessment.json"
-        metrics = {
-            "corpus": {
-                "element_accuracy": 1.0,
-                "abstain_recall_production": 1.0,
-                "abstain_recall_singletons": 1.0,
-                "abstain_precision": 1.0,
-            },
-            "paraphrase": {"element_accuracy": 0.9},
-            "contrastive": {
-                "element_accuracy": 1.0,
-                "abstain_recall": 1.0,
-                "abstain_precision": 1.0,
-            },
-            "heldout": {
-                "element_accuracy": 1.0,
-                "abstain_recall": 0.5,
-                "abstain_precision": 1.0,
-            },
-        }
-
+        metrics = {name: suite["metrics"] for name, suite in self.suites.items()}
         assessment = write_promotion_assessment(
             adapter_dir=self.adapter,
             corpus_path=self.corpus,
@@ -398,29 +448,45 @@ class ModelPromotionTests(unittest.TestCase):
             "action": {"kind": "clickCandidate", "index": 1},
         }
 
-        unique = deduplicate_examples([first, replay, different_label])
-
-        self.assertEqual(unique, [first, different_label])
+        self.assertEqual(deduplicate_examples([first, replay]), [first])
+        with self.assertRaisesRegex(ValueError, "conflicting labels"):
+            deduplicate_examples([first, replay, different_label])
 
     def test_training_metadata_binds_corpus_without_recording_private_path(self):
-        config = MLXFineTuneConfig(
-            model_name="local/base",
-            input_path=str(self.corpus),
-            schema="v1",
-        )
-
-        metadata = build_training_metadata(
-            config,
-            {"train": 4, "valid": 1},
-            corpus_records=5,
-            supervised_examples=5,
-        )
+        metadata = self.metadata
+        split = metadata["training_corpus"]["split"]
+        self.assertEqual(len(split["train"]["selected"]), 4)
+        self.assertEqual(len(split["test"]["selected"]), 1)
 
         self.assertNotIn("training_data", metadata)
         self.assertNotIn(str(self.root), json.dumps(metadata))
         self.assertEqual(metadata["training_corpus"]["sha256"], sha256_file(self.corpus))
         self.assertEqual(metadata["training_corpus"]["records"], 5)
         self.assertEqual(metadata["training_corpus"]["supervised_examples"], 5)
+
+    def test_reject_missing_or_false_training_identity_before_assessment_and_promotion(self):
+        assessment = self.assessment()
+        report = self.root / "assessment.json"
+        other = self.corpus.read_text().replace("Choose Search", "Choose Lookup")
+        self.corpus.write_text(other)
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
+        assessment["corpus"]["sha256"] = sha256_file(self.corpus)
+        report.write_text(json.dumps(assessment))
+        store = self.root / "promoted"
+        with self.assertRaisesRegex(PromotionError, "training"):
+            promote_adapter(self.adapter, self.corpus, report, store, "v1", self.heldout)
+        self.assertFalse((store / "current").exists())
+        self.assertFalse((store / "releases" / "v1").exists())
+        self.corpus.write_text(other.replace("Choose Lookup", "Choose Search"))
+        self.metadata["training_corpus"]["split"]["train"]["selected"].reverse()
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
+        del self.metadata["training_corpus"]
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
 
     def test_activation_supports_verified_rollback_and_rejects_tampering(self):
         report = self.root / "assessment.json"

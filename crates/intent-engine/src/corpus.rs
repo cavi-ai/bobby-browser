@@ -1,21 +1,23 @@
 //! Vision-escalation corpus collection.
 //!
-//! When `[vision].corpus_dir` is configured, every escalation through
-//! `escalate_with_vision` appends one JSONL record to
-//! `<corpus_dir>/vision-corpus.jsonl`: a masked screenshot, sanitized
+//! When `[vision].corpus_dir` is configured, decisions with a candidate
+//! window append to `vision-corpus.jsonl`. The structural mode omits all
+//! images and URLs. The default mode retains a masked screenshot, sanitized
 //! structural context, a candidate-only proposal, the terminal outcome stage,
-//! and — for verified clicks — the target index resolved via
+//! and — for uniquely grounded clicks — the pre-action index resolved via
 //! `element_at_point`.
 //!
 //! Records are schema-agnostic (raw action kinds + `target_index`), matching
 //! the corpus contract; `build_completion` converts at training time.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::vision::VisionAction;
+use crate::{vision::VisionAction, CorpusLine};
 
 /// One escalation, serialized as one JSONL line in the training format.
 #[derive(Debug, Serialize)]
@@ -28,9 +30,8 @@ pub struct CorpusRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_url: Option<String>,
     pub context_candidates: Vec<CorpusCandidate>,
-    /// Index into `context_candidates` of the element the executed action
-    /// actually hit. `None` when the action was not a verified click, the
-    /// worker cannot resolve points, or the resolution matched no candidate.
+    /// Executed prompt index or unique pre-action point match. This alone
+    /// does not establish that the action achieved the intended result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_index: Option<usize>,
     /// What `element_at_point` saw, for offline review when matching failed.
@@ -79,6 +80,7 @@ pub struct CorpusHealth {
 #[derive(Debug, Clone)]
 pub struct VisionCorpus {
     path: PathBuf,
+    selector: Option<SelectorScope>,
 }
 
 impl VisionCorpus {
@@ -87,83 +89,93 @@ impl VisionCorpus {
         set_private_dir_permissions(dir)?;
         Ok(Self {
             path: dir.join("vision-corpus.jsonl"),
+            selector: None,
         })
     }
 
+    /// Select the image-free schema. Only a durable profile identity, when
+    /// supplied, may group decisions across independent runtime instances.
+    pub fn structural(mut self, profile: Option<&str>) -> Self {
+        self.selector = Some(SelectorScope {
+            run: digest("run", types::SessionId::new().0.as_bytes()),
+            profile: profile
+                .filter(|id| !id.is_empty())
+                .map(|id| digest("profile", id.as_bytes())),
+        });
+        self
+    }
+
+    pub(crate) fn needs_image(&self) -> bool {
+        self.selector.is_none()
+    }
+
     pub fn record(&self, record: &CorpusRecord) {
-        let line = match sanitized_record(record).and_then(|record| serde_json::to_string(&record))
-        {
-            Ok(line) => line,
-            Err(error) => {
-                tracing::warn!(%error, "vision.corpus_serialize_failed");
-                return;
-            }
+        let value = match &self.selector {
+            Some(scope) => Ok(scope.project(record)),
+            None => sanitized_record(record),
         };
-        if let Err(error) = append_line(&self.path, &line) {
+        let result = value
+            .map_err(std::io::Error::from)
+            .and_then(|record| CorpusLine::encode(&record))
+            .and_then(|line| line.append(&self.path));
+        if let Err(error) = result {
             tracing::warn!(%error, path = %self.path.display(), "vision.corpus_write_failed");
         }
     }
 
     /// Probe corpus health without creating directories or rewriting the file.
     pub fn inspect(path: impl AsRef<Path>) -> std::io::Result<CorpusHealth> {
-        let path = path.as_ref();
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(CorpusHealth::default());
             }
             Err(error) => return Err(error),
         };
-        let torn_tail = !bytes.is_empty() && !bytes.ends_with(b"\n");
-        let complete_len = if torn_tail {
-            bytes
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |at| at + 1)
-        } else {
-            bytes.len()
+        let mut reader = BufReader::new(file);
+        let mut health = CorpusHealth {
+            exists: true,
+            ..Default::default()
         };
-        let mut records = 0;
-        let mut corrupt_line = None;
-        for (index, line) in bytes[..complete_len]
-            .split(|byte| *byte == b'\n')
-            .enumerate()
-        {
-            if line.is_empty() {
-                continue;
+        let mut line = Vec::new();
+        let mut line_number = 1;
+        let mut oversized = false;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
             }
-            match serde_json::from_slice::<serde_json::Value>(line) {
-                Ok(serde_json::Value::Object(_)) => records += 1,
-                _ => {
-                    corrupt_line = Some(index + 1);
+            health.bytes += chunk.len() as u64;
+            health.torn_tail = !chunk.ends_with(b"\n");
+            for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+                if health.corrupt_line.is_some() {
                     break;
                 }
+                oversized |= line.len() + part.len() > CorpusLine::LIMIT;
+                if !oversized {
+                    line.extend_from_slice(part);
+                }
+                if part.ends_with(b"\n") {
+                    // Validate without deserializing the image or arbitrary JSON objects.
+                    if oversized
+                        || (line.len() > 1
+                            && (!line.trim_ascii_start().starts_with(b"{")
+                                || serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_err()))
+                    {
+                        health.corrupt_line = Some(line_number);
+                    } else if line.len() > 1 {
+                        health.records += 1;
+                    }
+                    line_number += 1;
+                    line.clear();
+                    oversized = false;
+                }
             }
+            let consumed = chunk.len();
+            reader.consume(consumed);
         }
-        Ok(CorpusHealth {
-            exists: true,
-            bytes: bytes.len() as u64,
-            records,
-            torn_tail,
-            corrupt_line,
-        })
+        Ok(health)
     }
-}
-
-fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    set_private_file_permissions(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -177,15 +189,132 @@ fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+#[derive(Debug, Clone)]
+struct SelectorScope {
+    run: String,
+    profile: Option<String>,
 }
 
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn digest(domain: &str, value: &[u8]) -> String {
+    hex::encode(
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update([0])
+            .chain_update(value)
+            .finalize(),
+    )
+}
+
+fn known<'a>(value: &str, vocabulary: &[&'a str]) -> &'a str {
+    vocabulary
+        .iter()
+        .copied()
+        .find(|label| label.eq_ignore_ascii_case(value.trim()))
+        .unwrap_or("[redacted]")
+}
+
+// Match entire phrases. Never echo an untrusted suffix or let a sequence of
+// individually permitted words reconstruct arbitrary page text.
+const LABELS: &[&str] = &[
+    "Continue",
+    "Cancel",
+    "Save",
+    "Next",
+    "Back",
+    "Submit",
+    "Close",
+    "Open",
+    "Search",
+    "Settings",
+    "Account",
+    "Profile",
+    "Home",
+    "Menu",
+    "Help",
+    "Done",
+    "Email",
+    "Name",
+    "First name",
+    "Last name",
+    "Address",
+    "City",
+    "Country",
+    "Sign in",
+    "Sign out",
+    "Create account",
+    "Add to cart",
+    "Checkout",
+    "Apply",
+    "Click Continue",
+    "Continue to checkout",
+    "Proceed to checkout",
+    "Open settings",
+];
+
+impl SelectorScope {
+    fn project(&self, record: &CorpusRecord) -> Value {
+        let roles = [
+            "button",
+            "link",
+            "textbox",
+            "combobox",
+            "checkbox",
+            "radio",
+            "option",
+            "tab",
+            "menuitem",
+            "searchbox",
+            "switch",
+            "spinbutton",
+        ];
+        let candidates: Vec<_> = record
+            .context_candidates
+            .iter()
+            .map(|c| json!({"role": known(&c.role, &roles), "name": known(&c.name, LABELS)}))
+            .collect();
+        let intent = if types::candidate_action_kinds_for_intent(&record.intent_kind).is_some() {
+            &record.intent_kind
+        } else {
+            "other"
+        };
+        let target = record.target_index.filter(|i| *i < candidates.len());
+        let mut value = json!({
+            "corpusSchema": "selector/1",
+            "privacyVersion": 1,
+            "runId": self.run,
+            "timestamp": types::WireTimestamp::now().rfc3339_millis(),
+            "purpose": known(&record.purpose, LABELS),
+            "intentKind": intent,
+            "stuck": known(&record.stuck, &["targetMissing", "targetAmbiguous", "obstructionSuspected", "verifyNoDomSignal", "challengePresent"]),
+            "contextCandidates": candidates,
+            "modelResponse": {
+                "confidence": record.model_response.confidence,
+                "action": sanitize_corpus_action(&record.model_response.action, target.map(|index| index as u64)),
+            },
+            "success": record.success,
+            "journey": "production",
+            "step": intent,
+            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionRejectionFloor", "visionPointAmbiguous"]),
+        });
+        if let Some(index) = target {
+            value["targetIndex"] = Value::from(index);
+        }
+        if let Some(profile) = &self.profile {
+            value["profileId"] = Value::String(profile.clone());
+        }
+        if let Some(url) = record
+            .context_url
+            .as_deref()
+            .and_then(|value| url::Url::parse(value).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+        {
+            value["siteId"] = Value::String(digest(
+                "origin",
+                url.origin().ascii_serialization().as_bytes(),
+            ));
+        }
+        value
+    }
 }
 
 fn sanitized_record(record: &CorpusRecord) -> Result<Value, serde_json::Error> {
@@ -418,33 +547,23 @@ fn has_credential_marker(text: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// Match a resolved (role, name) onto the candidates the model saw. Exact
-/// name match, then case-insensitive; duplicates resolve to the first, and
-/// the mismatch is visible via `resolved_element` in the record.
+/// Resolve a pre-action hit only when its role and name identify one prompt row.
+/// Repeated names remain unknown, including case-only variants.
 pub fn match_resolved(
     candidates: &[CorpusCandidate],
     resolved: &(String, String),
 ) -> Option<usize> {
     let (role, name) = resolved;
-    if name.is_empty() {
+    if role.trim().is_empty() || name.trim().is_empty() {
         return None;
     }
-    let role_matches =
-        |candidate: &&CorpusCandidate| role.is_empty() || candidate.role.eq_ignore_ascii_case(role);
-    candidates
+    let name = name.to_lowercase();
+    let mut matches = candidates
         .iter()
-        .position(|c| c.name.as_str() == name.as_str() && role_matches(&c))
-        .or_else(|| {
-            let lowered = name.to_lowercase();
-            candidates
-                .iter()
-                .position(|c| c.name.to_lowercase() == lowered && role_matches(&c))
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .position(|c| c.name.as_str() == name.as_str())
-        })
+        .enumerate()
+        .filter(|(_, c)| c.role.eq_ignore_ascii_case(role) && c.name.to_lowercase() == name);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 /// Serialize a vision action without runtime-owned text or extracted values.
@@ -546,10 +665,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_resolved_role_falls_back_to_name_only() {
+    fn empty_resolved_role_is_unknown() {
         let candidates = vec![candidate("combobox", "Plan")];
         let resolved = (String::new(), "Plan".into());
-        assert_eq!(match_resolved(&candidates, &resolved), Some(0));
+        assert_eq!(match_resolved(&candidates, &resolved), None);
     }
 
     #[test]
@@ -560,10 +679,17 @@ mod tests {
     }
 
     #[test]
-    fn wrong_role_falls_back_to_name_only_match() {
+    fn wrong_role_is_unknown() {
         let candidates = vec![candidate("button", "Save")];
         let resolved = ("link".into(), "Save".into());
-        assert_eq!(match_resolved(&candidates, &resolved), Some(0));
+        assert_eq!(match_resolved(&candidates, &resolved), None);
+    }
+
+    #[test]
+    fn duplicate_role_and_name_are_unknown() {
+        let candidates = vec![candidate("button", "Save"), candidate("button", "save")];
+        let resolved = ("button".into(), "Save".into());
+        assert_eq!(match_resolved(&candidates, &resolved), None);
     }
 
     #[test]

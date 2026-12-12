@@ -51,7 +51,7 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("extract", "not-an-index", "extractFromCandidate"),
         ):
             with self.subTest(intent_kind=intent_kind, generated=generated):
-                parsed = MlxV1Provider._parse_index(generated)
+                parsed = MlxV1Provider._parse_index(generated, 2)
                 response = MlxV1Provider()._response_for_index(request(intent_kind), parsed)
 
                 self.assertEqual(response.confidence, 0.0)
@@ -61,8 +61,29 @@ class MlxV1ProviderTests(unittest.TestCase):
         self.assertEqual(response.confidence, 0.0)
         self.assertEqual(response.action, {"kind": "click", "x": 0.0, "y": 0.0})
 
+    def test_eval_and_serving_agree_on_prompt_bytes_and_whole_answers(self):
+        sys.path.insert(0, str(pathlib.Path(__file__).parent / "training"))
+        from evaluate_adapter import build_prompt, parse_v1_response
+        provider = MlxV1Provider()
+        req = request("fill")
+        req.context.url = "https://example.test/form?name=omitted"
+        self.assertNotIn("example.test", provider._build_v1_prompt(req))
+        row = {
+            "purpose": req.purpose, "hint_role": "textbox",
+            "contextCandidates": [{"role": c.role, "name": c.name} for c in req.context.candidates],
+        }
+        self.assertEqual(provider._build_v1_prompt(req).encode(), build_prompt(row, "v1").encode())
+        for text, wanted in (("1", 1), (" 0 ", 0), ("-1", -1), ("1 because", None),
+                             ("2", None), ("1.", None), ("<think></think>0", None), ("+1", None)):
+            with self.subTest(text=text):
+                self.assertEqual(parse_v1_response(text, 2), wanted)
+                parsed = provider._parse_index(text, 2)
+                self.assertEqual(parsed, wanted)
+                response = provider._response_for_index(req, parsed)
+                self.assertEqual(response.confidence > 0, wanted in (0, 1))
+
     def test_explicit_negative_index_abstains(self):
-        parsed = MlxV1Provider._parse_index("-1")
+        parsed = MlxV1Provider._parse_index("-1", 2)
         response = MlxV1Provider()._response_for_index(request("fill"), parsed)
 
         self.assertEqual(parsed, -1)

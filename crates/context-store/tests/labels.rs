@@ -106,3 +106,31 @@ async fn an_oversized_label_key_is_refused() {
     assert_eq!(store.site(SITE).await, None);
     assert_eq!(store.usage().await.rejected_updates, 1);
 }
+
+#[tokio::test]
+async fn shared_readers_keep_their_revision_but_new_reads_apply_retention() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, _) = ContextStore::open(temp.path(), "profile").await.unwrap();
+    store
+        .upsert_site(SITE, site(&[("advance", label("Before", 100))]))
+        .await;
+    let before = store.site_snapshot(SITE).await.unwrap();
+    store.sweep(30, 100).await.unwrap();
+    let mut unverified = label("Unknown", 100);
+    unverified.stats.last_verified_day = None;
+    store
+        .upsert_site(
+            SITE,
+            site(&[
+                ("advance", label("After", 100)),
+                ("expired", label("Old", 69)),
+                ("unverified", unverified),
+            ]),
+        )
+        .await;
+    assert_eq!(*before, site(&[("advance", label("Before", 100))]));
+    assert_eq!(
+        *store.site_snapshot(SITE).await.unwrap(),
+        site(&[("advance", label("After", 100))])
+    );
+}

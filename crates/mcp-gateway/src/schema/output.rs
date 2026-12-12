@@ -163,6 +163,7 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
             json!({
                 "status": command_outcome_properties()["status"].clone(),
                 "workflow": string(1, 64),
+                "pageDerived": {"type":"boolean","const":true},
                 "workflowId": id(),
                 "runId": string(1, 64),
                 // A forEach step's result is the array of its items' results.
@@ -175,6 +176,11 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
                     MAX_COLLECTION_ITEMS,
                 ),
                 "stoppedAt": string(1, 64),
+                "stoppedItem": {"type":"integer","minimum":0},
+                "truncated":{"const":true},
+                "detailsUri":string(1,128),
+                "detailsUnavailable":{"const":true},
+                "commandId": id(),
                 "error": {"type":"object"},
                 "evidence": {"type":"array","items":{"type":"object"}},
                 "outputs": {"type":"object"},
@@ -184,7 +190,7 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
                 ),
                 "pages": {"type":"integer","minimum":0,"maximum":MAX_WORKFLOW_PAGES}
             }),
-            &["status", "workflow", "workflowId", "steps"],
+            &["status", "workflow", "workflowId", "steps", "pageDerived"],
         ),
         // Every other tool (~30) submits a command envelope through `submit_envelope`,
         // which returns the envelope's `CommandOutcome` with `workflowId` inserted at
