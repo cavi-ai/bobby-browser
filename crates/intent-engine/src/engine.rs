@@ -77,6 +77,15 @@ pub trait IntentBrowser: Send + Sync {
         target: &TargetSpec,
     ) -> Result<Vec<Candidate>, CommandError>;
 
+    async fn wait_and_collect_candidates(
+        &self,
+        page_id: &PageId,
+        target: &TargetSpec,
+    ) -> Result<Vec<Candidate>, CommandError> {
+        self.await_target(page_id, target).await;
+        self.collect_candidates(page_id, target).await
+    }
+
     async fn click(
         &self,
         page_id: &PageId,
