@@ -53,7 +53,7 @@ pub fn queried_element_state(state: types::ElementState, query: &str) -> String 
         }
         types::ElementState::Detached => format!("!{query}"),
         types::ElementState::Enabled => {
-            format!("!{query}?.matches(':disabled,[aria-disabled=\"true\"]')")
+            format!("(()=>{{const el={query};return Boolean(el)&&el.isConnected&&!el.matches(':disabled,[aria-disabled=\"true\"]');}})()")
         }
         types::ElementState::Disabled => {
             format!("Boolean({query}?.matches(':disabled,[aria-disabled=\"true\"]'))")
@@ -556,6 +556,10 @@ mod tests {
         );
         assert!(queried_element_state(types::ElementState::Visible, query)
             .contains(&format!("const el={query};return {visible}")));
+        assert_eq!(
+            queried_element_state(types::ElementState::Enabled, query),
+            "(()=>{const el=query(selector);return Boolean(el)&&el.isConnected&&!el.matches(':disabled,[aria-disabled=\"true\"]');})()"
+        );
         assert_eq!(
             text_read_expression(query, false),
             "(()=>{const el=query(selector);return el?(el.innerText??''):null;})()"
