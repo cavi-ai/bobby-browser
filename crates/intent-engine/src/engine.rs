@@ -1852,7 +1852,7 @@ async fn press_password_manager_prompt(
     )
     .await
     {
-        vision_click::PlacedClick::Click { x, y } => {
+        vision_click::PlacedClick::Click { x, y, .. } => {
             return match browser.click_xy(page_id, x, y).await {
                 Ok(mut clicked) => {
                     evidence.append(&mut clicked);
@@ -5299,6 +5299,7 @@ async fn escalate_with_vision(
     // The model indexes into the exact list the prompt carried; resolve
     // against that same view.
     let mut action = proposal.action.clone();
+    let mut resolved = None;
     match vision_click::place_click(
         page_id,
         browser,
@@ -5308,7 +5309,15 @@ async fn escalate_with_vision(
     )
     .await
     {
-        vision_click::PlacedClick::Click { x, y } => action = VisionAction::Click { x, y },
+        vision_click::PlacedClick::Click {
+            x,
+            y,
+            resolved: hit,
+        } => {
+            action = VisionAction::Click { x, y };
+            // Activation may navigate or replace the control immediately.
+            resolved = hit;
+        }
         vision_click::PlacedClick::Other(scaled) => action = scaled,
         vision_click::PlacedClick::Ambiguous => {
             let message = "vision pointed between controls".to_string();
@@ -5423,16 +5432,6 @@ async fn escalate_with_vision(
     evidence.append(&mut screenshot_evidence);
     evidence.append(&mut act_evidence);
     let artifact_ids = artifact_ids_from(&evidence);
-    // Ground the executed action back onto the candidate list before the
-    // record is written; only clicks resolve (point-based).
-    let resolved = match &action {
-        VisionAction::Click { x, y } => browser
-            .element_at_point(page_id, *x, *y)
-            .await
-            .ok()
-            .flatten(),
-        _ => None,
-    };
     record_escalation(
         &corpus,
         corpus_inputs.as_ref(),

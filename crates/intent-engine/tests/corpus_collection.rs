@@ -59,6 +59,7 @@ impl IntentBrowser for FakeBrowser {
         _x: f64,
         _y: f64,
     ) -> Result<Vec<Evidence>, CommandError> {
+        assert!(self.element_at_point_called.load(Ordering::SeqCst));
         Ok(vec![])
     }
 
@@ -68,7 +69,10 @@ impl IntentBrowser for FakeBrowser {
         _x: f64,
         _y: f64,
     ) -> Result<Option<(String, String)>, CommandError> {
-        self.element_at_point_called.store(true, Ordering::SeqCst);
+        assert!(
+            !self.element_at_point_called.swap(true, Ordering::SeqCst),
+            "direct hit should only be resolved before activation"
+        );
         Ok(self.resolved_at_point.clone())
     }
 
