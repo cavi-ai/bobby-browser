@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use artifact_store::{ArtifactRecord, ArtifactStore};
 use interface_core::{
@@ -12,6 +17,13 @@ use types::{
 };
 
 const MAX_DOWNLOAD_PREVIEW_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_LISTED_ARTIFACTS: usize = 64;
+
+#[derive(Default)]
+struct ArtifactCatalogEntries {
+    map: BTreeMap<String, (SessionId, ArtifactReference)>,
+    order: VecDeque<String>,
+}
 
 struct DownloadPreview {
     filename: String,
@@ -22,7 +34,7 @@ struct DownloadPreview {
 #[derive(Clone)]
 pub struct ArtifactResources {
     reader: Option<ArtifactReader>,
-    entries: Arc<RwLock<BTreeMap<String, (SessionId, ArtifactReference)>>>,
+    entries: Arc<RwLock<ArtifactCatalogEntries>>,
     max_entries: usize,
     artifact_store: Option<ArtifactStore>,
     downloads_root: Option<PathBuf>,
@@ -53,7 +65,7 @@ impl Default for ArtifactResources {
     fn default() -> Self {
         Self {
             reader: None,
-            entries: Arc::new(RwLock::new(BTreeMap::new())),
+            entries: Arc::new(RwLock::new(ArtifactCatalogEntries::default())),
             max_entries: 1,
             artifact_store: None,
             downloads_root: None,
@@ -69,7 +81,7 @@ impl ArtifactResources {
         assert!(max_entries > 0, "artifact resource bound must be positive");
         Self {
             reader: Some(reader),
-            entries: Arc::new(RwLock::new(BTreeMap::new())),
+            entries: Arc::new(RwLock::new(ArtifactCatalogEntries::default())),
             max_entries,
             artifact_store: None,
             downloads_root: None,
@@ -118,10 +130,13 @@ impl ArtifactResources {
     ) -> Result<(), ArtifactCatalogFull> {
         let artifact_id = reference.artifact_id().to_owned();
         let mut entries = self.entries.write().await;
-        if !entries.contains_key(&artifact_id) && entries.len() >= self.max_entries {
-            return Err(ArtifactCatalogFull);
+        if !entries.map.contains_key(&artifact_id) {
+            if entries.map.len() >= self.max_entries {
+                return Err(ArtifactCatalogFull);
+            }
+            entries.order.push_back(artifact_id.clone());
         }
-        entries.insert(artifact_id, (session_id, reference));
+        entries.map.insert(artifact_id, (session_id, reference));
         Ok(())
     }
 
@@ -329,13 +344,36 @@ impl ArtifactResources {
         Ok((record, preview))
     }
 
-    pub(crate) async fn list(&self) -> Vec<String> {
+    pub(crate) async fn list_recent(&self, limit: usize) -> Vec<String> {
         #[cfg(test)]
         if let Some(gate) = &self.list_test_gate {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        self.entries.read().await.keys().cloned().collect()
+        let entries = self.entries.read().await;
+        entries
+            .order
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn filter_admitted(&self, ids: &BTreeSet<String>) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(gate) = &self.list_test_gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let entries = self.entries.read().await;
+        ids.iter()
+            .filter(|id| entries.map.contains_key(id.as_str()))
+            .cloned()
+            .collect()
     }
 
     pub(crate) async fn read(
@@ -347,7 +385,8 @@ impl ArtifactResources {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
-        let Some((session_id, reference)) = self.entries.read().await.get(artifact_id).cloned()
+        let Some((session_id, reference)) =
+            self.entries.read().await.map.get(artifact_id).cloned()
         else {
             return Ok(None);
         };

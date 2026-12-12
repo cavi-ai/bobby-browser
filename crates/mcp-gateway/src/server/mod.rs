@@ -896,7 +896,7 @@ impl Server {
         {
             Ok(()) => self
                 .resources
-                .list()
+                .list_recent(crate::resources::MAX_LISTED_ARTIFACTS)
                 .await
                 .into_iter()
                 .map(|artifact_id| {
@@ -1296,14 +1296,9 @@ impl Server {
             }
         }
         let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
-        let trusted = self
-            .resources
-            .list()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
         let mut referenced = BTreeSet::new();
         collect_artifact_ids(&value, &mut referenced);
+        let admitted_referenced = self.resources.filter_admitted(&referenced).await;
         let screenshot_artifacts = value
             .get("evidence")
             .and_then(Value::as_array)
@@ -1314,7 +1309,7 @@ impl Server {
             .collect::<BTreeSet<_>>();
         let mut content = vec![json!({"type":"text","text":text})];
         let mut images: Vec<Vec<Value>> = Vec::new();
-        for artifact_id in referenced.intersection(&trusted) {
+        for artifact_id in &admitted_referenced {
             content.push(json!({
                 "type":"resource_link",
                 "uri":format!("artifact://{artifact_id}"),
