@@ -94,7 +94,7 @@ def _load_corpus(corpus_path: Path, label: str = "corpus"):
     return rows, digest
 
 
-def _check_training(metadata, rows, digest):
+def check_training(metadata, rows, digest):
     claim = metadata.get("training_corpus")
     if not isinstance(claim, dict) or not isinstance(claim.get("split"), dict):
         raise PromotionError("missing training corpus manifest")
@@ -186,7 +186,7 @@ def _validated_suites(suites: dict, heldout_rows=None) -> dict:
     return normalized
 
 
-def _load_adapter_metadata(adapter_dir: Path) -> dict:
+def read_adapter_metadata(adapter_dir: Path) -> dict:
     try:
         metadata = json.loads((adapter_dir / "metadata.json").read_text())
     except (OSError, json.JSONDecodeError) as error:
@@ -211,10 +211,10 @@ def build_assessment(adapter_dir, corpus_path, base_model, schema, suites, heldo
     _validate_model_identity(base_model, schema)
     rows, corpus_digest = _load_corpus(corpus_path)
     heldout_rows, heldout = _load_heldout(heldout_path, rows)
-    metadata = _load_adapter_metadata(adapter_dir)
+    metadata = read_adapter_metadata(adapter_dir)
     if metadata.get("base_model") != base_model:
         raise PromotionError("base model does not match adapter metadata")
-    _check_training(metadata, rows, corpus_digest)
+    check_training(metadata, rows, corpus_digest)
     if metadata.get("schema") != schema:
         raise PromotionError("schema does not match adapter metadata")
     return {
@@ -299,8 +299,8 @@ def promote_adapter(
     adapter_claim = assessment.get("adapter", {})
     if adapter_claim.get("sha256") != actual_adapter_digest:
         raise PromotionError("adapter digest does not match assessment")
-    metadata = _load_adapter_metadata(adapter_dir)
-    _check_training(metadata, rows, actual_corpus_digest)
+    metadata = read_adapter_metadata(adapter_dir)
+    check_training(metadata, rows, actual_corpus_digest)
     if metadata.get("base_model") != adapter_claim.get("baseModel"):
         raise PromotionError("base model does not match adapter metadata")
     if metadata.get("schema") != adapter_claim.get("schema"):
@@ -383,7 +383,7 @@ def activate_release(store_dir, version) -> dict:
     report = json.loads((release / "assessment.json").read_text())
     if report.get("schemaVersion") == ASSESSMENT_SCHEMA_VERSION:
         _read_assessment(release / "assessment.json")
-        metadata = _load_adapter_metadata(release)
+        metadata = read_adapter_metadata(release)
         if (manifest.get("corpus") != report.get("corpus")
                 or metadata.get("training_corpus", {}).get("sha256") != report["corpus"]["sha256"]
                 or report.get("adapter") != manifest.get("adapter")):

@@ -66,6 +66,8 @@ class MlxV1ProviderTests(unittest.TestCase):
         from evaluate_adapter import build_prompt, parse_v1_response
         provider = MlxV1Provider()
         req = request("fill")
+        req.context.url = "https://example.test/form?name=omitted"
+        self.assertNotIn("example.test", provider._build_v1_prompt(req))
         row = {
             "purpose": req.purpose, "hint_role": "textbox",
             "contextCandidates": [{"role": c.role, "name": c.name} for c in req.context.candidates],

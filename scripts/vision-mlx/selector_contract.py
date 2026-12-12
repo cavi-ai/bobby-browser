@@ -4,8 +4,8 @@ import re
 from pathlib import Path
 
 
-PROMPT_VERSION = "BOBBY-VISION/1"
-PREFIX = f"""{PROMPT_VERSION}
+PROMPT_VERSION = "BOBBY-VISION/1-structural"
+PREFIX = """BOBBY-VISION/1
 ROLE: element selector for a browser automation runtime
 RULES: reply with ONLY the index of the element that satisfies the task. No text, no JSON, no explanation. If nothing fits, reply -1."""
 MAX_CANDIDATES = 5
@@ -14,10 +14,9 @@ MAX_TOKENS = 8
 SELECTION_POLICY_SCORE = 0.95
 
 
-def build_prompt(purpose: str, url: str | None, candidates: list[dict]) -> str:
+def build_prompt(purpose: str, candidates: list[dict]) -> str:
+    """Scope is selected outside the prompt. Structural replay has no page URL."""
     parts = [PREFIX, "", f"TASK: {purpose}"]
-    if url:
-        parts.append(f"PAGE: {url}")
     if candidates:
         parts.append("ELEMENTS:")
         parts.extend(f"{i}|{c['role']}|{c['name']}" for i, c in enumerate(candidates))

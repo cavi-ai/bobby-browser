@@ -1,7 +1,7 @@
 """V1 wire-contract provider (BOBBY-VISION/1).
 
 Serves the fine-tuned LoRA adapter over the bare-index wire contract:
-prompt carries the task + page + numbered candidates; the model replies
+prompt carries the task + numbered candidates; the model replies
 with a single integer — the candidate index, or -1 to abstain. The
 provider maps the index onto the canonical clickCandidate action and the
 runtime resolves the element (runtime owns spatial grounding).
@@ -108,6 +108,6 @@ class MlxV1Provider(VisionProvider):
     def _build_v1_prompt(self, request: ProposeRequest) -> str:
         ctx = request.context
         controls = [{"role": c.role, "name": c.name} for c in ctx.candidates] if ctx else []
-        return selector_contract.build_prompt(request.purpose, ctx.url if ctx else None, controls)
+        return selector_contract.build_prompt(request.purpose, controls)
 
     _parse_index = staticmethod(selector_contract.parse_index)
