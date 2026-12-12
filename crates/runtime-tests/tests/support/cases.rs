@@ -9002,6 +9002,7 @@ pub async fn a_collect_links_workflow_reads_every_page(rig: &Rig) {
         .await;
     assert_eq!(collected["status"], "completed", "{collected}");
     assert_eq!(collected["pages"], 2, "{collected}");
+    assert_eq!(collected["pageDerived"], true);
     let links = collected["links"]
         .as_array()
         .map(|links| {
@@ -9269,6 +9270,7 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
         .await;
     assert_eq!(resumed["status"], "completed", "{resumed}");
     assert_eq!(resumed["runId"], failed["runId"], "{resumed}");
+    assert_eq!(resumed["pageDerived"], true);
     assert_eq!(
         step_ids(&resumed),
         ["open", "help", "fill", "send", "reply"],
@@ -9356,6 +9358,8 @@ pub async fn a_for_each_step_runs_a_workflow_per_item(rig: &Rig, dir: &std::path
         .as_array()
         .unwrap_or_else(|| panic!("forEach result is an array: {read}"));
     assert_eq!(each.len(), 3, "{read}");
+    assert_eq!(read["pageDerived"], true);
+    assert_eq!(each[0]["pageDerived"], true);
     for (item, path) in [(0, "/apply/1"), (1, "/apply/2")] {
         assert_eq!(each[item]["status"], "completed", "{read}");
         assert!(

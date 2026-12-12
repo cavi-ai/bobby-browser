@@ -145,6 +145,9 @@ impl Run {
     fn into_value(self) -> Value {
         let mut value = json!({
             "status":"completed",
+            // Steps, extracted outputs and collected link labels can all
+            // contain page-controlled text, even after nesting or reuse.
+            "pageDerived":true,
             "workflow":self.workflow,
             "workflowId":self.workflow_id,
             "steps":self.steps,
