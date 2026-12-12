@@ -1,188 +1,129 @@
-# Bobby Vision Model Training Recipe
+# Site selector training
 
-## Overview
+Use this experiment for repeated misses on a single approved profile and
+origin. First compare a cold visit, retained memory and a named workflow.
+If those already finish the task reliably, keep the ordinary workflow.
+If the target is missing from the candidate window, improve retrieval first.
+An index selector can choose only a supplied control.
 
-This recipe defines the complete training pipeline for Bobby's vision model:
-data collection, fine-tuning, and evaluation.
+## Capture an isolated run
 
-## Goals
+Use a dedicated test profile and a private directory outside the checkout.
+Agree on retention, deletion and a compute limit before capture. Keep unrelated
+browsing out of this runtime. Add these fields to its existing vision settings.
+Preserve the configured provider and use an absolute path.
 
-- **Primary**: Improve vision model accuracy on Bobby's specific web automation tasks
-- **Secondary**: Reduce reliance on cloud APIs (OpenAI)
-- **Tertiary**: Enable offline/local vision assistance
-
-## Current State
-
-- **Working**: Ollama llava:7b with Bobby schema normalization
-- **Accuracy**: ~75% action prediction, ~40% clicks within 10px
-- **Speed**: ~2s per vision call on M5 Max
-
-## Training Pipeline
-
-### 1. Data Collection
-
-**Source**: Bobby journey runs (5 journeys)
-- `customer-update`: Customer search and priority update
-- `onboarding`: User registration form
-- `documents`: Document upload with iframe confirmation
-- `authorization`: Popup authorization with obstruction
-- `report-recovery`: Interrupted report recovery with download
-
-**Data per example**:
-```json
-{
-  "image_b64": "<base64 PNG screenshot>",
-  "purpose": "Fill login form",
-  "intent_kind": "locate",
-  "stuck": "targetMissing",
-  "context": {
-    "url": "https://example.com/login",
-    "candidates": [{"role": "button", "name": "Login"}],
-    "recentCommandKinds": ["navigate"]
-  },
-  "model_response": {
-    "confidence": 0.85,
-    "action": {"kind": "click", "x": 150.0, "y": 200.0}
-  },
-  "success": true,
-  "journey": "onboarding",
-  "step": "step_3"
-}
+```toml
+[vision]
+corpus_dir = "/absolute/private/selector"
+corpus_mode = "structural"
 ```
 
-**Collection methods**:
-1. **Runtime hook**: Patch Bobby's vision proxy to log all proposals
-2. **Synthetic data**: Generate synthetic UI screenshots for testing
-
-**Target dataset size**: 5,000+ examples (1,000 per journey)
-
-### 2. Fine-Tuning
-
-**Base model**: Qwen2-VL-7B (when MLX vision support lands) or llava:7b (Ollama)
-
-**Fine-tuning approach**: LoRA (Low-Rank Adaptation)
-- LoRA rank: 16
-- LoRA alpha: 32.0
-- Learning rate: 2e-5
-- Epochs: 3
-- Batch size: 4
-
-**Training steps**:
-1. Preprocess images (resize, normalize)
-2. Build prompts from context + purpose
-3. Create targets from ground-truth actions
-4. Train with LoRA adapters
-5. Save fine-tuned model
-
-**Compute requirements**:
-- M5 Max with 128GB RAM
-- ~14GB VRAM for 7B model (quantized)
-- ~2 hours training time
-
-### 3. Evaluation
-
-**Metrics**:
-- **Action accuracy**: Did model predict correct action type? (click/typeText/extractValue)
-- **Coordinate MAE**: Mean absolute error for click coordinates (pixels)
-- **Coordinate precision**: Fraction of clicks within 10px/50px of target
-- **Confidence calibration**: Does model confidence match actual accuracy?
-- **Journey success rate**: Fraction of journeys completed successfully
-
-**Evaluation harness**:
-1. Run all 5 journeys
-2. Capture vision proposals and outcomes
-3. Compute metrics per journey and overall
-4. Compare before/after fine-tuning
-
-**Target improvements**:
-- Action accuracy: 75% → 90%
-- Coordinate MAE: 25px → 10px
-- Journey success rate: 70% → 85%
-
-## Integration with Bobby
-
-### Runtime Data Collection
-
-Patch Bobby's vision proxy to automatically collect training data:
-
-```python
-# In vision-proxy/src/ollama.rs
-async fn propose(&self, input: ProposeInput) -> Result<ProposeResponse, UpstreamError> {
-    // ... existing code ...
-    
-    // Log to training data store
-    log_training_example(ProposeInput {
-        screenshot_png_b64: input.screenshot_png_b64,
-        purpose: input.purpose.clone(),
-        intent_kind: input.intent_kind.clone(),
-        stuck: input.stuck.clone(),
-        context: input.context.clone(),
-    });
-    
-    // ... existing code ...
-}
+```sh
+bobby serve --vision --config "$PRIVATE/config.toml"
 ```
 
-## Model Selection
+For an MCP stdio deployment use `bobby mcp-stdio --vision --config "$PRIVATE/config.toml"`
+with its own bootstrap configuration. The principal needs `vision:assist`
+and the session needs `executionPolicy.visionAssist`. Select a durable browser
+profile for stable profile attribution. A successful deterministic lookup
+produces no vision row. Remove `corpus_dir` and restart to stop capture.
 
-### Current (Ollama)
-- **Model**: llava:7b
-- **Speed**: ~2s per call
-- **Accuracy**: ~75% action, ~40% clicks within 10px
-- **RAM**: ~5GB
-- **Status**: Working
+| Path | Contents |
+| --- | --- |
+| `<corpus_dir>/vision-corpus.jsonl` in structural mode | `selector/1`, privacy version 1, opaque scope and run identifiers, candidate window, proposal and outcome. No image or raw URL. |
+| Same engine path in default masked mode | Privacy-reduced diagnostics, including a masked frame when available. Keep separate from structural runs. |
+| `<training_data_dir>/training_data.jsonl` | Optional masked proxy diagnostics controlled by `collect_training_data`. No independent outcome. |
 
-### Future (MLX)
-- **Model**: Qwen2-VL-7B (when MLX adds vision support)
-- **Speed**: ~1s per call (expected)
-- **Accuracy**: ~90% action, ~60% clicks within 10px (expected)
-- **RAM**: ~14GB
-- **Status**: Waiting for MLX vision support
+Both collectors default to off. The proxy option `--collect-training-data`
+belongs to setup or the proxy. It is invalid on `serve`. Structural storage
+does not change what an image provider needs for inference.
 
-### Cloud Fallback
-- **Model**: gpt-4o (OpenAI)
-- **Speed**: ~0.5s per call
-- **Accuracy**: ~95% action, ~80% clicks within 10px
-- **Cost**: ~$0.01-0.05 per call
-- **Status**: Available
+From the repository root, exercise the real text provider on a disposable
+Chromium fixture with an MLX Python environment and a local model snapshot.
 
-## Training Schedule
+```sh
+BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
+  cargo test --locked -p runtime-tests --test selector_capture -- --ignored --nocapture
+```
 
-### Phase 1: Data Collection (Week 1-2)
-- Collect 1,000 examples per journey (5,000 total)
-- Focus on failure cases (low confidence, wrong actions)
-- Store as JSONL with images
+The fixture checks the destination independently before adding a label to
+an in-memory copy. It checks separate validation, unseen and later visits,
+then discards the temporary corpus.
 
-### Phase 2: Baseline Evaluation (Week 2)
-- Evaluate current model on test set
-- Establish baseline metrics
-- Identify failure modes
+## Review and reserve examples
 
-### Phase 3: Fine-Tuning (Week 3)
-- Fine-tune Qwen2-VL-7B with LoRA
-- Experiment with different hyperparameters
-- Save best checkpoint
+Run the remaining commands from `scripts/vision-mlx`. Use fresh private
+directories for each split. Keep the original immutable.
 
-### Phase 4: Evaluation (Week 4)
-- Evaluate fine-tuned model
-- Compare to baseline
-- Document improvements
+```sh
+umask 077
+python training/corpus_lint.py --summary --input "$PRIVATE/selector/vision-corpus.jsonl"
+```
 
-### Phase 5: Iteration (Ongoing)
-- Collect more data from production
-- Retrain periodically
-- Monitor for drift
+Join each decision to an independent receipt from the controlled task. For
+example, if only the second button can reach the expected destination, verify
+one arrival, confirm that button at index 1 in the recorded pre-action window,
+and check `success: true` and `targetIndex: 1`. Only then add
+`"labelEvidence": "verifiedTarget"` on the reviewed copy. For a verified
+no-match window use `"labelEvidence": "confirmedAbsent"`, `success: false`
+and no target index. A failed click, low score, timeout, ambiguous control or
+missing label supplies neither fact. Never backfill a missing privacy marker.
 
-## Files
+Use a task-specific `journey` for each reviewed group, preserving the real
+`runId`, `profileId`, `siteId`, timestamp and control order. Exclude rows
+without scope. Reserve a distinct journey called `unseen` for new layouts.
+Set `CUTOFF` to the UTC start of the later visits. Each run must fall wholly
+on one side. Later visits may repeat known layouts. Keep them independent of
+the unseen layouts.
 
-- `scripts/vision-mlx/collect_training_data.py` - Data collection
-- `scripts/vision-mlx/training/fine_tune_vision.py` - Fine-tuning
-- `scripts/vision-mlx/training/evaluate_vision.py` - Evaluation
-- `scripts/vision-mlx/training/run_training_pipeline.py` - Complete pipeline
+```sh
+python training/oos_split.py --input "$PRIVATE/reviewed.jsonl" \
+  --later-since "$CUTOFF" --out-dir "$PRIVATE/time"
+python training/oos_split.py --input "$PRIVATE/time/later_train.jsonl" \
+  --holdout unseen --out-dir "$PRIVATE/layout"
+python training/corpus_lint.py --input "$PRIVATE/layout/oos_train.jsonl"
+```
 
-## Next Steps
+## Train and compare offline
 
-1. **Integrate data collection** into Bobby's runtime (patch vision proxy)
-2. **Run journeys** to collect real training data
-3. **Fine-tune** Qwen2-VL-7B when MLX adds vision support
-4. **Evaluate** improvements on the journeys
+Proceed only when positive and absent controls have support, the existing
+runtime still needs assistance and the approved compute budget permits it.
+The training partition needs at least two independent run and layout groups.
+Choose a batch size that fits both internal partitions. Use a model identifier
+and its exact local snapshot. The snapshot digest covers weights, configuration
+and tokenizer. Store the adapter digest separately for the comparison.
+
+Supply the trusted profile and origin
+digests from the authorized runtime scope, never a page or model response.
+Each digest is lowercase SHA-256 over the domain (`profile` or `origin`),
+one zero byte and the UTF-8 identity. Use the durable profile ID and the
+canonical origin including any non-default port.
+Pass both digests to training and comparison. The site training path checks
+each row before loading MLX or creating the model directory.
+
+```sh
+export HF_HUB_OFFLINE=1
+python training/mlx_finetune.py --schema v1 --model "$MODEL" --snapshot "$SNAPSHOT" \
+  --profile-id "$PROFILE_ID" --site-id "$SITE_ID" \
+  --input "$PRIVATE/layout/oos_train.jsonl" --output "$PRIVATE/models" \
+  --batch-size 1 --iters "$ITERS"
+ADAPTER="$PRIVATE/models/mlx-lora-bobby-v1"
+python -c 'import sys; sys.path.insert(0,"training"); from model_promotion import adapter_digest; print(adapter_digest(sys.argv[1]))' "$ADAPTER"
+```
+
+Use the stored digest for `ADAPTER_SHA`.
+
+```sh
+python training/site_shadow.py --model "$MODEL" --snapshot "$SNAPSHOT" \
+  --profile-id "$PROFILE_ID" --site-id "$SITE_ID" --max-calls "$MAX_CALLS" \
+  --adapter "$ADAPTER" --adapter-sha256 "$ADAPTER_SHA" \
+  --corpus "$PRIVATE/layout/oos_train.jsonl" --unseen "$PRIVATE/layout/oos_test.jsonl" \
+  --later "$PRIVATE/time/later_test.jsonl" > "$PRIVATE/shadow.json"
+```
+
+Budget two calls per test row. Inspect correct positives, wrong selections,
+coverage, rejection, support, p95 latency and fallback counts. New layouts
+are scored offline and excluded from routable decisions. The comparison
+cannot click, submit, install weights or change the serving model. A
+successful comparison alone does not authorize a rollout.
