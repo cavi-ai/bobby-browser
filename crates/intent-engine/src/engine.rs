@@ -4323,7 +4323,17 @@ async fn execute_solve_challenge(
                 );
                 let action =
                     vision_click::scale_action(page_id, browser, frame_width, action).await;
-                match execute_vision_action(page_id, browser, &action, &[], &[], None).await {
+                match execute_vision_action(
+                    page_id,
+                    browser,
+                    "solveChallenge",
+                    &action,
+                    &[],
+                    &[],
+                    None,
+                )
+                .await
+                {
                     Ok(mut step_evidence) => {
                         act_evidence.append(&mut step_evidence);
                     }
@@ -4712,6 +4722,7 @@ async fn stuck_outcome_with_prior_evidence(
             match execute_vision_action(
                 page_id,
                 browser,
+                intent_kind,
                 &action,
                 &prompt_candidates,
                 &[],
@@ -4783,6 +4794,7 @@ async fn stuck_outcome_with_prior_evidence(
             match execute_vision_action(
                 page_id,
                 browser,
+                intent_kind,
                 &action,
                 &candidates,
                 &[],
@@ -5325,6 +5337,7 @@ async fn escalate_with_vision(
     let mut act_evidence = match execute_vision_action(
         page_id,
         browser,
+        intent_kind,
         &action,
         &prompt_candidates,
         &screen,
@@ -5515,6 +5528,7 @@ fn frame_width(png: Option<&[u8]>) -> Option<u32> {
 async fn execute_vision_action(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
+    intent_kind: &str,
     action: &VisionAction,
     prompt_candidates: &[types::CandidateEvidence],
     screen: &[crate::ScreenControl],
@@ -5535,16 +5549,17 @@ async fn execute_vision_action(
             // The runtime owns spatial grounding: resolve the index against
             // the exact candidate list the model saw, then click the element
             // through the DOM path rather than by pixel.
+            let mut target = prompt_candidate_target("clickCandidate", *index, prompt_candidates)?;
+            if intent_kind == "follow" {
+                // Recheck uniqueness at dispatch if the page changed during inference.
+                target.ordinal = None;
+            }
             browser
                 .click(
                     page_id,
                     &ClickCommand {
                         selector: String::new(),
-                        target: Some(prompt_candidate_target(
-                            "clickCandidate",
-                            *index,
-                            prompt_candidates,
-                        )?),
+                        target: Some(target),
                         boundary: false,
                         expected_url: None,
                         modifiers: Vec::new(),
