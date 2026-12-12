@@ -76,7 +76,10 @@ pub(super) enum LocateMode<'a> {
     Standard,
     Purpose,
     SubmitPurpose,
-    Fill(&'a ControlAction),
+    Fill {
+        action: &'a ControlAction,
+        prefill_key: Option<&'a str>,
+    },
     Reveal,
 }
 
@@ -241,9 +244,12 @@ pub(super) async fn locate(
                 },
             )
         })?;
-    let action = match request.mode {
-        LocateMode::Fill(action) => Some(action),
-        _ => None,
+    let (action, prefill_key) = match request.mode {
+        LocateMode::Fill {
+            action,
+            prefill_key,
+        } => (Some(action), prefill_key),
+        _ => (None, None),
     };
     let pool = resolution_pool(&census, action);
     let pool = pool.as_ref();
@@ -292,7 +298,7 @@ pub(super) async fn locate(
             });
         }
         ResolutionDecision::NotFound => {
-            if let LocateMode::Fill(action) = request.mode {
+            if let Some(action) = action {
                 if !matches!(action, ControlAction::SetFiles { .. })
                     && targets_file_control(request.target, &census)
                 {
@@ -303,12 +309,11 @@ pub(super) async fn locate(
                     ));
                 }
             }
-            let candidates =
-                if request.intent_kind == "locate" || matches!(request.mode, LocateMode::Fill(_)) {
-                    near_miss_evidence(page_id, browser, &request, &census, action).await
-                } else {
-                    Vec::new()
-                };
+            let candidates = if request.intent_kind == "locate" || action.is_some() {
+                near_miss_evidence(page_id, browser, &request, &census, action).await
+            } else {
+                Vec::new()
+            };
             (
                 StuckKind::TargetMissing,
                 candidates,
@@ -329,14 +334,11 @@ pub(super) async fn locate(
             },
         ),
     };
-    let fill_payload = match request.mode {
-        LocateMode::Fill(action) if !matches!(action, ControlAction::Activate) => {
-            Some(VisionFillPayload {
-                action: action.clone(),
-            })
-        }
-        _ => None,
-    };
+    let fill_payload = action
+        .filter(|action| !matches!(action, ControlAction::Activate))
+        .map(|action| VisionFillPayload {
+            action: action.clone(),
+        });
     Err(stuck_outcome(
         StuckReport {
             intent_kind: request.intent_kind,
@@ -346,6 +348,7 @@ pub(super) async fn locate(
             candidates,
             verification,
             fill_payload,
+            prefill_key,
         },
         page_id,
         browser,

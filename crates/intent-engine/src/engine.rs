@@ -315,7 +315,7 @@ impl IntentEngine {
                 timeout_ms,
             } => execute_wait_for_state(page_id, browser, condition, timeout_ms).await,
             IntentPlan::Fill { target, value } => {
-                execute_fill(intent, page_id, browser, vision, target, value).await
+                execute_fill(intent, page_id, browser, vision, target, value, None).await
             }
             IntentPlan::CompleteForm { fields } => {
                 execute_complete_form(
@@ -440,8 +440,10 @@ async fn execute_complete_form(
         deadline - COMPLETE_FORM_RETURN_RESERVE.min(remaining / 10)
     });
     let mut evidence = Vec::new();
+    let fields = prefill::form_fields(&fields);
     prefill::proactive_prefill(page_id, browser, vision, &fields, prefill_deadline).await;
-    for (index, field) in fields.iter().enumerate() {
+    for (index, entry) in fields.iter().enumerate() {
+        let field = entry.plan;
         // Suffixed, so repairs keyed on the message prefix still apply.
         let failed = |mut error: CommandError| {
             error.message = format!(
@@ -486,6 +488,7 @@ async fn execute_complete_form(
             vision,
             field.target.clone(),
             field.value.clone(),
+            entry.scoped_key.as_deref(),
         );
         let outcome = match until_complete_form_stop(stop_at, fill).await {
             Ok(outcome) => outcome,
@@ -1364,6 +1367,7 @@ async fn execute_fill(
     vision: &VisionContext,
     target: TargetSpec,
     value: ControlAction,
+    prefill_key: Option<&str>,
 ) -> IntentOutcome {
     let purpose = match intent {
         IntentCommand::Fill(fill) => Some(fill.purpose.clone()),
@@ -1384,7 +1388,10 @@ async fn execute_fill(
             purpose: purpose.as_deref(),
             plan_summary: &plan_summary,
             target: &target,
-            mode: LocateMode::Fill(&value),
+            mode: LocateMode::Fill {
+                action: &value,
+                prefill_key,
+            },
         },
     )
     .await
@@ -3439,6 +3446,7 @@ async fn dismiss_target(
                 candidates: vec![candidate_evidence],
                 verification: "obstructionPersisted",
                 fill_payload: None,
+                prefill_key: None,
             },
             page_id,
             browser,
@@ -4563,6 +4571,7 @@ struct StuckReport<'a> {
     candidates: Vec<types::CandidateEvidence>,
     verification: &'a str,
     fill_payload: Option<VisionFillPayload>,
+    prefill_key: Option<&'a str>,
 }
 
 async fn stuck_outcome(
@@ -4652,14 +4661,17 @@ async fn stuck_outcome_with_prior_evidence(
     // answers the stuck field for free. Only reachable when
     // `[vision].prefill` threaded a cache through an open gate.
     if let Some(proposals) = &vision.proposals {
-        let key = report.purpose.clone().unwrap_or_default();
-        if let Some(cached) = proposals.proposal_for(page_id, &key) {
+        let key = report
+            .prefill_key
+            .or(report.purpose.as_deref())
+            .unwrap_or_default();
+        if let Some(cached) = proposals.proposal_for(page_id, key) {
             let (action, prompt_candidates) = match cached.action {
                 crate::CachedProposalAction::Click { x, y } if report.fill_payload.is_none() => {
                     (VisionAction::Click { x, y }, Vec::new())
                 }
                 crate::CachedProposalAction::Click { .. } => {
-                    proposals.drop_proposal(page_id, &key);
+                    proposals.drop_proposal(page_id, key);
                     if let Some((metrics, _)) = assist.operational_metrics() {
                         metrics.record_prefill(observability::PrefillOutcome::DroppedEntry);
                     }
@@ -4724,7 +4736,7 @@ async fn stuck_outcome_with_prior_evidence(
                     if let Some((metrics, _)) = assist.operational_metrics() {
                         metrics.record_prefill(observability::PrefillOutcome::DroppedEntry);
                     }
-                    proposals.drop_proposal(page_id, &key);
+                    proposals.drop_proposal(page_id, key);
                 }
             }
         } else if let Some((metrics, _)) = assist.operational_metrics() {
@@ -4743,7 +4755,9 @@ async fn stuck_outcome_with_prior_evidence(
     } else {
         (VisionAction::ClickCandidate { index: 0 }, "clickCandidate")
     };
-    if types::candidate_action_is_compatible(action_kind, intent_kind) {
+    if report.prefill_key.is_none()
+        && types::candidate_action_is_compatible(action_kind, intent_kind)
+    {
         if let Some(label) = remembered_label(vision, report.purpose.as_deref()).await {
             let candidates = [types::CandidateEvidence {
                 role: Some(label.role),
@@ -5030,6 +5044,7 @@ async fn escalate_with_vision(
         candidates,
         verification,
         fill_payload,
+        ..
     } = report;
     let ranking_started = std::time::Instant::now();
     let (candidates, context_ranking) =

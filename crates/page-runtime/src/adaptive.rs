@@ -1745,13 +1745,12 @@ async fn execute_intent(
         corpus,
         context_store,
     };
-    // Speculation may spend at most half of the remaining command time;
-    // normal execution and fresh fallback keep the rest. Capture the
-    // monotonic start before reading wall time so the conversion is conservative.
     let now = tokio::time::Instant::now();
     let remaining = std::time::Duration::try_from(envelope.deadline - types::WireTimestamp::now())
         .unwrap_or_default();
-    let prefill_deadline = now.checked_add(remaining / 2).unwrap_or(now);
+    let execution_reserve = TARGET_APPEAR_CAP + StdDuration::from_secs(2);
+    let prefill_budget = (remaining / 2).min(remaining.saturating_sub(execution_reserve));
+    let prefill_deadline = now.checked_add(prefill_budget).unwrap_or(now);
     let command_deadline = now.checked_add(remaining).unwrap_or(now);
     let outcome = IntentEngine::execute_with_deadlines(
         intent,
