@@ -1176,3 +1176,22 @@ fn advertised_error_codes_match_the_wire_vocabulary() {
         .collect();
     assert_eq!(wire, advertised);
 }
+
+#[tokio::test]
+async fn guidance_names_the_combined_read_and_restricts_reruns_to_files() {
+    let tools = list_tools(all_capabilities()).await;
+    let instructions = mcp_gateway::INITIALIZE_INSTRUCTIONS;
+    assert!(instructions.contains("workflow_observe with goal"));
+    assert!(instructions.contains("toolset_select") && instructions.contains("workflow_run"));
+    let observe = find_tool(&tools, "workflow_observe");
+    assert!(observe["inputSchema"]["properties"]["goal"].is_object());
+    let run = find_tool(&tools, "workflow_run");
+    let description = run["description"].as_str().unwrap();
+    assert!(description.contains("Files only"));
+    assert!(description.contains("needsReconciliation") && description.contains("recovery_status"));
+    for field in ["runId", "from"] {
+        assert!(run["inputSchema"]["properties"][field]["description"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("File")));
+    }
+}

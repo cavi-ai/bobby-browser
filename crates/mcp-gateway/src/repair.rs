@@ -345,7 +345,7 @@ pub(crate) fn repair_for_protocol_reason(reason: &str) -> Option<Value> {
             "Pass the inputs bobby://workflows lists for the workflow: each required one, of its type, and no others."
         }
         "workflowRun" => {
-            "Rerun with the runId of an earlier run of this workflow in this connection and from naming a step it reached, or leave both out to run from the start."
+            "Check error.data.detail and the destination first. Use runId and from only within the same file workflow and scope with an unchanged prefix. Never replay a stopped loop or uncertain action."
         }
         _ => return None,
     };

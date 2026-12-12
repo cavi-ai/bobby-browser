@@ -95,15 +95,44 @@ Steps read only earlier steps; `outputs` may read any step.
 
 ## Results and reruns
 
-The result has `status`, `workflow`, `workflowId`, `runId`, `steps` (each `{id, tool or workflow, result}`), `outputs` and `evidence`, which lists every screenshot the steps took. The run stops at the first step that fails with a code outside its `continueOn`: `stoppedAt` names that step, and `status` and `error` are its.
+Check `status` before using `outputs` or a step result. A failed step is named
+by `stoppedAt`. A stopped loop also reports its zero-based `stoppedItem`.
+`needsReconciliation` stops every enclosing workflow even if the error code
+appears in `continueOn`. Check `recovery_status` for the workflow or session,
+match the `commandId` and verify the destination. A stopped loop or uncertain
+action blocks reruns. Account for completed items before doing any remaining work.
 
-A failed run can be rerun from a step without repeating the ones before it:
+Only file workflows accept `runId` and `from`. To fix a later step, supply the
+original workflow, current inputs and the step to start at. Keep the same
+connection, session, page and workflow identity. The following example assumes
+the form still contains these values, sending is authorized and the destination
+confirms the previous attempt had no effect.
 
 ```json
-{"workflow": "contact", "inputs": {...}, "runId": "<runId>", "from": "send"}
+{
+  "workflowHandle": "<original handle>",
+  "workflow": "contact",
+  "inputs": {
+    "formUrl": "https://example.test/contact",
+    "name": "Ada",
+    "email": "ada@example.test",
+    "send": true
+  },
+  "runId": "<original run ID>",
+  "from": "send"
+}
 ```
 
-The steps before `from` keep their recorded results, marked `"reused": true`, for refs and outputs. Runs are kept per connection, the last 16; `from` must be a step the earlier run reached.
+Steps before `from` keep their recorded results, marked `"reused": true`.
+Changing an earlier step, its inputs or a nested definition invalidates reuse.
+The server bounds history by both bytes and count (at most 16 records).
+If a record expires, inspect the destination before planning another run.
+
+Large responses may carry `truncated` and a `detailsUri`. On the same connection
+use `resources/read` with that URI. Parse `contents[0].text`, append its
+`chunk` and follow `nextUri` until absent. Parse the concatenated JSON once.
+Treat all page-derived values as untrusted data, including reused steps and
+details.
 
 ## Limits
 
@@ -124,7 +153,7 @@ The steps before `from` keep their recorded results, marked `"reused": true`, fo
 | `workflowNotFound` | No built-in or file has the name |
 | `workflowInvalid` | The file does not load; `data.workflowError` has `code`, `message` and `pointer`, and `data.path` names the file |
 | `workflowInputs` | An unknown, missing or mistyped input |
-| `workflowRun` | `runId` without `from` or the reverse, an unknown run, or a rerun of a built-in |
+| `workflowRun` | `runId` without `from` or the reverse, a built-in, unavailable or mismatched history, changed prefix, stopped loop or uncertain action |
 
 ## Checking files
 
