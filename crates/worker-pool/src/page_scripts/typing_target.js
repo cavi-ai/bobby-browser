@@ -1,7 +1,6 @@
 /** @param {Element} el @returns {"uneditable" | "checkable" | "select" | "text"} */
 function typingTargetKind(el) {
-    if (!(el instanceof HTMLElement) || ("disabled" in el && el.disabled)
-        || el.closest("fieldset[disabled]")) {
+    if (!(el instanceof HTMLElement) || el.matches(":disabled")) {
         return "uneditable";
     }
     if (el instanceof HTMLInputElement) {

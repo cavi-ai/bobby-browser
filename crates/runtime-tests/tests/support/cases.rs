@@ -4324,7 +4324,10 @@ pub async fn type_text_rejects_noneditable_controls_before_dispatch(rig: &Rig) {
         onclick="document.getElementById('status').textContent='Activated'">Continue</button>
         <p id="status">Not activated</p>
         <input id="readonly" readonly value="Initial">
-        <fieldset disabled><select id="disabled"><option>A</option><option>B</option></select></fieldset>"#;
+        <fieldset disabled>
+          <legend>Options <select id="legend-choice"><option>A</option><option>B</option></select></legend>
+          <select id="disabled"><option>A</option><option>B</option></select>
+        </fieldset>"#;
     let site = FixtureSite::spawn(vec![("/typing", Route::Html(page("Typing", body)))]).await;
     let live = Live::open(rig, &site.url("/typing")).await;
     let outcomes = [
@@ -4346,6 +4349,16 @@ pub async fn type_text_rejects_noneditable_controls_before_dispatch(rig: &Rig) {
             "{selector}: {result}"
         );
     }
+    let allowed = live
+        .call(
+            "type_text",
+            json!({"selector":"#legend-choice","value":"B"}),
+        )
+        .await;
+    assert_eq!(
+        allowed["status"], "completed",
+        "a control inside the first legend remains enabled: {allowed}"
+    );
     live.close().await;
 }
 
