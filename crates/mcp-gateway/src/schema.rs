@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
@@ -712,6 +713,20 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
 /// `command_execute` escape hatch collapses `envelope.command`; primitives
 /// without a named tool are documented in `bobby://primitives`.
 pub(crate) fn advertised_tool_schema(name: &str) -> Value {
+    static CACHE: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        crate::catalog::EVERY_TOOL
+            .iter()
+            .map(|&tool| (tool, build_advertised_tool_schema(tool)))
+            .collect()
+    });
+    cache
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| build_advertised_tool_schema(name))
+}
+
+fn build_advertised_tool_schema(name: &str) -> Value {
     let mut schema = tool_schema(name);
     // The draft URL is constant and MCP does not require it per tool; the
     // validation schema keeps it. ~80 bytes x 47 tools of pure connect fat.
@@ -1732,6 +1747,20 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
 /// unchanged. Every entry also drops the constant `$schema` URL (see
 /// [`advertised_tool_schema`]).
 pub(crate) fn advertised_tool_output_schema(name: &str) -> Value {
+    static CACHE: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        crate::catalog::EVERY_TOOL
+            .iter()
+            .map(|&tool| (tool, build_advertised_tool_output_schema(tool)))
+            .collect()
+    });
+    cache
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| build_advertised_tool_output_schema(name))
+}
+
+fn build_advertised_tool_output_schema(name: &str) -> Value {
     let mut schema = advertised_output_shape(name);
     compact_advertised_schema(&mut schema);
     schema

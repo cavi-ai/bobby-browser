@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use artifact_store::{ArtifactRecord, ArtifactStore};
 use interface_core::{
@@ -336,6 +341,22 @@ impl ArtifactResources {
             gate.release.notified().await;
         }
         self.entries.read().await.keys().cloned().collect()
+    }
+
+    pub(crate) async fn filter_admitted(&self, ids: &BTreeSet<String>) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(gate) = &self.list_test_gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let entries = self.entries.read().await;
+        ids.iter()
+            .filter(|id| entries.contains_key(id.as_str()))
+            .cloned()
+            .collect()
     }
 
     pub(crate) async fn read(
