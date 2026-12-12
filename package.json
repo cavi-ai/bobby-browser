@@ -25,6 +25,7 @@
     "docs:release-envelope": "node scripts/docs/create-release-envelope.mjs",
     "format": "cargo fmt --all --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+    "lint:page-scripts": "tsc --strict --allowJs --checkJs --noEmit --target es2022 --lib es2022,dom crates/worker-pool/src/page_scripts/settle_focus.js",
     "prepare": "husky"
   },
   "devDependencies": {

@@ -732,13 +732,24 @@ impl ResolvedTarget {
             .await
     }
 
-    pub async fn click_metadata(
+    pub async fn prepare_click(
         &self,
         page: &Page,
-    ) -> Result<(bool, Option<String>), CommandError> {
+    ) -> Result<(bool, Option<String>, bool), CommandError> {
+        let scroll = if self.native.is_some() {
+            "el.scrollIntoViewIfNeeded();"
+        } else {
+            "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+        };
         self.eval(
             page,
-            "const dl=el instanceof HTMLAnchorElement&&el.hasAttribute('download');return [dl,dl?null:(el.innerText||'')]",
+            &format!(
+                "const download = el instanceof HTMLAnchorElement && el.hasAttribute('download');
+                 if (download) return [true, null, false];
+                 const text = el.innerText || '';
+                 try {{ {scroll} }} catch {{ return [false, text, false]; }}
+                 return [false, text, true];"
+            ),
         )
         .await
     }
