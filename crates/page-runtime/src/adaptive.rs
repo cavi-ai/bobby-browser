@@ -143,12 +143,12 @@ const TARGET_REGATHER_INTERVAL: StdDuration = StdDuration::from_millis(250);
 /// Waits until `target` resolves among the candidates `gather` returns, the
 /// census the intent's own locate reads (frames included), for at most
 /// `budget`. Only absence waits: a match, an ambiguous or invalid target, or a
-/// failed gather returns at once. Returns the time spent.
+/// failed gather returns at once.
 async fn await_gathered_target<F, Fut>(
     target: &TargetSpec,
     budget: StdDuration,
     gather: F,
-) -> StdDuration
+) -> (StdDuration, Option<Vec<dom_engine::Candidate>>)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<dom_engine::Candidate>, CommandError>>,
@@ -167,12 +167,15 @@ where
             Ok(dom_engine::ResolutionDecision::NotFound)
         );
         let elapsed = started.elapsed();
-        if !absent || elapsed >= budget {
+        if !absent {
+            return (elapsed, Some(census));
+        }
+        if elapsed >= budget {
             break;
         }
         tokio::time::sleep(TARGET_REGATHER_INTERVAL.min(budget - elapsed)).await;
     }
-    started.elapsed()
+    (started.elapsed(), None)
 }
 
 /// Half the time left before `deadline`, at most `cap`. The other half stays
@@ -484,18 +487,27 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
             .await
     }
 
-    async fn await_target(&self, page_id: &PageId, target: &TargetSpec) {
+    async fn wait_and_collect_candidates(
+        &self,
+        page_id: &PageId,
+        target: &TargetSpec,
+    ) -> Result<Vec<dom_engine::Candidate>, CommandError> {
         let waited = || {
             self.target_waited
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
         let left = TARGET_APPEAR_CAP.saturating_sub(*waited());
-        let elapsed = await_gathered_target(target, wait_budget(self.deadline, left), || {
-            self.collect_candidates(page_id, target)
-        })
-        .await;
+        let (elapsed, census) =
+            await_gathered_target(target, wait_budget(self.deadline, left), || {
+                self.collect_candidates(page_id, target)
+            })
+            .await;
         *waited() += elapsed;
+        match census {
+            Some(census) => Ok(census),
+            None => self.collect_candidates(page_id, target).await,
+        }
     }
 
     async fn settle_page(&self, page_id: &PageId, requested_url: Option<&str>) {
@@ -2326,30 +2338,34 @@ mod tests {
     #[tokio::test]
     async fn a_present_target_is_not_waited_for() {
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            gathers.fetch_add(1, Ordering::SeqCst);
-            async { Ok(vec![close_button()]) }
-        })
-        .await;
+        let (elapsed, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), || {
+                gathers.fetch_add(1, Ordering::SeqCst);
+                async { Ok(vec![close_button()]) }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
+        assert_eq!(census.unwrap()[0].id, "close");
         assert!(elapsed < TARGET_REGATHER_INTERVAL, "waited {elapsed:?}");
     }
 
     #[tokio::test]
     async fn an_absent_target_is_gathered_again_until_it_appears() {
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            let seen = gathers.fetch_add(1, Ordering::SeqCst);
-            async move {
-                Ok(if seen >= 2 {
-                    vec![close_button()]
-                } else {
-                    Vec::new()
-                })
-            }
-        })
-        .await;
+        let (elapsed, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), || {
+                let seen = gathers.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(if seen >= 2 {
+                        vec![close_button()]
+                    } else {
+                        Vec::new()
+                    })
+                }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 3);
+        assert_eq!(census.unwrap()[0].id, "close");
         assert!(
             elapsed >= TARGET_REGATHER_INTERVAL * 2,
             "waited {elapsed:?}"
@@ -2359,7 +2375,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_gather_ends_the_wait() {
         let gathers = AtomicUsize::new(0);
-        await_gathered_target(&close_target(), Duration::from_secs(5), || {
+        let (_, census) = await_gathered_target(&close_target(), Duration::from_secs(5), || {
             gathers.fetch_add(1, Ordering::SeqCst);
             async {
                 Err(types::CommandError {
@@ -2372,18 +2388,20 @@ mod tests {
         })
         .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
+        assert!(census.is_none());
     }
 
     #[tokio::test]
     async fn an_absent_target_waits_no_longer_than_its_budget() {
         let budget = Duration::from_millis(300);
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), budget, || {
+        let (elapsed, census) = await_gathered_target(&close_target(), budget, || {
             gathers.fetch_add(1, Ordering::SeqCst);
             async { Ok(Vec::new()) }
         })
         .await;
         assert!(elapsed >= budget, "waited {elapsed:?}");
+        assert!(census.is_none());
         // At 0, at one interval, then once at the budget: no gather after it.
         assert!(gathers.load(Ordering::SeqCst) <= 3, "{gathers:?}");
     }
