@@ -122,6 +122,8 @@ async fn verified_selector_capture() {
 
 const PROFILE: &str = "selector-fixture";
 const GOAL: &str = "Continue";
+// Shares the goal token so that lexical ranking alone cannot solve every visit.
+const DISTRACTOR: &str = "Continue to checkout";
 
 struct Visit {
     controls: &'static [&'static str],
@@ -310,14 +312,10 @@ fn sha(data: impl AsRef<[u8]>) -> String {
 }
 
 async fn capture() {
+    // Keep both outcomes in the training partition for the default split seed.
     let visits = [
         Visit {
-            controls: &["Cancel", GOAL],
-            journey: "primary",
-            paired: true,
-        },
-        Visit {
-            controls: &[GOAL, "Back", "Help"],
+            controls: &[DISTRACTOR, GOAL],
             journey: "primary",
             paired: true,
         },
@@ -327,7 +325,12 @@ async fn capture() {
             paired: true,
         },
         Visit {
-            controls: &["Save", "Back", GOAL],
+            controls: &[GOAL, "Back", "Help"],
+            journey: "primary",
+            paired: true,
+        },
+        Visit {
+            controls: &["Save", DISTRACTOR, GOAL],
             journey: "unseen",
             paired: true,
         },
@@ -337,7 +340,7 @@ async fn capture() {
             paired: false,
         },
         Visit {
-            controls: &["Cancel", GOAL],
+            controls: &[DISTRACTOR, GOAL],
             journey: "return",
             paired: true,
         },
@@ -469,9 +472,15 @@ train, valid, _ = prepare_training(MLXFineTuneConfig(
     input_path=root / "oos_train.jsonl", schema="v1", profile_id=profile, site_id=site,
     snapshot=Path(os.environ["BOBBY_SELECTOR_MODEL"])))
 assert (len(train), len(valid)) == (2, 1)
+def check_pair(pair):
+    assert len(pair) == 2
+    assert {r["label_evidence"] for r in pair} == {"verifiedTarget", "confirmedAbsent"}
+    target = next(r for r in pair if r["label_evidence"] == "verifiedTarget")
+    assert target["target_index"] > 0, "fixture no longer challenges first-candidate selection"
+check_pair(train)
 for suite in ("oos", "later"):
     held, _ = read_scope(root / f"{suite}_test.jsonl", profile, site)
-    assert len(held) == 2 and {r["label_evidence"] for r in held} == {"verifiedTarget", "confirmedAbsent"}
+    check_pair(held)
 print(f"eligible=7 targets=4 absent=3 train={len(train)} validation={len(valid)} unseen=2 later=2")
 "#])
         .arg(dir)
