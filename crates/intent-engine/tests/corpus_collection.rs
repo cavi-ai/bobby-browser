@@ -9,9 +9,9 @@ use intent_engine::{
     VisionCorpus, VisionProposal, VisionProposeRequest,
 };
 use types::{
-    CaptureScreenshotCommand, ClickCommand, CommandError, ErrorCode, Evidence, IntentCommand,
-    IntentHints, LocateIntent, PageId, TargetSpec, TypeTextCommand, UploadFilesCommand,
-    WaitForCommand,
+    CaptureScreenshotCommand, ClickCommand, CommandError, ErrorCode, Evidence, ExtractField,
+    ExtractIntent, ExtractValueKind, IntentCommand, IntentHints, LocateIntent, PageId, TargetSpec,
+    TypeTextCommand, UploadFilesCommand, WaitForCommand,
 };
 
 struct FakeVision {
@@ -371,4 +371,91 @@ async fn no_corpus_configured_writes_nothing() {
     // Completed without a corpus is the regression guard for the
     // byte-identical default path.
     assert!(matches!(outcome, IntentOutcome::Completed { .. }));
+}
+
+#[tokio::test]
+async fn extraction_and_selection_freeze_the_prompt_and_exclude_private_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = VisionCorpus::new(dir.path()).unwrap();
+    let command = IntentCommand::Extract(ExtractIntent {
+        purpose: "Summary".into(),
+        fields: vec![ExtractField {
+            name: "summary".into(),
+            purpose: "Account".into(),
+            hints: IntentHints::default(),
+            value: ExtractValueKind::Text,
+        }],
+    });
+    let browser = FakeBrowser {
+        candidates: vec![
+            candidate("button", "Account"),
+            candidate("button", "Account"),
+        ],
+        ..FakeBrowser::default()
+    };
+    for (command, action) in [
+        (
+            command.clone(),
+            VisionAction::ExtractFromCandidate { index: 1 },
+        ),
+        (
+            command.clone(),
+            VisionAction::ExtractFromCandidate { index: 9 },
+        ),
+        (
+            command,
+            VisionAction::ExtractValue {
+                value: "private extracted value".into(),
+            },
+        ),
+        (
+            unresolvable_locate(),
+            VisionAction::ClickCandidate { index: 9 },
+        ),
+    ] {
+        IntentEngine::execute(
+            &command,
+            &PageId::new(),
+            &browser,
+            &VisionContext {
+                session_ok: true,
+                capability_ok: true,
+                assist: Some(Arc::new(FakeVision {
+                    proposal: VisionProposal {
+                        action,
+                        confidence: 0.95,
+                    },
+                })),
+                proposals: None,
+                defer_escalation: false,
+                prompt_context: None,
+                corpus: Some(corpus.clone()),
+                context_store: None,
+            },
+        )
+        .await;
+    }
+    let rows = read_records(dir.path());
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for row in &rows {
+        assert_eq!(
+            row["contextCandidates"],
+            serde_json::json!([
+                {"role":"button","name":"Account"},
+                {"role":"button","name":"Account"},
+            ])
+        );
+        assert_eq!(row["privacyVersion"], 1);
+        assert!(row.get("labelEvidence").is_none());
+        assert!(!row.to_string().contains("private extracted value"));
+    }
+    assert_eq!(rows[0]["targetIndex"], 1);
+    for row in &rows[1..] {
+        assert!(row.get("targetIndex").is_none());
+    }
+    assert_eq!(rows[2]["success"], true);
+    for i in [1, 3] {
+        assert_eq!(rows[i]["outcomeStage"], "visionActFailed");
+        assert_eq!(rows[i]["success"], false);
+    }
 }

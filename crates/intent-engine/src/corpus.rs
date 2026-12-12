@@ -4,7 +4,7 @@
 //! `escalate_with_vision` appends one JSONL record to
 //! `<corpus_dir>/vision-corpus.jsonl`: a masked screenshot, sanitized
 //! structural context, a candidate-only proposal, the terminal outcome stage,
-//! and — for verified clicks — the target index resolved via
+//! and — for uniquely grounded clicks — the pre-action index resolved via
 //! `element_at_point`.
 //!
 //! Records are schema-agnostic (raw action kinds + `target_index`), matching
@@ -28,9 +28,8 @@ pub struct CorpusRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_url: Option<String>,
     pub context_candidates: Vec<CorpusCandidate>,
-    /// Index into `context_candidates` of the element the executed action
-    /// actually hit. `None` when the action was not a verified click, the
-    /// worker cannot resolve points, or the resolution matched no candidate.
+    /// Executed prompt index or unique pre-action point match. This alone
+    /// does not establish that the action achieved the intended result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_index: Option<usize>,
     /// What `element_at_point` saw, for offline review when matching failed.
@@ -88,6 +87,10 @@ impl VisionCorpus {
         Ok(Self {
             path: dir.join("vision-corpus.jsonl"),
         })
+    }
+
+    pub(crate) fn needs_image(&self) -> bool {
+        true
     }
 
     pub fn record(&self, record: &CorpusRecord) {
