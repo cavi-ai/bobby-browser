@@ -349,6 +349,10 @@ async fn workflow_start_and_observe_are_advertised_and_callable() {
         started["result"]["structuredContent"]["status"], "completed",
         "{started}"
     );
+    assert_eq!(
+        started["result"]["structuredContent"]["session"]["profile"], "harness",
+        "{started}"
+    );
     let observed = observe(
         &live.server,
         4,
@@ -760,7 +764,7 @@ async fn workflow_start_without_url_returns_a_completed_retained_binding() {
     ])
     .await;
 
-    let response = start(&live.server, 10, json!({"profile":"harness"})).await;
+    let response = start(&live.server, 10, json!({})).await;
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["isError"], false, "{response}");
     let result = &response["result"]["structuredContent"];
@@ -771,6 +775,7 @@ async fn workflow_start_without_url_returns_a_completed_retained_binding() {
         uuid::Uuid::parse_str(result[field].as_str().expect(field)).expect(field);
     }
     assert_eq!(result["session"]["id"], result["sessionId"]);
+    assert_eq!(result["session"]["profile"], "default");
     assert_eq!(result["page"]["id"], result["pageId"]);
     assert_eq!(result["navigationOutcome"], Value::Null);
     assert!(

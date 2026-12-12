@@ -312,6 +312,11 @@ pub struct InterfaceConfig {
         alias = "maxInFlightPerPrincipal"
     )]
     pub max_in_flight_per_principal: usize,
+    #[serde(
+        default = "default_idle_session_ttl_secs",
+        alias = "idleSessionTtlSecs"
+    )]
+    pub idle_session_ttl_secs: u64,
 }
 
 const fn default_max_request_bytes() -> usize {
@@ -346,6 +351,10 @@ const fn default_max_in_flight_per_principal() -> usize {
     8
 }
 
+const fn default_idle_session_ttl_secs() -> u64 {
+    1_800
+}
+
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
@@ -357,6 +366,7 @@ impl Default for InterfaceConfig {
             token_records_path: default_token_records_path(),
             max_principals: default_max_principals(),
             max_in_flight_per_principal: default_max_in_flight_per_principal(),
+            idle_session_ttl_secs: default_idle_session_ttl_secs(),
         }
     }
 }

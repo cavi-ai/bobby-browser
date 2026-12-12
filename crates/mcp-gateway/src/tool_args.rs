@@ -42,9 +42,14 @@ pub(crate) struct SessionCreateArgs {
     pub(crate) zigzagzig: bool,
 }
 
+fn default_workflow_profile() -> String {
+    "default".into()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WorkflowStartArgs {
+    #[serde(default = "default_workflow_profile")]
     pub(crate) profile: String,
     #[serde(default)]
     pub(crate) include_post_state: bool,
@@ -310,10 +315,33 @@ pub(crate) enum EvidenceDetail {
 intent_args!(IntentCompleteFormArgs {
     purpose: String,
     hints: Option<types::IntentHints>,
-    fields: Vec<types::CompleteFormField>,
+    fields: Vec<CompleteFormFieldArgs>,
     evidence_detail: Option<EvidenceDetail>,
     screenshot: Option<bool>,
 });
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CompleteFormFieldArgs {
+    name: String,
+    purpose: Option<String>,
+    #[serde(default)]
+    hints: types::IntentHints,
+    value: types::ControlAction,
+    revealed_by: Option<types::IntentHints>,
+}
+
+impl From<CompleteFormFieldArgs> for types::CompleteFormField {
+    fn from(field: CompleteFormFieldArgs) -> Self {
+        Self {
+            purpose: field.purpose.unwrap_or_else(|| field.name.clone()),
+            name: field.name,
+            hints: field.hints,
+            value: field.value,
+            revealed_by: field.revealed_by,
+        }
+    }
+}
 
 intent_args!(IntentSubmitAndVerifyArgs {
     purpose: String,
@@ -363,8 +391,30 @@ intent_args!(IntentEnterCodeArgs {
 
 intent_args!(IntentExtractArgs {
     purpose: String,
-    fields: Vec<types::ExtractField>,
+    fields: Vec<ExtractFieldArgs>,
 });
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExtractFieldArgs {
+    name: String,
+    purpose: Option<String>,
+    #[serde(default)]
+    hints: types::IntentHints,
+    #[serde(default)]
+    value: types::ExtractValueKind,
+}
+
+impl From<ExtractFieldArgs> for types::ExtractField {
+    fn from(field: ExtractFieldArgs) -> Self {
+        Self {
+            purpose: field.purpose.unwrap_or_else(|| field.name.clone()),
+            name: field.name,
+            hints: field.hints,
+            value: field.value,
+        }
+    }
+}
 
 intent_args!(IntentSolveChallengeArgs {
     purpose: String,
@@ -804,5 +854,19 @@ mod tests {
             args.expected_state,
         )
         .is_err());
+    }
+
+    #[test]
+    fn workflow_start_defaults_profile_when_omitted() {
+        let args = serde_json::from_value::<super::WorkflowStartArgs>(serde_json::json!({
+            "url": "https://example.test/"
+        }))
+        .expect("workflow_start without profile parses");
+        assert_eq!(args.profile, "default");
+        assert!(crate::schema::validate_tool_arguments(
+            "workflow_start",
+            &serde_json::json!({"url": "https://example.test/"})
+        )
+        .is_ok());
     }
 }
