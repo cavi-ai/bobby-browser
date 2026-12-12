@@ -5,7 +5,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use config::{
     upsert_vision_acp_profile, upsert_vision_detector_model, upsert_vision_platform,
     upsert_vision_python, upsert_vision_text_tier, VisionAcpProfile, VisionAuthKind,
@@ -134,7 +134,27 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     if opts.download_model && resolved.provider_name != "mlx" {
         anyhow::bail!("--download-model requires --provider mlx");
     }
-    if opts.model.is_none() && !opts.yes {
+
+    let workbench = if resolved.provider_name == "mlx" && config_path.exists() {
+        let vision = config::AppConfig::load(&config_path)?.vision;
+        (vision.model_server.as_deref() == Some(crate::vision_readiness::WORKBENCH_MODEL_SERVER))
+            .then_some(vision)
+    } else {
+        None
+    };
+    if let Some(vision) = &workbench {
+        if opts.download_model {
+            anyhow::bail!("--download-model does not apply to the MLX Workbench Vision slot");
+        }
+        if opts.model.is_none() {
+            resolved.profile.model = vision
+                .providers
+                .get("mlx")
+                .context("no saved MLX model; pass --model with the MLX Workbench Vision slot's model path")?
+                .model
+                .clone();
+        }
+    } else if opts.model.is_none() && !opts.yes {
         let Some(model) = crate::vision_models::pick(&resolved.provider_name, &resolved.profile)?
         else {
             println!("nothing changed");
@@ -147,21 +167,12 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
         resolved.profile.model = crate::vision_models::default_ollama_model(&resolved.profile)?;
     }
 
-    let workbench = if resolved.provider_name == "mlx" && config_path.exists() {
-        config::AppConfig::load(&config_path)?
-            .vision
-            .model_server
-            .filter(|server| server == crate::vision_readiness::WORKBENCH_MODEL_SERVER)
-    } else {
-        None
-    };
-    if workbench.is_some() && opts.download_model {
-        anyhow::bail!("--download-model does not apply to the MLX Workbench Vision slot");
-    }
     let model_server = crate::vision_readiness::resolve_model_server_url(
         &resolved.provider_name,
         &resolved.profile.model,
-        workbench.as_deref(),
+        workbench
+            .as_ref()
+            .and_then(|vision| vision.model_server.as_deref()),
     )?;
 
     upsert_vision_platform(
@@ -251,7 +262,11 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     }
 
     if !opts.yes {
-        smoke_probe_upstream(&resolved.profile.base_url);
+        smoke_probe_upstream(
+            model_server
+                .as_deref()
+                .unwrap_or(&resolved.profile.base_url),
+        );
     }
 
     Ok(())
