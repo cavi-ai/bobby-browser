@@ -210,7 +210,7 @@ pub(in crate::doctor) fn check_vision_propose_probe(
                 intent_engine::VisionProposeRequest {
                     purpose: "doctor probe".to_string(),
                     intent_kind: "locate".to_string(),
-                    screenshot_png: Some(DOCTOR_PROBE_PNG.to_vec()),
+                    screenshot_png: Some(crate::vision_readiness::VISION_PROBE_PNG.to_vec()),
                     corpus_screenshot_png: None,
                     stuck: intent_engine::StuckKind::TargetMissing,
                     context: None,
@@ -344,7 +344,11 @@ pub(in crate::doctor) fn check_vision_readiness(vision: &VisionConfig) -> Option
             Some(DoctorCheck {
                 status: DoctorStatus::Ok,
                 name: "vision-readiness".to_string(),
-                detail: format!("{provider} / {model} is reachable"),
+                detail: if provider == "mlx" && vision.model_server.is_some() {
+                    format!("{provider} / {model} completed an image inference request")
+                } else {
+                    format!("{provider} / {model} is reachable")
+                },
             })
         }
         Ok(crate::vision_readiness::ReadinessOutcome::NeedsAction { detail, .. }) => {
@@ -709,14 +713,6 @@ pub(in crate::doctor) enum CdpPortState {
     /// Something that is not this gateway holds the port.
     Occupied,
 }
-
-const DOCTOR_PROBE_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
-    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82,
-];
 
 #[cfg(test)]
 mod model_server_doctor_tests {

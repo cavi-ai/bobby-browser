@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -6,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use config::VisionProviderConfig;
 
 #[derive(Debug, Clone)]
@@ -569,30 +571,95 @@ fn pull_ollama_model(model: &str) -> bool {
         .is_some_and(|status| status.success())
 }
 
-/// Whether the OpenAI-compatible server holding the `mlx` model answers its
-/// models list.
+pub(crate) const VISION_PROBE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x08, 0x02, 0x00, 0x00, 0x00, 0x25, 0x0b, 0xe6,
+    0x89, 0x00, 0x00, 0x00, 0x5e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0xed, 0xcf, 0x31, 0x0d, 0x00,
+    0x30, 0x0c, 0xc0, 0xb0, 0xf2, 0x27, 0xbd, 0x82, 0xd8, 0x61, 0x55, 0x8a, 0x11, 0x24, 0xf3, 0x8e,
+    0x1b, 0x1d, 0xf0, 0xab, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad,
+    0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad,
+    0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad,
+    0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0xad,
+    0x01, 0xad, 0x01, 0xad, 0x01, 0xad, 0x01, 0x6d, 0x01, 0xca, 0x53, 0xd2, 0xc2, 0xef, 0xf0, 0x8f,
+    0xd4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 pub(crate) fn check_model_server_readiness(
     url: &str,
     model: &str,
     timeout: Duration,
 ) -> ReadinessOutcome {
-    let server = VisionProviderConfig {
-        base_url: format!("{}/v1", url.trim().trim_end_matches('/')),
-        model: model.to_owned(),
-        api_key_env: None,
-    };
-    match openai_compatible_models_probe("mlx", &server, None, timeout) {
-        ProbeResult::Reachable { .. } => ReadinessOutcome::Ready {
+    let endpoint = format!("{}/v1/chat/completions", url.trim().trim_end_matches('/'));
+    let model_name = model.to_owned();
+    let probe = std::thread::spawn(move || probe_model_inference(&endpoint, &model_name, timeout))
+        .join()
+        .unwrap_or_else(|_| Err("model inference probe stopped unexpectedly".into()));
+    match probe {
+        Ok(()) => ReadinessOutcome::Ready {
             provider: "mlx".to_owned(),
             model: model.to_owned(),
         },
-        ProbeResult::Unreachable => ReadinessOutcome::NeedsAction {
+        Err(detail) => ReadinessOutcome::NeedsAction {
             provider: "mlx".to_owned(),
             model: model.to_owned(),
-            detail: format!(
-                "model server is not reachable at {url}; start it, for example with `mlx-agent serve`"
-            ),
+            detail,
         },
+    }
+}
+
+fn probe_model_inference(endpoint: &str, model: &str, timeout: Duration) -> Result<(), String> {
+    const RESPONSE_LIMIT: u64 = 64 * 1024;
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if endpoint_socket(endpoint).is_some_and(|address| address.ip().is_loopback()) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|_| "could not build the model inference probe")?;
+    let image = format!("data:image/png;base64,{}", BASE64.encode(VISION_PROBE_PNG));
+    let response = client
+        .post(endpoint)
+        .json(&serde_json::json!({
+            "model":model,"max_tokens":16,"temperature":0,
+            "messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":image}},
+                {"type":"text","text":"Reply OK."}
+            ]}]
+        }))
+        .send()
+        .map_err(|error| {
+            if error.is_timeout() {
+                "model server inference timed out"
+            } else {
+                "model server is not reachable at the configured endpoint"
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "model server inference returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(RESPONSE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "model server inference response could not be read")?;
+    if bytes.len() as u64 > RESPONSE_LIMIT {
+        return Err("model server inference response exceeded the probe limit".into());
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "model server inference returned invalid JSON")?;
+    if reply
+        .pointer("/choices/0/message/content")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|content| !content.trim().is_empty())
+    {
+        Ok(())
+    } else {
+        Err("model server did not return an image completion".into())
     }
 }
 
@@ -860,6 +927,52 @@ mod tests {
             "{outcome:?}"
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_server_must_complete_the_configured_vision_request() {
+        use test_site::{FixtureSite, Route};
+        let model_path = "/v1/models";
+        let completion_path = "/v1/chat/completions";
+        for (body, ready) in [
+            (r#"{"choices":[]}"#, false),
+            (r#"{"choices":[{"message":{"content":"OK"}}]}"#, true),
+        ] {
+            let site = FixtureSite::spawn(vec![
+                (
+                    model_path,
+                    Route::Raw {
+                        content_type: "application/json",
+                        body: r#"{"data":[{"id":"test/vision-model"}]}"#.into(),
+                    },
+                ),
+                (
+                    completion_path,
+                    Route::Raw {
+                        content_type: "application/json",
+                        body: body.into(),
+                    },
+                ),
+            ])
+            .await;
+            let outcome = check_model_server_readiness(
+                &site.url(""),
+                "test/vision-model",
+                Duration::from_secs(2),
+            );
+            assert_eq!(
+                matches!(outcome, ReadinessOutcome::Ready { .. }),
+                ready,
+                "{outcome:?}"
+            );
+            let bodies = site.bodies(completion_path);
+            assert_eq!(bodies.len(), 1);
+            let request: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+            assert_eq!(request["model"], "test/vision-model");
+            assert!(request["messages"][0]["content"][0]["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")));
+        }
     }
 
     #[test]
