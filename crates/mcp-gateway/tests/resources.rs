@@ -236,14 +236,15 @@ async fn fixture_with(
     screenshot_count: usize,
     catalog_entries: usize,
 ) -> (Server, tempfile::TempDir) {
-    fixture_capturing(
+    let (server, root, _) = fixture_capturing(
         screenshot_count,
         catalog_entries,
         ONE_PIXEL_PNG.to_vec(),
         4096,
         true,
     )
-    .await
+    .await;
+    (server, root)
 }
 
 /// `max_bytes` bounds one artifact; the store, reader and imports share it.
@@ -253,7 +254,7 @@ async fn fixture_capturing(
     png: Vec<u8>,
     max_bytes: usize,
     allow_file_download: bool,
-) -> (Server, tempfile::TempDir) {
+) -> (Server, tempfile::TempDir, ArtifactResources) {
     let root = tempfile::tempdir().unwrap();
     let artifacts = ArtifactStore::new(root.path().join("artifacts"), max_bytes, 4096);
     let journal = Arc::new(
@@ -302,7 +303,7 @@ async fn fixture_capturing(
         ownership,
         max_bytes,
         ArtifactOwnershipLimits {
-            max_records: 8,
+            max_records: catalog_entries.max(8),
             max_bytes: (32 * 1024).max(max_bytes as u64),
         },
     )
@@ -310,19 +311,16 @@ async fn fixture_capturing(
     let authenticated = Arc::new(AuthenticatedRuntime::with_session_ownership(
         runtime, handle, recorder,
     ));
-    let server = Server::production(
-        authenticated,
-        EventStore::new(8),
-        ArtifactResources::production(
-            reader,
-            artifacts,
-            root.path().join("downloads"),
-            4096,
-            catalog_entries,
-        ),
+    let resources = ArtifactResources::production(
+        reader,
+        artifacts,
+        root.path().join("downloads"),
+        4096,
+        catalog_entries,
     );
+    let server = Server::production(authenticated, EventStore::new(8), resources.clone());
     initialize(&server).await;
-    (server, root)
+    (server, root, resources)
 }
 
 fn fixture_error(message: &str) -> CommandError {
@@ -679,7 +677,7 @@ async fn screenshot_result_includes_the_verified_image() {
 
 #[tokio::test]
 async fn screenshot_save_as_requires_file_download_but_plain_capture_does_not() {
-    let (server, root) = fixture_capturing(1, 8, ONE_PIXEL_PNG.to_vec(), 4096, false).await;
+    let (server, root, _) = fixture_capturing(1, 8, ONE_PIXEL_PNG.to_vec(), 4096, false).await;
     let (session_id, page_id) = create_session_page(&server).await;
     let args = json!({"sessionId": session_id, "pageId": page_id});
     let capture = server
@@ -736,7 +734,7 @@ async fn an_oversized_screenshot_inlines_a_downscaled_preview() {
     let inline_limit = 768 * 1024;
     assert!(full.len() * 4 / 3 > inline_limit);
 
-    let (server, _root) = fixture_capturing(1, 8, full, 16 * 1024 * 1024, true).await;
+    let (server, _root, _) = fixture_capturing(1, 8, full, 16 * 1024 * 1024, true).await;
     let captured = execute_screenshot(&server, true).await;
     let content = captured["result"]["content"].as_array().unwrap();
     let image = content
@@ -794,7 +792,7 @@ async fn screenshots_past_the_frame_limit_stay_links() {
     assert!(png.len() * 4 / 3 <= 768 * 1024);
     assert!(3 * png.len() * 4 / 3 > mcp_gateway::protocol::MAX_FRAME_BYTES);
 
-    let (server, _root) = fixture_capturing(3, 8, png, 16 * 1024 * 1024, true).await;
+    let (server, _root, _) = fixture_capturing(3, 8, png, 16 * 1024 * 1024, true).await;
     let captured = execute_screenshot(&server, false).await;
     let frame = serde_json::to_vec(&captured).unwrap().len();
     assert!(
@@ -849,6 +847,83 @@ async fn production_constructor_registers_runtime_artifact_then_lists_and_reads_
             .len()
             < 128
     );
+}
+
+#[tokio::test]
+async fn resource_listing_pages_without_losing_admitted_artifacts() {
+    let (server, _root, resources) =
+        fixture_capturing(66, 66, ONE_PIXEL_PNG.to_vec(), 4096, true).await;
+    let capture = execute_screenshot(&server, true).await;
+    let mut expected: Vec<_> = capture["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["type"] == "resource_link")
+        .map(|entry| entry["uri"].as_str().unwrap().to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(expected.len(), 66);
+
+    let list = |id, params| server.handle_message(request(id, "resources/list", params));
+    let first = list(10, json!({})).await.unwrap();
+    let cursor = first["result"]["nextCursor"]
+        .as_str()
+        .expect("a bounded first page has a continuation");
+    let first_entries = first["result"]["resources"].as_array().unwrap();
+    assert!(first_entries
+        .iter()
+        .any(|entry| entry["uri"] == "bobby://capabilities"));
+
+    let second = list(11, json!({"cursor":cursor})).await.unwrap();
+    assert!(second["result"].get("nextCursor").is_none(), "{second}");
+    let second_entries = second["result"]["resources"].as_array().unwrap();
+    assert_eq!(second_entries.len(), 2);
+    let listed: Vec<_> = first_entries
+        .iter()
+        .chain(second_entries)
+        .filter_map(|entry| entry["uri"].as_str())
+        .filter(|uri| uri.starts_with("artifact://"))
+        .collect();
+    assert_eq!(listed, expected);
+
+    let invalid = list(12, json!({"cursor":"invalid"})).await.unwrap();
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let last = server
+        .handle_message(request(13, "resources/read", json!({"uri":listed[65]})))
+        .await
+        .unwrap();
+    assert_eq!(last["result"]["contents"][0]["mimeType"], "image/png");
+
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000027")),
+            [Capability::ArtifactRead],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let other = Server::production(
+        Arc::new(AuthenticatedRuntime::new(RuntimeService::default(), handle)),
+        EventStore::new(8),
+        resources,
+    );
+    initialize(&other).await;
+    let other_list = other
+        .handle_message(request(14, "resources/list", json!({})))
+        .await
+        .unwrap();
+    assert!(other_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| !entry["uri"].as_str().unwrap().starts_with("artifact://")));
+    let foreign_cursor = other
+        .handle_message(request(15, "resources/list", json!({"cursor":cursor})))
+        .await
+        .unwrap();
+    assert_eq!(foreign_cursor["error"]["code"], -32602);
 }
 
 #[tokio::test]

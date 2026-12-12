@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    ops::Bound::{Excluded, Included, Unbounded},
     path::PathBuf,
     sync::Arc,
 };
@@ -13,10 +14,14 @@ use sha2::Digest as _;
 use tokio::sync::RwLock;
 use types::{
     CommandEnvelope, CommandOutcome, ErrorLayer, Evidence, InterfaceError, InterfaceErrorCode,
-    RequestContext, SessionId,
+    PrincipalId, RequestContext, SessionId,
 };
 
 const MAX_DOWNLOAD_PREVIEW_BYTES: usize = 4 * 1024;
+const ARTIFACT_PAGE_SIZE: usize = 64;
+const ARTIFACT_CURSOR_PREFIX: &str = "artifact-v1:";
+
+type ArtifactEntries = BTreeMap<(uuid::Uuid, String), (SessionId, ArtifactReference)>;
 
 struct DownloadPreview {
     filename: String,
@@ -27,7 +32,7 @@ struct DownloadPreview {
 #[derive(Clone)]
 pub struct ArtifactResources {
     reader: Option<ArtifactReader>,
-    entries: Arc<RwLock<BTreeMap<String, (SessionId, ArtifactReference)>>>,
+    entries: Arc<RwLock<ArtifactEntries>>,
     max_entries: usize,
     artifact_store: Option<ArtifactStore>,
     downloads_root: Option<PathBuf>,
@@ -118,15 +123,16 @@ impl ArtifactResources {
 
     async fn register_trusted(
         &self,
+        principal: &PrincipalId,
         session_id: SessionId,
         reference: ArtifactReference,
     ) -> Result<(), ArtifactCatalogFull> {
-        let artifact_id = reference.artifact_id().to_owned();
+        let key = (*principal.as_uuid(), reference.artifact_id().to_owned());
         let mut entries = self.entries.write().await;
-        if !entries.contains_key(&artifact_id) && entries.len() >= self.max_entries {
+        if entries.len() >= self.max_entries && !entries.contains_key(&key) {
             return Err(ArtifactCatalogFull);
         }
-        entries.insert(artifact_id, (session_id, reference));
+        entries.insert(key, (session_id, reference));
         Ok(())
     }
 
@@ -238,9 +244,13 @@ impl ArtifactResources {
             .register(handle, context, &envelope.session_id, record)
             .await?;
         let artifact_id = reference.artifact_id().to_owned();
-        self.register_trusted(envelope.session_id.clone(), reference)
-            .await
-            .map_err(|_| resource_error(context, InterfaceErrorCode::ResourceExhausted))?;
+        self.register_trusted(
+            handle.principal_id(),
+            envelope.session_id.clone(),
+            reference,
+        )
+        .await
+        .map_err(|_| resource_error(context, InterfaceErrorCode::ResourceExhausted))?;
         Ok(artifact_id)
     }
 
@@ -334,16 +344,47 @@ impl ArtifactResources {
         Ok((record, preview))
     }
 
-    pub(crate) async fn list(&self) -> Vec<String> {
-        #[cfg(test)]
-        if let Some(gate) = &self.list_test_gate {
-            gate.entered.notify_one();
-            gate.release.notified().await;
-        }
-        self.entries.read().await.keys().cloned().collect()
+    pub(crate) async fn list_page(
+        &self,
+        principal: &PrincipalId,
+        cursor: Option<&str>,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let entries = self.entries.read().await;
+        let principal = *principal.as_uuid();
+        let start = match cursor {
+            Some(cursor) => {
+                let id = cursor.strip_prefix(ARTIFACT_CURSOR_PREFIX)?;
+                if id.is_empty() || id.len() > 64 {
+                    return None;
+                }
+                let key = (principal, id.to_owned());
+                if !entries.contains_key(&key) {
+                    return None;
+                }
+                Excluded(key)
+            }
+            None => Included((principal, String::new())),
+        };
+        let mut ids: Vec<_> = entries
+            .range((start, Unbounded))
+            .take_while(|((owner, _), _)| *owner == principal)
+            .take(ARTIFACT_PAGE_SIZE + 1)
+            .map(|((_, id), _)| id.clone())
+            .collect();
+        let next = if ids.len() > ARTIFACT_PAGE_SIZE {
+            ids.pop();
+            ids.last().map(|id| format!("{ARTIFACT_CURSOR_PREFIX}{id}"))
+        } else {
+            None
+        };
+        Some((ids, next))
     }
 
-    pub(crate) async fn filter_admitted(&self, ids: &BTreeSet<String>) -> Vec<String> {
+    pub(crate) async fn filter_admitted(
+        &self,
+        principal: &PrincipalId,
+        ids: &BTreeSet<String>,
+    ) -> Vec<String> {
         #[cfg(test)]
         if let Some(gate) = &self.list_test_gate {
             gate.entered.notify_one();
@@ -354,8 +395,10 @@ impl ArtifactResources {
         }
         let entries = self.entries.read().await;
         ids.iter()
-            .filter(|id| entries.contains_key(id.as_str()))
             .cloned()
+            .map(|id| (*principal.as_uuid(), id))
+            .filter(|key| entries.contains_key(key))
+            .map(|(_, id)| id)
             .collect()
     }
 
@@ -368,8 +411,8 @@ impl ArtifactResources {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
-        let Some((session_id, reference)) = self.entries.read().await.get(artifact_id).cloned()
-        else {
+        let key = (*handle.principal_id().as_uuid(), artifact_id.to_owned());
+        let Some((session_id, reference)) = self.entries.read().await.get(&key).cloned() else {
             return Ok(None);
         };
         reader

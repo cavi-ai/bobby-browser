@@ -899,9 +899,10 @@ impl Server {
     }
 
     async fn list_resources(&self, id: Value, params: Value) -> Value {
-        if !valid_initial_list_params(&params) {
-            return error(id, INVALID_PARAMS, "Invalid params", None);
-        }
+        let ListParams { cursor, .. } = match bounded_parse(params) {
+            Ok(params) => params,
+            Err(()) => return error(id, INVALID_PARAMS, "Invalid params", None),
+        };
         // The static bobby:// documents (capabilities, failure taxonomy,
         // intents, primitives) are repair documentation: a principal that
         // merely lacks artifact:read still reads them, because an agent that
@@ -909,41 +910,50 @@ impl Server {
         // principal that fails to authenticate at all (revoked, expired) is
         // denied like anywhere else. Live artifact:// entries stay gated.
         let context = self.request_context();
-        let artifact_entries = match self
+        let (artifact_ids, next_cursor) = match self
             .authorization
             .authorize(&context, types::InterfaceOperation::ReadArtifact)
         {
-            Ok(()) => self
+            Ok(()) => match self
                 .resources
-                .list()
+                .list_page(self.handle.principal_id(), cursor.as_deref())
                 .await
-                .into_iter()
-                .map(|artifact_id| {
-                    json!({
-                        "uri":format!("artifact://{artifact_id}"),
-                        "name":format!("artifact-{artifact_id}"),
-                        "description":"Authenticated runtime artifact"
-                    })
-                })
-                .collect::<Vec<_>>(),
-            Err(error) if error.code == types::InterfaceErrorCode::MissingCapability => Vec::new(),
+            {
+                Some(page) => page,
+                None => return error(id, INVALID_PARAMS, "Invalid params", None),
+            },
+            Err(error)
+                if error.code == types::InterfaceErrorCode::MissingCapability
+                    && cursor.is_none() =>
+            {
+                (Vec::new(), None)
+            }
             Err(error) => return interface_error_response(id, error),
         };
-        let workflow_entries = [
-            json!({"uri":crate::workflows::WORKFLOWS_URI,"name":"Workflows",
-                   "description":"Built-in and file workflows with their inputs; workflow_run runs one by name."}),
-            json!({"uri":crate::workflows::WORKFLOW_SCHEMA_URI,"name":"Workflow file schema",
-                   "description":"The JSON Schema of a workflow file."}),
-        ];
-        let resources = static_resources()
-            .iter()
-            .map(
+        let mut resources = Vec::new();
+        if cursor.is_none() {
+            resources.extend(static_resources().iter().map(
                 |(uri, name, description)| json!({"uri":uri,"name":name,"description":description}),
-            )
-            .chain(workflow_entries)
-            .chain(artifact_entries)
-            .collect::<Vec<_>>();
-        success(id, json!({"resources":resources}))
+            ));
+            resources.extend([
+                json!({"uri":crate::workflows::WORKFLOWS_URI,"name":"Workflows",
+                       "description":"Built-in and file workflows with their inputs; workflow_run runs one by name."}),
+                json!({"uri":crate::workflows::WORKFLOW_SCHEMA_URI,"name":"Workflow file schema",
+                       "description":"The JSON Schema of a workflow file."}),
+            ]);
+        }
+        resources.extend(artifact_ids.into_iter().map(|id| {
+            json!({
+                "uri":format!("artifact://{id}"),
+                "name":format!("artifact-{id}"),
+                "description":"Authenticated runtime artifact"
+            })
+        }));
+        let mut result = json!({"resources":resources});
+        if let Some(cursor) = next_cursor {
+            result["nextCursor"] = json!(cursor);
+        }
+        success(id, result)
     }
 
     async fn read_resource(&self, id: Value, params: Value) -> Value {
@@ -1324,7 +1334,10 @@ impl Server {
         }
         let mut referenced = BTreeSet::new();
         collect_artifact_ids(&value, &mut referenced);
-        let admitted_referenced = self.resources.filter_admitted(&referenced).await;
+        let admitted_referenced = self
+            .resources
+            .filter_admitted(self.handle.principal_id(), &referenced)
+            .await;
         let screenshot_artifacts = value
             .get("evidence")
             .and_then(Value::as_array)
