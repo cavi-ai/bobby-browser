@@ -2638,13 +2638,20 @@ fn write_exact_file_atomic(path: &Path, contents: &[u8], mode: u32) -> std::io::
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            options.mode(0o600);
         }
         #[cfg(not(unix))]
         let _ = mode;
         let mut file = options.open(&pending)?;
         file.write_all(contents)?;
         file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Creation honors umask. Restore the intended access bits on the
+            // open file before publishing it, including on wrapper rollback.
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
         file.sync_all()?;
         drop(file);
         std::fs::rename(&pending, path)?;
