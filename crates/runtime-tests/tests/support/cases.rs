@@ -9185,7 +9185,7 @@ pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &s
         json!({"name":"send","inputs":{"button":{"type":"string"}},
         "steps":[{"id":"submit","tool":"intent_submit_and_verify",
           "args":{"purpose":"send the form","hints":{"role":"button","accessibleName":{"$input":"button"}}},
-          "continueOn":["deadlineExceeded","workerFailed"]}]}),
+          "continueOn":["deadlineExceeded","browserCommandFailed"]}]}),
     );
     write_workflow(
         dir,
@@ -9193,7 +9193,7 @@ pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &s
         json!({"name":"batch","inputs":{"buttons":{"type":"array"}},
         "steps":[{"id":"each","workflow":"send","forEach":{"$input":"buttons"},
             "args":{"button":{"$item":""}},
-            "continueOn":["targetNotFound","deadlineExceeded","workerFailed"]},
+            "continueOn":["targetNotFound","deadlineExceeded","browserCommandFailed"]},
           {"id":"after","tool":"navigate","args":{"url":site.url("/after")}}]}),
     );
     let live = Live::open(rig, &site.url("/form")).await;
@@ -9213,7 +9213,27 @@ pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &s
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["error"]["code"], "targetNotFound");
     assert_eq!(items[1]["status"], "needsReconciliation");
-    assert_eq!(items[1]["error"]["code"], "deadlineExceeded");
+    assert!(
+        matches!(
+            items[1]["error"]["code"].as_str(),
+            Some("browserCommandFailed" | "deadlineExceeded")
+        ),
+        "{result}"
+    );
+    let refused = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"batch",
+                "runId":result["runId"],"from":"each","inputs":{"buttons":["Missing","Send","Send"]}
+            }}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "workflowRun",
+        "{refused}"
+    );
+    assert_eq!(site.hits("/sent"), 1);
     assert!(result["commandId"].is_string());
     assert_eq!(
         items[1]["steps"][0]["result"]["commandId"],

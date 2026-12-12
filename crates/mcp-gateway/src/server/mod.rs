@@ -587,6 +587,7 @@ impl Server {
         }
         let meta = params.get("_meta");
         let enabled = |key| meta.and_then(|meta| meta.get(key)).and_then(Value::as_bool);
+        let is_workflow = method == "tools/call" && params["name"] == "workflow_run";
         let tool_text = (method == "tools/call"
             && enabled(STRUCTURED_ONLY_EXTENSION) != Some(true))
         .then(|| enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default));
@@ -601,10 +602,10 @@ impl Server {
             ),
         };
         self.in_flight.lock().await.remove(&key);
-        match tool_text {
-            Some(true) => crate::response_projection::prepend_compact_text(&mut response),
-            Some(false) => crate::response_projection::prepend_json_text(&mut response),
-            None => {}
+        crate::response_projection::apply_text(&mut response, tool_text);
+        if is_workflow && crate::response_projection::exceeds(&response, MAX_FRAME_BYTES) {
+            let details = self.workflow_details_uri(&response["result"]["structuredContent"]);
+            crate::response_projection::limit_workflow(&mut response, details, tool_text);
         }
         Some(response)
     }
@@ -993,6 +994,12 @@ impl Server {
             Ok(input) => input,
             Err(()) => return error(id, INVALID_PARAMS, "Invalid params", None),
         };
+        if let Some(page) = self.workflow_details(&input.uri) {
+            return success(
+                id,
+                json!({"contents":[{"uri":input.uri,"mimeType":"application/json","text":page.to_string()}]}),
+            );
+        }
         if let Some(text) = crate::workflows::resource_text(&self.workflow_dirs, &input.uri) {
             let context = self.request_context();
             if let Err(error) = self
@@ -1461,8 +1468,10 @@ impl Server {
         );
         let mut response = success(
             id,
-            json!({"content":content,"structuredContent":value,"isError":is_error}),
+            json!({"content":[],"structuredContent":null,"isError":is_error}),
         );
+        response["result"]["content"] = Value::Array(content);
+        response["result"]["structuredContent"] = value;
         if images.is_empty() {
             return response;
         }

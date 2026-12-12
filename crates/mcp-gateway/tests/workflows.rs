@@ -212,3 +212,273 @@ async fn workflow_run_counts_once_with_an_internal_tool_call() {
     assert_eq!(calls["compositeWorkflow"], 1, "{info}");
     assert_eq!(calls["mutation"], 0, "{info}");
 }
+
+// A single 50-item step with nested, skipped actions. Its structured result
+// fits one frame but mirroring the same evidence as text does not.
+fn large_batch(dir: &Path) -> Value {
+    let write = |name: &str, file: Value| {
+        std::fs::write(dir.join(format!("{name}.json")), file.to_string()).unwrap()
+    };
+    let steps = (0..20)
+        .map(|index| {
+            json!({
+                "id":format!("open{index}"),"tool":"navigate",
+                "when":{"$input":"visit"},"args":{"url":"https://example.com"}
+            })
+        })
+        .collect::<Vec<_>>();
+    write(
+        "leaf",
+        json!({"name":"leaf","inputs":{"visit":{"type":"boolean","default":false}},
+          "steps":steps}),
+    );
+    write(
+        "group",
+        json!({"name":"group","inputs":{"values":{"type":"array","default":[1,2,3,4,5,6,7,8]}},
+        "steps":[{"id":"group","workflow":"leaf","forEach":{"$input":"values"}}]}),
+    );
+    write(
+        "large",
+        json!({"name":"large","inputs":{"items":{"type":"array"}},
+        "steps":[{"id":"batch","workflow":"group","forEach":{"$input":"items"}},
+                 {"id":"bad","tool":"navigate"}],
+        "outputs":{"last":{"$step":"batch","pointer":"/49/status"}}}),
+    );
+    json!({"workflow":"large","sessionId":SESSION,"pageId":PAGE,"inputs":{"items":vec![0;50]}})
+}
+
+#[tokio::test]
+async fn a_large_workflow_still_returns_a_recoverable_receipt_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = large_batch(dir.path());
+    let server = server(dir.path()).await;
+    let request = request(
+        2,
+        "tools/call",
+        json!({"name":"workflow_run","arguments":args}),
+    );
+    let input = format!("{request}\n");
+    let mut output = Vec::new();
+    server.serve(input.as_bytes(), &mut output).await.unwrap();
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    eprintln!("wire_bytes={}", output.len());
+    assert!(output.len() <= 1024 * 1024);
+    let result = &response["result"]["structuredContent"];
+    assert_eq!(result["status"], "failed", "{}", response["error"]);
+    assert_eq!(result["stoppedAt"], "bad");
+    assert!(result["runId"].is_string());
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["pageDerived"], true);
+    assert!(result["error"]["repair"]["action"].is_string());
+    assert_eq!(response["result"]["isError"], true);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *result);
+}
+
+#[tokio::test]
+async fn workflow_provenance_survives_all_text_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path());
+    let server = server(dir.path()).await;
+    for meta in [
+        json!({}),
+        json!({"cavi-ai.xyz/compactToolText":true}),
+        json!({"cavi-ai.xyz/structuredOnly":true}),
+    ] {
+        let response = Box::pin(server.handle_message(request(
+            3,
+            "tools/call",
+            json!({
+                "name":"workflow_run","_meta":meta,"arguments":{"sessionId":SESSION,"pageId":PAGE,
+                "workflow":"contact","inputs":{"url":"https://example.com"}}
+            }),
+        )))
+        .await
+        .unwrap();
+        let result = &response["result"];
+        assert_eq!(
+            result["structuredContent"]["pageDerived"], true,
+            "{response}"
+        );
+        if meta["cavi-ai.xyz/structuredOnly"] == true {
+            assert_eq!(result["content"], json!([]));
+        } else if meta["cavi-ai.xyz/compactToolText"] == true {
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("structuredContent"));
+        } else {
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text["pageDerived"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rerun_checks_scope_and_the_executed_prefix_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: Value| {
+        std::fs::write(dir.path().join(format!("{name}.json")), value.to_string()).unwrap()
+    };
+    let child = json!({"name":"child","inputs":{"visit":{"type":"boolean"}},
+        "steps":[{"id":"visit","tool":"navigate","when":{"$input":"visit"},"args":{"url":"https://example.com"}}]});
+    let parent = json!({"name":"parent","inputs":{"visit":{"type":"boolean"},"finish":{"type":"boolean","default":false}},
+        "steps":[{"id":"open","workflow":"child","args":{"visit":{"$input":"visit"}}},
+                 {"id":"finish","tool":"navigate","when":{"$input":"finish"},"args":{"url":"https://example.com"}}]});
+    write("child", child.clone());
+    write("parent", parent.clone());
+    let server = server(dir.path()).await;
+    let mut args = json!({"workflow":"parent","inputs":{"visit":false}});
+    let start = run(&server, args.clone()).await;
+    let result = &start["result"]["structuredContent"];
+    assert_eq!(result["status"], "completed", "{start}");
+    args["runId"] = result["runId"].clone();
+    args["from"] = json!("finish");
+    args["pageId"] = json!(PAGE);
+    args["sessionId"] = json!(SESSION);
+    let refused = |response: Value| {
+        assert_eq!(
+            response["error"]["data"]["reason"], "workflowRun",
+            "{response}"
+        )
+    };
+    for field in ["pageId", "sessionId", "workflowId"] {
+        let mut wrong = args.clone();
+        wrong[field] = json!("40000000-0000-4000-8000-000000000004");
+        refused(
+            Box::pin(server.handle_message(request(
+                3,
+                "tools/call",
+                json!({"name":"workflow_run","arguments":wrong}),
+            )))
+            .await
+            .unwrap(),
+        );
+    }
+    let mut changed = args.clone();
+    changed["inputs"]["visit"] = json!(true);
+    refused(run(&server, changed).await);
+    let mut changed = parent.clone();
+    changed["steps"][0]["continueOn"] = json!(["targetNotFound"]);
+    write("parent", changed);
+    refused(run(&server, args.clone()).await);
+    write("parent", parent);
+    let mut changed = child.clone();
+    changed["steps"][0]["args"]["url"] = json!("https://example.com/new");
+    write("child", changed);
+    refused(run(&server, args.clone()).await);
+    write("child", child);
+    let repaired = run(&server, args.clone()).await;
+    let repaired = &repaired["result"]["structuredContent"];
+    assert_eq!(repaired["steps"][0]["reused"], true, "{repaired}");
+    assert_eq!(repaired["workflowId"], result["workflowId"]);
+    Box::pin(server.handle_message(request(4,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}})))).await;
+    refused(run(&server, args).await);
+}
+
+#[tokio::test]
+async fn workflow_details_are_connection_local_paged_and_byte_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = large_batch(dir.path());
+    let connection = server(dir.path()).await;
+    let first = run(&connection, args.clone()).await;
+    let receipt = &first["result"]["structuredContent"];
+    assert_eq!(receipt["outputs"]["last"], "completed");
+    let uri = receipt["detailsUri"].as_str().unwrap();
+    let lookup = request(3, "resources/read", json!({"uri":uri}));
+    let other = server(dir.path()).await;
+    assert!(other
+        .handle_message(lookup.clone())
+        .await
+        .unwrap()
+        .get("error")
+        .is_some());
+    let mut next = Some(uri.to_owned());
+    let mut full = String::new();
+    let mut pages = 0;
+    while let Some(uri) = next {
+        let page = read(&connection, &uri).await;
+        assert_eq!(page["pageDerived"], true);
+        full.push_str(page["chunk"].as_str().unwrap());
+        next = page["nextUri"].as_str().map(str::to_owned);
+        pages += 1;
+        assert!(pages < 16);
+    }
+    let details: Value = serde_json::from_str(&full).unwrap();
+    assert!(pages > 1);
+    assert_eq!(details["runId"], receipt["runId"]);
+    assert_eq!(details["steps"][0]["result"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        details["steps"][1]["result"]["error"]["code"],
+        receipt["error"]["code"]
+    );
+    let structured = request(
+        4,
+        "tools/call",
+        json!({
+        "name":"workflow_run","arguments":args,"_meta":{"cavi-ai.xyz/structuredOnly":true}}),
+    );
+    let reply = connection.handle_message(structured).await.unwrap();
+    let result = &reply["result"]["structuredContent"];
+    assert!(result.get("truncated").is_none());
+    assert_eq!(result["steps"][0]["result"].as_array().unwrap().len(), 50);
+    assert_eq!(result["outputs"], details["outputs"]);
+    let runs = 8 * 1024 * 1024 / full.len();
+    assert!(runs < 16);
+    for _ in 2..runs {
+        let next = run(&connection, args.clone()).await;
+        assert!(next["result"]["structuredContent"]["detailsUri"].is_string());
+    }
+    assert!(connection
+        .handle_message(lookup.clone())
+        .await
+        .unwrap()
+        .get("result")
+        .is_some());
+    eprintln!(
+        "retained_runs={runs} retained_content_bytes={}",
+        runs * full.len()
+    );
+    let next = run(&connection, args).await;
+    assert!(next["result"]["structuredContent"]["detailsUri"].is_string());
+    assert!(connection
+        .handle_message(lookup)
+        .await
+        .unwrap()
+        .get("error")
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_partially_executed_loop_cannot_restart_at_item_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("item.json"),
+        json!({"name":"item","inputs":{"visit":{"type":"boolean"}},
+        "steps":[{"id":"open","tool":"navigate","when":{"$input":"visit"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("loop.json"),
+        json!({"name":"loop","inputs":{"items":{"type":"array"}},
+        "steps":[{"id":"send","workflow":"item","forEach":{"$input":"items"},
+                  "args":{"visit":{"$item":""}}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let server = server(dir.path()).await;
+    let mut args = json!({"workflow":"loop","inputs":{"items":[false,true,false]}});
+    let result = run(&server, args.clone()).await;
+    let receipt = &result["result"]["structuredContent"];
+    assert_eq!(receipt["steps"][0]["result"][0]["status"], "completed");
+    assert_eq!(receipt["stoppedItem"], 1, "{result}");
+    args["runId"] = receipt["runId"].clone();
+    args["from"] = json!("send");
+    let refused = run(&server, args).await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "workflowRun",
+        "{refused}"
+    );
+}
