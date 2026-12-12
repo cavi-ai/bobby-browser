@@ -334,7 +334,11 @@ pub(in crate::doctor) fn record_jobs_queue(
     }
 }
 
-fn record_runtime_capacity(report: &mut DoctorReport, info: &types::RuntimeInfo, max_active: usize) {
+fn record_runtime_capacity(
+    report: &mut DoctorReport,
+    info: &types::RuntimeInfo,
+    max_active: usize,
+) {
     let summary = format!(
         "queued_jobs={} · sessions={}/{} · uptime_ms={}",
         info.queued_jobs, info.active_sessions, max_active, info.uptime_ms
@@ -657,7 +661,10 @@ mod slo_tests {
         info.active_sessions = 2;
         let mut ok_report = DoctorReport::default();
         record_runtime_capacity(&mut ok_report, &info, 8);
-        assert_eq!(ok_report.check("jobs-queue").unwrap().status, DoctorStatus::Ok);
+        assert_eq!(
+            ok_report.check("jobs-queue").unwrap().status,
+            DoctorStatus::Ok
+        );
 
         info.active_sessions = 7;
         let mut warn_report = DoctorReport::default();

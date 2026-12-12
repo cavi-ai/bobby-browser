@@ -195,11 +195,7 @@ fn record_recent_outcome(slot: &AtomicU64, failed: bool) {
 fn read_recent_outcomes(slot: &AtomicU64) -> (u32, u32) {
     let packed = slot.load(Ordering::Acquire);
     let count = ((packed >> 32) as u32).min(RECENT_WINDOW_SIZE);
-    let valid_mask = if count == 0 {
-        0
-    } else {
-        (1u64 << count) - 1
-    };
+    let valid_mask = if count == 0 { 0 } else { (1u64 << count) - 1 };
     let failures = (packed & valid_mask).count_ones();
     (count, failures)
 }
