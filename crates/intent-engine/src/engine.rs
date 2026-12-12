@@ -828,13 +828,25 @@ fn ranked_near_miss_window<'a>(
     action: Option<&ControlAction>,
     purpose: Option<&str>,
 ) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
+    ranked_window_for(candidates, purpose, |candidate| {
+        action.is_none_or(|action| compatible(action, candidate))
+    })
+}
+
+// Apply the consumer's eligibility rules before ranking. Otherwise a run of
+// unrelated controls can crowd every actionable choice out of the window.
+fn ranked_window_for<'a>(
+    candidates: &'a [Candidate],
+    purpose: Option<&str>,
+    eligible: impl Fn(&Candidate) -> bool,
+) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
     let tokens = near_miss_tokens(purpose);
     let mut scored = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| {
             vision_window_eligible(candidate.role.as_deref(), candidate.name.as_deref())
-                && action.is_none_or(|action| compatible(action, candidate))
+                && eligible(candidate)
         })
         .map(|(index, candidate)| {
             let haystack = format!(

@@ -16,8 +16,11 @@ async fn coordinate_corpus_uses_the_control_before_replacement() {
     })
     .await;
     for (index, other) in ["Cancel", "Save"].iter().enumerate() {
+        // Higher lexical overlap must not let text inputs crowd both
+        // clickable controls out of the ten-slot follow window.
+        let fields = r#"<input aria-label="Continue">"#.repeat(12);
         let html = format!(
-            r#"<!doctype html><title>Step</title>
+            r#"<!doctype html><title>Step</title>{fields}
             <button id="go" style="position:fixed;left:100px;top:90px;width:160px;height:60px;background:#ff00aa">Save</button>
             <button>{other}</button>
             <p role="status" aria-label="Result" id="result">idle</p>

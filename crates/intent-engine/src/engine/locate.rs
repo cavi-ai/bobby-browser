@@ -323,17 +323,16 @@ pub(super) async fn locate(
                 // Give assisted navigation a bounded window from the existing
                 // census. Candidate clicks re-resolve by role and name at the
                 // top level, so nested controls cannot be represented here.
-                ranked_near_miss_window(&census, None, request.purpose)
-                    .into_iter()
-                    .filter(|(candidate, _)| {
-                        candidate.frame_path.is_empty()
-                            && candidate.state.attached
-                            && candidate.state.visible
-                            && candidate.state.enabled
-                            && matches!(candidate.role.as_deref(), Some("button" | "link"))
-                    })
-                    .map(|(_, row)| row)
-                    .collect()
+                ranked_window_for(&census, request.purpose, |candidate| {
+                    candidate.frame_path.is_empty()
+                        && candidate.state.attached
+                        && candidate.state.visible
+                        && candidate.state.enabled
+                        && matches!(candidate.role.as_deref(), Some("button" | "link"))
+                })
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect()
             } else {
                 Vec::new()
             };
