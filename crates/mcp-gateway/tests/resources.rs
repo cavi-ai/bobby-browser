@@ -619,7 +619,7 @@ async fn command_execute_list_pages_succeeds_without_a_page_id() {
     );
 }
 
-async fn execute_screenshot(server: &Server) -> Value {
+async fn execute_screenshot(server: &Server, structured_only: bool) -> Value {
     let (session_id, page_id) = create_session_page(server).await;
     let envelope = CommandEnvelope {
         schema_version: CommandEnvelope::SCHEMA_VERSION,
@@ -641,7 +641,8 @@ async fn execute_screenshot(server: &Server) -> Value {
             4,
             "tools/call",
             json!({
-                "name":"command_execute","arguments":{"envelope":envelope}
+                "name":"command_execute","arguments":{"envelope":envelope},
+                "_meta":{"cavi-ai.xyz/structuredOnly":structured_only}
             }),
         ))
         .await
@@ -649,7 +650,7 @@ async fn execute_screenshot(server: &Server) -> Value {
 }
 
 async fn capture(server: &Server) -> String {
-    let captured = execute_screenshot(server).await;
+    let captured = execute_screenshot(server, false).await;
     let link = captured["result"]["content"]
         .as_array()
         .unwrap()
@@ -662,7 +663,7 @@ async fn capture(server: &Server) -> String {
 #[tokio::test]
 async fn screenshot_result_includes_the_verified_image() {
     let (server, _root) = fixture().await;
-    let captured = execute_screenshot(&server).await;
+    let captured = execute_screenshot(&server, false).await;
     let image = captured["result"]["content"]
         .as_array()
         .unwrap()
@@ -736,7 +737,7 @@ async fn an_oversized_screenshot_inlines_a_downscaled_preview() {
     assert!(full.len() * 4 / 3 > inline_limit);
 
     let (server, _root) = fixture_capturing(1, 8, full, 16 * 1024 * 1024, true).await;
-    let captured = execute_screenshot(&server).await;
+    let captured = execute_screenshot(&server, true).await;
     let content = captured["result"]["content"].as_array().unwrap();
     let image = content
         .iter()
@@ -756,6 +757,10 @@ async fn an_oversized_screenshot_inlines_a_downscaled_preview() {
     assert!(factor >= 2, "{preview_width}x{preview_height}");
     assert_eq!(preview_height, height / factor);
     let scale = format!("1/{factor} scale ({preview_width}x{preview_height})");
+    assert_eq!(
+        content.iter().filter(|item| item["type"] == "text").count(),
+        1
+    );
     assert!(
         content
             .iter()
@@ -790,7 +795,7 @@ async fn screenshots_past_the_frame_limit_stay_links() {
     assert!(3 * png.len() * 4 / 3 > mcp_gateway::protocol::MAX_FRAME_BYTES);
 
     let (server, _root) = fixture_capturing(3, 8, png, 16 * 1024 * 1024, true).await;
-    let captured = execute_screenshot(&server).await;
+    let captured = execute_screenshot(&server, false).await;
     let frame = serde_json::to_vec(&captured).unwrap().len();
     assert!(
         frame <= mcp_gateway::protocol::MAX_FRAME_BYTES,
@@ -932,7 +937,7 @@ async fn download_paths_are_replaced_by_authenticated_resources_and_never_expose
 #[tokio::test]
 async fn artifact_admission_failure_after_completed_command_never_becomes_retryable_error() {
     let (server, _root) = fixture_with(2, 1).await;
-    let response = execute_screenshot(&server).await;
+    let response = execute_screenshot(&server, false).await;
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["isError"], false, "{response}");
     assert_eq!(
