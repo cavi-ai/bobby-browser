@@ -75,6 +75,7 @@ pub struct ContextGraph {
     sequence: std::sync::atomic::AtomicU64,
 }
 
+#[derive(Default)]
 struct PageContext {
     /// Rotates on invalidation; a new entry has a distinct identity even if
     /// its numeric generation matches a previously forgotten entry.
@@ -130,17 +131,8 @@ impl ContextGraph {
             }
         }
         let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
-            proposal_generation: ProposalGeneration::default(),
-            generation: 0,
-            observed_at: 0,
             recorded_seq: seq,
-            commands: Vec::new(),
-            command_kinds: Vec::new(),
-            nodes: Vec::new(),
-            proposals: Vec::new(),
-            proposals_at: 0,
-            page_text: None,
-            screen_controls: None,
+            ..PageContext::default()
         });
         entry.observed_at = entry.generation;
         entry.recorded_seq = seq;
@@ -161,17 +153,8 @@ impl ContextGraph {
             return;
         }
         let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
-            proposal_generation: ProposalGeneration::default(),
-            generation: 0,
-            observed_at: 0,
             recorded_seq: seq,
-            commands: Vec::new(),
-            command_kinds: Vec::new(),
-            nodes: Vec::new(),
-            proposals: Vec::new(),
-            proposals_at: 0,
-            page_text: None,
-            screen_controls: None,
+            ..PageContext::default()
         });
         if entry.commands.contains(&command) {
             return;
@@ -545,9 +528,17 @@ fn preserves_page_structure(command: &RuntimeCommand) -> bool {
 
 impl ProposalLookup for ContextGraph {
     fn proposal_generation(&self, page: &PageId) -> Option<ProposalGeneration> {
-        self.lock()
-            .get(page)
-            .map(|entry| entry.proposal_generation.clone())
+        let mut pages = self.lock();
+        if !pages.contains_key(page) && pages.len() >= MAX_RETAINED_PAGES {
+            return None;
+        }
+        let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
+            recorded_seq: self
+                .sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ..PageContext::default()
+        });
+        Some(entry.proposal_generation.clone())
     }
 
     fn record_proposals_if_current(
@@ -959,6 +950,28 @@ mod tests {
         let answer = graph.proposal_for(&page, "email address").expect("a hit");
         assert_eq!(answer.confidence, 0.9);
         assert_eq!(answer.source, ProposalSource::Vision);
+    }
+
+    #[test]
+    fn prefill_can_capture_a_generation_before_the_first_observation() {
+        let graph = ContextGraph::new();
+        let page = PageId::new();
+        let generation = ProposalLookup::proposal_generation(&graph, &page)
+            .expect("the first intent can start a prefill batch");
+        assert!(graph.record_proposals_if_current(
+            &page,
+            &generation,
+            vec![proposal("Email address", 0.9)],
+        ));
+        assert!(graph.proposal_for(&page, "Email address").is_some());
+        graph.forget(&page);
+        let next = ProposalLookup::proposal_generation(&graph, &page).unwrap();
+        assert_ne!(next, generation);
+        assert!(!graph.record_proposals_if_current(
+            &page,
+            &generation,
+            vec![proposal("Email address", 0.9)],
+        ));
     }
 
     #[test]

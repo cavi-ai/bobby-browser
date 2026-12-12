@@ -72,11 +72,28 @@ impl ContextPromotion {
         };
         let mut groups = Vec::new();
         let mut resolved = Vec::new();
+        let mut receipt = None;
         for item in evidence {
             match item {
                 Evidence::Resolution { target, .. } => resolved.push(target.as_ref()),
+                Evidence::ControlAction { action } if !action.node_replaced => {
+                    let target = &action.target;
+                    if target.frame_path.is_empty()
+                        && target.shadow_path.is_empty()
+                        && !target.accessible_name.is_empty()
+                        && !target.role.is_empty()
+                    {
+                        receipt = Some(ControlContext {
+                            role: target.role.clone(),
+                            accessible_name: target.accessible_name.clone(),
+                            ordinal: target.ordinal.map(|ordinal| ordinal as u32),
+                            form_membership: PAGE_LEVEL_FORM.to_string(),
+                            intents: BTreeMap::new(),
+                        });
+                    }
+                }
                 Evidence::IntentExecution { record } => {
-                    groups.push((record, std::mem::take(&mut resolved)));
+                    groups.push((record, std::mem::take(&mut resolved), receipt.take()));
                 }
                 _ => {}
             }
@@ -90,7 +107,8 @@ impl ContextPromotion {
 
         let mut controls = Vec::new();
         let mut labels = Vec::new();
-        for (record, targets) in groups {
+        for (record, targets, receipt) in groups {
+            let receipt = receipt.filter(|_| success && targets.is_empty());
             // A challenge solve has no resolved control — it acts on pixels
             // inside a widget iframe. Record it at site level as the challenge
             // prior instead of forcing it into the control schema.
@@ -114,7 +132,11 @@ impl ContextPromotion {
             if let (RecordSource::VisionPromoted, Some(key)) =
                 (source, record.purpose.as_deref().and_then(label_key))
             {
-                let resolved = targets.last().copied().and_then(control_from_target);
+                let resolved = targets
+                    .last()
+                    .copied()
+                    .and_then(control_from_target)
+                    .or_else(|| receipt.clone());
                 if !success || resolved.is_some() {
                     labels.push((key, resolved.filter(|_| success)));
                 }
@@ -131,6 +153,9 @@ impl ContextPromotion {
                 }) {
                     controls.push((control, record.intent_kind.clone(), source));
                 }
+            }
+            if let Some(receipt) = receipt {
+                controls.push((receipt, record.intent_kind.clone(), source));
             }
             for target in targets {
                 if let Some(control) = control_from_target(target) {
