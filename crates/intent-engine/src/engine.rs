@@ -1054,7 +1054,7 @@ async fn rank_candidates_from_context(
             )),
         );
     };
-    let Some(site) = store.site(&site_key).await else {
+    let Some(site) = store.site_snapshot(&site_key).await else {
         return (
             candidates,
             Some(ContextCandidateRankingResult::without_source(
@@ -4825,10 +4825,10 @@ async fn remembered_label(
     let store = vision.context_store.as_ref()?;
     let url = vision.prompt_context.as_ref()?.url.as_deref()?;
     let key = context_store::label_key(purpose?)?;
-    let mut site = store.site(&context_store::site_key(url)?).await?;
-    let mut page = site.pages.remove(&context_store::page_pattern(url)?)?;
-    let label = page.labels.remove(&key)?;
-    (label.trusted() && label.ordinal.unwrap_or(0) == 0).then_some(label)
+    let site = store.site_snapshot(&context_store::site_key(url)?).await?;
+    let page = site.pages.get(&context_store::page_pattern(url)?)?;
+    let label = page.labels.get(&key)?;
+    (label.trusted() && label.ordinal.unwrap_or(0) == 0).then(|| label.clone())
 }
 
 fn cached_candidate_evidence(
