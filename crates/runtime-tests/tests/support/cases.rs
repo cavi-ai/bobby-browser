@@ -81,6 +81,7 @@ macro_rules! every_case {
             concurrent_scoped_snapshots_resolve_their_own_targets,
             fill_clears_controls_the_form_snapshot_cannot_name,
             typing_follows_focus_into_a_swapped_editor,
+            type_text_rejects_noneditable_controls_before_dispatch,
             dismiss_closes_an_overlay_framed_from_another_site,
             snapshot_lists_controls_inside_a_frame_from_another_site,
             scoped_snapshot_reads_a_frame_from_another_site,
@@ -4294,6 +4295,8 @@ pub async fn typing_follows_focus_into_a_swapped_editor(rig: &Rig) {
         </script>"#;
     let site = FixtureSite::spawn(vec![("/swap", Route::Html(page("Swap", body)))]).await;
     let live = Live::open(rig, &site.url("/swap")).await;
+    let active = live.call("page_activate", json!({})).await;
+    assert_eq!(active["status"], "completed", "{active}");
     for name in ["Comment", "Reply"] {
         let typed = live
             .call(
@@ -4308,11 +4311,54 @@ pub async fn typing_follows_focus_into_a_swapped_editor(rig: &Rig) {
                 json!({"target":{"role":"textbox","accessibleName":format!("{name} editor")}}),
             )
             .await;
+        if !editor.to_string().contains("swapped text") {
+            let overview = live.snapshot(json!({})).await;
+            panic!("the {name} editor did not get the whole text: {typed}; {editor}; {overview}");
+        }
+    }
+    live.close().await;
+}
+
+pub async fn type_text_rejects_noneditable_controls_before_dispatch(rig: &Rig) {
+    let body = r#"<button id="action" type="button"
+        onclick="document.getElementById('status').textContent='Activated'">Continue</button>
+        <p id="status">Not activated</p>
+        <input id="readonly" readonly value="Initial">
+        <fieldset disabled>
+          <legend>Options <select id="legend-choice"><option>A</option><option>B</option></select></legend>
+          <select id="disabled"><option>A</option><option>B</option></select>
+        </fieldset>"#;
+    let site = FixtureSite::spawn(vec![("/typing", Route::Html(page("Typing", body)))]).await;
+    let live = Live::open(rig, &site.url("/typing")).await;
+    let outcomes = [
+        ("#action", "Text"),
+        ("#readonly", "Replacement"),
+        ("#disabled", "B"),
+    ];
+    for (selector, value) in outcomes {
+        let result = live
+            .call("type_text", json!({"selector":selector,"value":value}))
+            .await;
+        let snapshot = live.snapshot(json!({})).await;
         assert!(
-            editor.to_string().contains("swapped text"),
-            "the {name} editor did not get the whole text: {editor}"
+            page_text_contains(&snapshot, "Not activated"),
+            "{selector} activated the button: {result}, {snapshot}"
+        );
+        assert_eq!(
+            result["error"]["code"], "invalidRequest",
+            "{selector}: {result}"
         );
     }
+    let allowed = live
+        .call(
+            "type_text",
+            json!({"selector":"#legend-choice","value":"B"}),
+        )
+        .await;
+    assert_eq!(
+        allowed["status"], "completed",
+        "a control inside the first legend remains enabled: {allowed}"
+    );
     live.close().await;
 }
 

@@ -423,8 +423,18 @@ impl AuthenticatedRuntime {
         command: &RuntimeCommand,
         one_shot_vision_consent: bool,
     ) -> InterfaceResult<()> {
-        self.authorization
-            .authorize(ctx, InterfaceOperation::SubmitCommand)?;
+        let page_read = matches!(
+            command,
+            RuntimeCommand::Primitive(
+                PrimitiveCommand::Inspect(_) | PrimitiveCommand::AccessibilitySnapshot(_)
+            )
+        );
+        let operation = if page_read && ctx.capabilities.contains(Capability::PageRead) {
+            InterfaceOperation::ReadPage
+        } else {
+            InterfaceOperation::SubmitCommand
+        };
+        self.authorization.authorize(ctx, operation)?;
         if !matches!(
             command,
             RuntimeCommand::Primitive(

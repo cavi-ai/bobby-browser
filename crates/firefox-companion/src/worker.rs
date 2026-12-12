@@ -1,3 +1,4 @@
+mod events;
 mod locate;
 mod wait_observer;
 mod web_state;
@@ -5442,28 +5443,81 @@ impl worker_pool::InputEngine for FirefoxCompanionWorker {
             .target
             .as_ref()
             .is_some_and(|target| !target.frame_path.is_empty());
-        let selection = self.transport.send("script.evaluate", json!({
-            "expression": format!("(()=>{{const element={COMPOSED_QUERY}({selector_json});if(element instanceof HTMLInputElement&&(element.type==='checkbox'||element.type==='radio')){{if({value_json}!=='true'&&{value_json}!=='false')return 'invalid-checked';const checked={value_json}==='true';if(element.type==='radio'&&!checked)return 'radio-uncheck';if(element.checked!==checked)element.click();return `checked:${{element.checked}}`;}}if(!(element instanceof HTMLSelectElement))return 'not-select';const wanted={value_json};const norm=s=>s.trim().toLowerCase();const byValue=[...element.options].filter(option=>option.value===wanted);const options=byValue.length?byValue:[...element.options].filter(option=>norm(option.label)===norm(wanted)||norm(option.textContent)===norm(wanted));if(options.length===0)return 'missing';if(options.length!==1)return 'ambiguous';if(options[0].disabled)return 'disabled';element.value=options[0].value;element.dispatchEvent(new Event('input',{{bubbles:true}}));element.dispatchEvent(new Event('change',{{bubbles:true}}));return element.value===options[0].value?({private_frame}?'selected:[redacted]':`selected:${{element.value}}`):'missing';}})()"),
-            "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-            "awaitPromise": false,
-            "resultOwnership": "none",
-        })).await?;
+        let classify = worker_pool::typed_focus::TYPING_TARGET_SCRIPT;
+        let selection_script = format!(
+            r#"(() => {{
+                {classify}
+                const element = {COMPOSED_QUERY}({selector_json});
+                if (!element) return 'missing-target';
+                const kind = typingTargetKind(element);
+                if (kind === 'uneditable') return kind;
+                if (kind === 'text') return 'not-select';
+                const wanted = {value_json};
+                if (kind === 'checkable') {{
+                    if (wanted !== 'true' && wanted !== 'false') return 'invalid-checked';
+                    const checked = wanted === 'true';
+                    if (element.type === 'radio' && !checked) return 'radio-uncheck';
+                    if (element.checked !== checked) element.click();
+                    return `checked:${{element.checked}}`;
+                }}
+                const norm = s => s.trim().toLowerCase();
+                const byValue = [...element.options].filter(option => option.value === wanted);
+                const options = byValue.length ? byValue : [...element.options].filter(option =>
+                    norm(option.label) === norm(wanted) || norm(option.textContent) === norm(wanted));
+                if (!options.length) return 'missing';
+                if (options.length !== 1) return 'ambiguous';
+                if (options[0].disabled) return 'disabled';
+                element.value = options[0].value;
+                element.dispatchEvent(new Event('input', {{bubbles: true}}));
+                element.dispatchEvent(new Event('change', {{bubbles: true}}));
+                if (element.value !== options[0].value) return 'missing';
+                return {private_frame} ? 'selected:[redacted]' : `selected:${{element.value}}`;
+            }})()"#
+        );
+        let selection = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": selection_script,
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
         match selection.pointer("/result/value").and_then(Value::as_str) {
+            Some("missing-target") => {
+                return Err(driver_error(
+                    if command.target.is_some() {
+                        ErrorCode::TargetNotFound
+                    } else {
+                        ErrorCode::NotFound
+                    },
+                    "native input target was not found",
+                    false,
+                ))
+            }
+            Some("uneditable") => {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    worker_pool::typed_focus::NOT_EDITABLE_MESSAGE,
+                    false,
+                ))
+            }
             Some(value) if value.starts_with("selected:") => {
                 let selected_value = value.trim_start_matches("selected:");
-                let selected_value = if command
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| !target.frame_path.is_empty())
-                {
-                    "[redacted]"
-                } else {
-                    selected_value
-                };
                 let mut evidence = vec![
                     Evidence::Element {
                         selector: command.selector.clone(),
-                        text: Some(selected_value.to_owned()),
+                        text: Some(
+                            if private_frame {
+                                "[redacted]"
+                            } else {
+                                selected_value
+                            }
+                            .into(),
+                        ),
                     },
                     Evidence::Configuration {
                         name: "typedControlKind".into(),
@@ -5906,441 +5960,6 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
     fn decorate(&self, mut evidence: Vec<Evidence>) -> Vec<Evidence> {
         evidence.push(self.evidence(InteractionPath::EngineNative));
         evidence
-    }
-}
-
-#[async_trait]
-impl worker_pool::EventsEngine for FirefoxCompanionWorker {
-    async fn click_and_wait_for_popup(
-        &self,
-        page_id: &PageId,
-        command: &ClickAndWaitForPopupCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let opener = self.context(page_id).await?;
-        let mut events = self.transport.subscribe_events().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox BiDi transport cannot observe popup contexts",
-                false,
-            )
-        })?;
-        // Capture the discovery generation before the click creates the popup.
-        // A ticket opened afterward treats that already-known target as stale.
-        let popup_page_id = PageId::new();
-        let binding = self
-            .observer
-            .begin_page_binding(&self.current_lease(), &popup_page_id)
-            .await?;
-        let click_command = ClickCommand {
-            selector: command.selector.clone(),
-            target: command.target.clone(),
-            boundary: true,
-            expected_url: None,
-            modifiers: Vec::new(),
-        };
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(command.timeout_ms.max(1));
-        let click = worker_pool::InputEngine::click(self, page_id, &click_command);
-        // Consume contextCreated while the popup is still blank. Waiting for
-        // native click completion lets its navigation outrun the title proof.
-        let bind_popup = async {
-            let (popup_context, popup_url) = tokio::time::timeout_at(deadline, async {
-                loop {
-                    let event = events.recv().await.map_err(|_| {
-                        driver_error(
-                            ErrorCode::BrowserCommandFailed,
-                            "Firefox popup event stream closed",
-                            false,
-                        )
-                    })?;
-                    if let Some(popup) = popup_context_from_event(&event, &opener) {
-                        return Ok::<_, CommandError>(popup);
-                    }
-                }
-            })
-            .await
-            .map_err(|_| {
-                driver_error(
-                    ErrorCode::WaitConditionTimedOut,
-                    format!(
-                        "Firefox popup did not open within {} ms",
-                        command.timeout_ms
-                    ),
-                    false,
-                )
-            })??;
-            tokio::task::yield_now().await;
-            while let Ok(event) = events.try_recv() {
-                if popup_context_from_event(&event, &opener).is_some() {
-                    return Err(driver_error(
-                        ErrorCode::TargetAmbiguous,
-                        "Firefox click opened multiple popup contexts",
-                        false,
-                    ));
-                }
-            }
-            let (popup_page_id, title) = self
-                .bind_existing_popup(&popup_context, popup_page_id, binding)
-                .await?;
-            Ok::<_, CommandError>((popup_page_id, title, popup_url))
-        };
-        let (click_evidence, (popup_page_id, title, popup_url)) =
-            tokio::try_join!(click, bind_popup)?;
-        let budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(worker_pool::navigation_settle::NAVIGATION_SETTLE_CAP);
-        let settled = if budget.is_zero() {
-            None
-        } else {
-            // A BiDi read can outlast the settle loop's own budget.
-            tokio::time::timeout_at(
-                deadline,
-                worker_pool::NavigationEngine::settle_page(
-                    self,
-                    &popup_page_id,
-                    budget,
-                    Some(&popup_url),
-                ),
-            )
-            .await
-            .ok()
-            .flatten()
-        };
-        // Settlement can return a cached read after the context was destroyed.
-        let fate = match self.context(&popup_page_id).await {
-            Ok(_) => {
-                let (url, title) =
-                    settled.unwrap_or_else(|| (popup_url, page_title_evidence(title)));
-                worker_pool::PopupFate::Open {
-                    page_id: popup_page_id,
-                    url,
-                    title,
-                }
-            }
-            Err(error) if error.code == ErrorCode::NotFound => worker_pool::PopupFate::Closed {
-                page_id: popup_page_id,
-            },
-            Err(error) => return Err(error),
-        };
-        Ok(worker_pool::popup_evidence(
-            page_id.clone(),
-            fate,
-            click_evidence,
-        ))
-    }
-
-    async fn click_and_wait_for_download(
-        &self,
-        page_id: &PageId,
-        command: &ClickAndWaitForDownloadCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let context = self.context(page_id).await?;
-        let session = self.session_id.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download requires a runtime session",
-                false,
-            )
-        })?;
-        let artifacts = self.artifacts.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download artifact store is not configured",
-                false,
-            )
-        })?;
-        let root = self.downloads_dir.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download directory is not configured",
-                false,
-            )
-        })?;
-        let destination = root.join(session.0.to_string());
-        std::fs::create_dir_all(&destination).map_err(|_| {
-            driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download directory is unavailable",
-                false,
-            )
-        })?;
-        let destination = std::fs::canonicalize(&destination).map_err(|_| {
-            driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download directory is invalid",
-                false,
-            )
-        })?;
-        self.transport
-            .send(
-                "browser.setDownloadBehavior",
-                json!({
-                    "downloadBehavior": {"type": "allowed", "destinationFolder": destination},
-                }),
-            )
-            .await?;
-        let mut events = self.transport.subscribe_events().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox BiDi transport cannot observe downloads",
-                false,
-            )
-        })?;
-        // A frame reports its downloads under its own browsing context.
-        let contexts = tree_contexts(
-            &self
-                .transport
-                .send("browsingContext.getTree", json!({"root": context}))
-                .await?,
-        );
-        let ours = |event: &crate::bidi::BidiEvent| {
-            event
-                .params
-                .get("context")
-                .and_then(Value::as_str)
-                .is_some_and(|context| contexts.contains(context))
-        };
-        let click_evidence = self
-            .click_target(
-                page_id,
-                &ClickCommand {
-                    selector: command.selector.clone(),
-                    target: command.target.clone(),
-                    boundary: true,
-                    expected_url: None,
-                    modifiers: Vec::new(),
-                },
-                false,
-            )
-            .await?;
-        let timeout = Duration::from_millis(command.timeout_ms.max(1));
-        let (navigation, filename) = tokio::time::timeout(timeout, async {
-            loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
-                if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
-                    let navigation = event
-                        .params
-                        .get("navigation")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let filename = event
-                        .params
-                        .get("suggestedFilename")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            driver_error(
-                                ErrorCode::BrowserCommandFailed,
-                                "Firefox download event has no filename",
-                                false,
-                            )
-                        })?;
-                    return Ok::<_, CommandError>((navigation, filename.to_owned()));
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            driver_error(
-                ErrorCode::WaitConditionTimedOut,
-                "Firefox download did not begin before timeout",
-                false,
-            )
-        })??;
-        tokio::time::timeout(timeout, async {
-            loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
-                if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
-                    return Err(driver_error(
-                        ErrorCode::TargetAmbiguous,
-                        "Firefox click began multiple downloads",
-                        false,
-                    ));
-                }
-                if event.method == "browsingContext.downloadEnd"
-                    && ours(&event)
-                    && event.params.get("navigation").and_then(Value::as_str)
-                        == navigation.as_deref()
-                {
-                    return match event.params.get("status").and_then(Value::as_str) {
-                        Some("complete") => Ok(()),
-                        _ => Err(driver_error(
-                            ErrorCode::BrowserCommandFailed,
-                            "Firefox download was canceled or failed",
-                            false,
-                        )),
-                    };
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            driver_error(
-                ErrorCode::WaitConditionTimedOut,
-                "Firefox download did not complete before timeout",
-                false,
-            )
-        })??;
-        let safe_name = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| *name == filename && !name.is_empty())
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox suggested an unsafe download filename",
-                    false,
-                )
-            })?;
-        let path = destination.join(safe_name);
-        let canonical = std::fs::canonicalize(&path).map_err(|_| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox completed download file is unavailable",
-                false,
-            )
-        })?;
-        if !canonical.starts_with(&destination) {
-            return Err(driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download escaped its owned directory",
-                false,
-            ));
-        }
-        let bytes = std::fs::read(&canonical).map_err(|_| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox completed download cannot be read",
-                false,
-            )
-        })?;
-        let record = artifacts
-            .put(
-                session,
-                page_id,
-                "application/octet-stream",
-                "bin",
-                &bytes,
-                MAX_UPLOAD_BYTES as usize,
-            )
-            .await
-            .map_err(|error| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    format!("Firefox download artifact failed: {error}"),
-                    false,
-                )
-            })?;
-        let mut evidence = vec![Evidence::Download {
-            filename: safe_name.to_owned(),
-            path: format!("artifact://{}", record.artifact_id),
-            bytes: record.bytes,
-            sha256: record.sha256,
-            saved_to: Some(safe_name.to_owned()),
-        }];
-        evidence.extend(click_evidence);
-        Ok(evidence)
-    }
-
-    async fn network_log(
-        &self,
-        page_id: &PageId,
-        command: &types::NetworkLogCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let entries = self.har_recorder.take(command.clear).await;
-        let page_url = String::new();
-        let document = worker_pool::har_document(&entries, &page_url);
-        let bytes = serde_json::to_vec(&document)
-            .map_err(|error| driver_error(ErrorCode::Internal, error.to_string(), false))?;
-        let record = self
-            .artifacts
-            .as_ref()
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox HAR artifact storage is not configured",
-                    false,
-                )
-            })?
-            .put(
-                self.session_id.as_ref().ok_or_else(page_missing)?,
-                page_id,
-                "application/json",
-                "har",
-                &bytes,
-                MAX_SCREENSHOT_BYTES,
-            )
-            .await
-            .map_err(|error| {
-                driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
-            })?;
-        Ok(vec![Evidence::HarArtifact {
-            artifact_id: record.artifact_id,
-            media_type: record.media_type,
-            bytes: record.bytes,
-            sha256: record.sha256,
-            entries: entries.len() as u32,
-        }])
-    }
-
-    async fn handle_dialog(
-        &self,
-        page_id: &PageId,
-        command: &types::HandleDialogCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let timeout = std::time::Duration::from_millis(
-            command.timeout_ms.unwrap_or(30_000).clamp(1, 300_000),
-        );
-        let context = self.context(page_id).await?;
-        let deadline = std::time::Instant::now() + timeout;
-        let prompt = loop {
-            let pending = self.pending_prompts.write().await.remove(&context);
-            if let Some(prompt) = pending {
-                break prompt;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(driver_error(
-                    ErrorCode::DeadlineExceeded,
-                    format!("no user prompt opened within {}ms", timeout.as_millis()),
-                    true,
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        };
-        let accept = matches!(command.action, types::DialogAction::Accept);
-        self.transport
-            .send(
-                "browsingContext.handleUserPrompt",
-                json!({"context": context, "accept": accept}),
-            )
-            .await
-            .map_err(|error| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    format!("Firefox user prompt handling failed: {}", error.message),
-                    false,
-                )
-            })?;
-        Ok(vec![Evidence::Dialog {
-            dialog_type: prompt.prompt_type,
-            message: prompt.message,
-            action: if accept {
-                "accept".into()
-            } else {
-                "dismiss".into()
-            },
-        }])
     }
 }
 

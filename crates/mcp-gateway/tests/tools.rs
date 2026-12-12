@@ -2389,6 +2389,79 @@ async fn form_snapshot_is_a_read_only_page_tool() {
 }
 
 #[tokio::test]
+async fn page_read_can_observe_an_owned_page_without_browser_mutation() {
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000017")),
+            [
+                Capability::SessionWrite,
+                Capability::PageWrite,
+                Capability::PageRead,
+            ],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let live = common::live_adaptive_server(handle).await;
+    common::initialize(&live.server).await;
+    let (session, page) = common::create_session_and_page(&live.server, &mut 2).await;
+    let tools = live
+        .server
+        .handle_message(request(5, "tools/list", json!({})))
+        .await
+        .unwrap();
+    let names = tools["result"]["tools"].as_array().unwrap();
+    for (id, name) in [
+        (6, "a11y_snapshot"),
+        (7, "inspect"),
+        (8, "workflow_observe"),
+        (9, "form_snapshot"),
+    ] {
+        assert!(names.iter().any(|tool| tool["name"] == name), "{name}");
+        let observed = live
+            .server
+            .handle_message(request(
+                id,
+                "tools/call",
+                json!({"name":name,"arguments":{"sessionId":session,"pageId":page}}),
+            ))
+            .await
+            .unwrap();
+        let outcome = &observed["result"]["structuredContent"];
+        if name == "form_snapshot" {
+            assert_eq!(outcome["pageId"], json!(page), "{observed}");
+        } else {
+            assert_eq!(outcome["status"], "completed", "{observed}");
+        }
+    }
+    let denied = live
+        .server
+        .handle_message(request(
+            10,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session,"pageId":page,"selector":"button"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    let other = live
+        .server
+        .handle_message(request(
+            11,
+            "tools/call",
+            json!({"name":"a11y_snapshot","arguments":{"sessionId":SessionId::new(),"pageId":page}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        other["error"]["data"]["interfaceError"]["code"], "notFound",
+        "{other}"
+    );
+}
+
+#[tokio::test]
 async fn flat_browser_tools_validate_arguments_and_submit_envelopes() {
     let runtime = Arc::new(authenticated_with_browser_mutate().await);
     let server = Server::new(runtime);
