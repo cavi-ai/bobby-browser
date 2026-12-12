@@ -92,6 +92,50 @@ async fn a_verified_vision_answer_binds_the_purpose_to_the_resolved_control() {
 }
 
 #[tokio::test]
+async fn a_verified_control_action_receipt_can_teach_a_vision_label() {
+    let (promotion, _temp) = promotion().await;
+    let mut evidence = outcome("Billing cycle", IntentResolutionPath::VisionFallback, None);
+    evidence.insert(
+        0,
+        Evidence::ControlAction {
+            action: types::ControlActionEvidence {
+                operation: types::FormControlOperation::SelectOne,
+                target: types::FormControlTarget {
+                    role: "combobox".into(),
+                    accessible_name: "Billing period".into(),
+                    ordinal: None,
+                    attributes: Default::default(),
+                    frame_path: Vec::new(),
+                    shadow_path: Vec::new(),
+                },
+                state: types::FormControlState::Selection {
+                    values: vec!["selection-value-canary".into()],
+                },
+                validity: types::FormControlValidity {
+                    will_validate: true,
+                    valid: true,
+                    message: None,
+                    flags: Vec::new(),
+                    described_by: Vec::new(),
+                },
+                node_replaced: false,
+                revealed_controls: Vec::new(),
+            },
+        },
+    );
+    promotion.record_outcome(Some(URL), &evidence, false).await;
+    assert!(labels(&promotion).await.is_empty());
+    promotion.record_outcome(Some(URL), &evidence, true).await;
+    let label = labels(&promotion).await.remove("billing cycle").unwrap();
+    assert_eq!(label.accessible_name, "Billing period");
+    assert!(label.trusted());
+    let site = promotion.store().site(SITE).await.unwrap();
+    assert!(!serde_json::to_string(&site)
+        .unwrap()
+        .contains("selection-value-canary"));
+}
+
+#[tokio::test]
 async fn deterministic_resolutions_store_no_label() {
     let (promotion, _temp) = promotion().await;
     promotion
