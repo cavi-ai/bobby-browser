@@ -33,6 +33,7 @@ struct FakeBrowser {
     candidates: Vec<Candidate>,
     resolved_at_point: Option<(String, String)>,
     element_at_point_called: Arc<AtomicBool>,
+    forbid_capture: bool,
 }
 
 #[async_trait]
@@ -105,6 +106,7 @@ impl IntentBrowser for FakeBrowser {
         _page_id: &PageId,
         _command: &CaptureScreenshotCommand,
     ) -> Result<(Vec<u8>, Vec<Evidence>), CommandError> {
+        assert!(!self.forbid_capture);
         Ok((b"png-bytes".to_vec(), vec![]))
     }
 
@@ -112,6 +114,7 @@ impl IntentBrowser for FakeBrowser {
         &self,
         _page_id: &PageId,
     ) -> Result<Vec<u8>, CommandError> {
+        assert!(!self.forbid_capture);
         Ok(b"sanitized-png-bytes".to_vec())
     }
 }
@@ -190,6 +193,7 @@ async fn candidate_grounded_corpus_actions_are_index_only() {
                 ],
                 resolved_at_point: None,
                 element_at_point_called: Arc::new(AtomicBool::new(false)),
+                forbid_capture: false,
             },
             &VisionContext {
                 session_ok: true,
@@ -234,6 +238,7 @@ async fn completed_escalation_writes_a_corpus_record_with_target_index() {
         ],
         resolved_at_point: Some(("button".into(), "Continue".into())),
         element_at_point_called: element_at_point_called.clone(),
+        forbid_capture: false,
     };
     let page_id = PageId::new();
     let dir = tempfile::tempdir().unwrap();
@@ -295,6 +300,7 @@ async fn floor_rejection_writes_a_failed_record_without_resolution() {
         candidates: vec![candidate("button", "Continue")],
         resolved_at_point: None,
         element_at_point_called: element_at_point_called.clone(),
+        forbid_capture: false,
     };
     let page_id = PageId::new();
     let dir = tempfile::tempdir().unwrap();
@@ -345,6 +351,7 @@ async fn no_corpus_configured_writes_nothing() {
         candidates: vec![candidate("button", "Continue")],
         resolved_at_point: Some(("button".into(), "Continue".into())),
         element_at_point_called: Arc::new(AtomicBool::new(false)),
+        forbid_capture: false,
     };
     let page_id = PageId::new();
 
@@ -458,4 +465,146 @@ async fn extraction_and_selection_freeze_the_prompt_and_exclude_private_values()
         assert_eq!(rows[i]["outcomeStage"], "visionActFailed");
         assert_eq!(rows[i]["success"], false);
     }
+}
+
+#[tokio::test]
+async fn structural_capture_omits_frames_and_unapproved_text() {
+    struct TextProvider;
+
+    #[async_trait]
+    impl VisionAssist for TextProvider {
+        async fn needs_image(&self, _: &str, _: &[intent_engine::VisionPromptCandidate]) -> bool {
+            false
+        }
+        async fn propose(
+            &self,
+            request: VisionProposeRequest,
+        ) -> Result<VisionProposal, CommandError> {
+            assert!(request.screenshot_png.is_none());
+            assert!(request.corpus_screenshot_png.is_none());
+            Ok(VisionProposal {
+                confidence: 0.91,
+                action: VisionAction::Click { x: 12., y: 34. },
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = VisionCorpus::new(dir.path())
+        .unwrap()
+        .structural(Some("private-profile"));
+    let browser = FakeBrowser {
+        candidates: vec![
+            candidate("button", "Continue"),
+            candidate("button", "Save private note"),
+        ],
+        resolved_at_point: Some(("button".into(), "Continue".into())),
+        forbid_capture: true,
+        ..Default::default()
+    };
+    let outcome = IntentEngine::execute(
+        &unresolvable_locate(),
+        &PageId::new(),
+        &browser,
+        &VisionContext {
+            session_ok: true,
+            capability_ok: true,
+            assist: Some(Arc::new(TextProvider)),
+            proposals: None,
+            defer_escalation: false,
+            prompt_context: Some(intent_engine::VisionPromptContext {
+                url: Some("https://private.example/account?q=secret".into()),
+                ..Default::default()
+            }),
+            corpus: Some(corpus),
+            context_store: None,
+        },
+    )
+    .await;
+    assert!(matches!(outcome, IntentOutcome::Completed { .. }));
+    let row = &read_records(dir.path())[0];
+    assert_eq!(row["corpusSchema"], "selector/1");
+    assert_eq!(row["purpose"], "Continue to checkout");
+    assert_eq!(row["targetIndex"], 0);
+    assert_eq!(row["contextCandidates"][1]["name"], "[redacted]");
+    assert!(!row.to_string().contains("private"));
+    for key in ["imageB64", "contextUrl", "resolvedElement", "labelEvidence"] {
+        assert!(row.get(key).is_none());
+    }
+    for key in ["runId", "siteId", "profileId"] {
+        assert_eq!(row[key].as_str().unwrap().len(), 64);
+    }
+}
+
+#[test]
+fn inspection_counts_large_files_and_distinguishes_oversized_rows_from_torn_tails() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vision-corpus.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let block = format!("{{\"imageB64\":\"{}\"}}\n", "a".repeat(65536));
+    for _ in 0..300 {
+        file.write_all(block.as_bytes()).unwrap();
+    }
+    file.write_all(b"{\"body\":\"").unwrap();
+    std::io::copy(
+        &mut std::io::Read::take(std::io::repeat(b'z'), 17 * 1024 * 1024),
+        &mut file,
+    )
+    .unwrap();
+    let health = VisionCorpus::inspect(&path).unwrap();
+    assert_eq!(health.records, 300);
+    assert!(health.torn_tail);
+    assert_eq!(health.corrupt_line, None);
+    file.write_all(b"\"}\n{").unwrap();
+    let health = VisionCorpus::inspect(&path).unwrap();
+    assert_eq!(health.records, 300);
+    assert!(health.torn_tail);
+    assert_eq!(health.corrupt_line, Some(301));
+    assert_eq!(health.bytes, file.metadata().unwrap().len());
+}
+
+#[test]
+fn concurrent_writers_append_whole_rows_and_preserve_a_torn_tail() {
+    use intent_engine::CorpusLine;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vision-corpus.jsonl");
+    std::thread::scope(|scope| {
+        for worker in 0..8 {
+            let path = &path;
+            scope.spawn(move || {
+                for sequence in 0..16 {
+                    CorpusLine::encode(&serde_json::json!({
+                        "worker": worker, "sequence": sequence, "data": "a".repeat(8192)
+                    }))
+                    .unwrap()
+                    .append(path)
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let rows = read_records(dir.path());
+    assert_eq!(rows.len(), 128);
+    let keys: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["worker"].as_u64().unwrap(),
+                row["sequence"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(keys.len(), rows.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    std::fs::write(&path, b"{").unwrap();
+    assert!(CorpusLine::encode(&serde_json::json!({}))
+        .unwrap()
+        .append(&path)
+        .is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"{");
 }
