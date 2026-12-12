@@ -89,29 +89,27 @@ enum Lifecycle {
 fn workflow_call_class(name: &str) -> observability::WorkflowCallClass {
     use observability::WorkflowCallClass;
 
-    if name.starts_with("job_") {
-        WorkflowCallClass::Job
-    } else if name.starts_with("artifact_") || name == "download_url" {
-        WorkflowCallClass::Artifact
-    } else if name.contains("recover") || name.contains("checkpoint") {
-        WorkflowCallClass::Recovery
-    } else if matches!(
-        name,
-        "fill_and_submit_form" | "extract_structured" | "workflow_observe"
-    ) {
-        WorkflowCallClass::CompositeWorkflow
-    } else if matches!(name, "runtime_info" | "session_create" | "session_close") {
-        WorkflowCallClass::Lifecycle
-    } else if name.ends_with("_list") || name == "tools_search" {
-        WorkflowCallClass::Discovery
-    } else if name.starts_with("context_")
-        || name.starts_with("events_")
-        || name.contains("snapshot")
-        || matches!(name, "page_get" | "network_log")
-    {
-        WorkflowCallClass::Read
-    } else {
-        WorkflowCallClass::Mutation
+    match name {
+        "job_submit" | "job_status" | "job_cancel" => WorkflowCallClass::Job,
+        "download_url" | "click_and_wait_for_download" | "pdf" | "screenshot" => {
+            WorkflowCallClass::Artifact
+        }
+        "checkpoint_save" | "recovery_status" | "workflow_recover" => WorkflowCallClass::Recovery,
+        "workflow_run"
+        | "workflow_observe"
+        | "intent_complete_form"
+        | "intent_submit_and_verify"
+        | "intent_follow"
+        | "intent_extract"
+        | "extract_structured" => WorkflowCallClass::CompositeWorkflow,
+        "runtime_info" | "workflow_start" | "session_create" | "session_close" | "page_open"
+        | "page_close" => WorkflowCallClass::Lifecycle,
+        "session_list" | "page_list" | "toolset_select" => WorkflowCallClass::Discovery,
+        "network_log" => WorkflowCallClass::Read,
+        _ if crate::catalog::descriptor(name).is_some_and(|tool| tool.read_only) => {
+            WorkflowCallClass::Read
+        }
+        _ => WorkflowCallClass::Mutation,
     }
 }
 
@@ -309,9 +307,8 @@ impl Server {
     ) -> Self {
         let handle = runtime.capability_handle();
         let operational_metrics = runtime.operational_metrics();
-        let mut server = Self::for_interface(runtime, handle, events, resources);
-        server.operational_metrics = Some(operational_metrics);
-        server
+        Self::for_interface(runtime, handle, events, resources)
+            .with_operational_metrics(Some(operational_metrics))
     }
 
     pub fn for_interface(
@@ -350,6 +347,14 @@ impl Server {
     /// Directories whose `<name>.json` files `workflow_run` runs by name.
     pub fn with_workflow_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.workflow_dirs = dirs;
+        self
+    }
+
+    pub fn with_operational_metrics(
+        mut self,
+        metrics: Option<observability::OperationalMetrics>,
+    ) -> Self {
+        self.operational_metrics = metrics;
         self
     }
 
@@ -583,7 +588,10 @@ impl Server {
             "ping" if empty_object(&params) => self.authenticated_empty(id, json!({})),
             "ping" => error(id, INVALID_PARAMS, "Invalid params", None),
             "tools/list" => self.list_tools(id, params),
-            "tools/call" => self.call_tool(id, params).await,
+            "tools/call" => {
+                self.call_tool(id, params, self.operational_metrics.as_ref())
+                    .await
+            }
             "resources/list" => self.list_resources(id, params).await,
             "resources/read" => self.read_resource(id, params).await,
             "prompts/list" => self.list_prompts(id, params),
@@ -1026,7 +1034,12 @@ impl Server {
         response
     }
 
-    async fn call_tool(&self, id: Value, params: Value) -> Value {
+    async fn call_tool(
+        &self,
+        id: Value,
+        params: Value,
+        metrics: Option<&observability::OperationalMetrics>,
+    ) -> Value {
         let identity_context = self.request_context();
         if let Err(interface_error) = self.authorization.validate(&identity_context) {
             return interface_error_response(id, interface_error);
@@ -1059,6 +1072,9 @@ impl Server {
             let Some(toolset) = crate::toolset::Toolset::parse(&input.toolset) else {
                 return invalid_params_reason(id, "malformedArguments");
             };
+            if let Some(metrics) = metrics {
+                metrics.record_workflow_call(workflow_call_class(&call.name));
+            }
             // Only notify on a real change: a client re-selecting the phase it
             // is already in should not be told to re-read an unchanged list.
             if self.set_toolset(toolset) {
@@ -1105,7 +1121,7 @@ impl Server {
                 self.workflow_handles.live_binding_count(),
             );
         }
-        if let Some(metrics) = &self.operational_metrics {
+        if let Some(metrics) = metrics {
             metrics.record_workflow_call(workflow_call_class(&call.name));
         }
         // Only the MCP presentation changes: execution and journal persistence

@@ -253,6 +253,7 @@ pub struct AppState {
     mcp_startup_toolset: Option<mcp_gateway::toolset::Toolset>,
     mcp_success_screenshots: bool,
     mcp_workflow_dirs: Vec<std::path::PathBuf>,
+    mcp_operational_metrics: Option<observability::OperationalMetrics>,
     scheduler: Arc<JobScheduler>,
     gateway_lifecycle: gateway::Lifecycle,
     job_idempotency: Arc<IdempotencyStore<JobSubmitOutcome>>,
@@ -283,6 +284,7 @@ impl AppState {
             mcp_startup_toolset: None,
             mcp_success_screenshots: false,
             mcp_workflow_dirs: Vec::new(),
+            mcp_operational_metrics: None,
             scheduler: Arc::new(jobs::memory_scheduler()),
             gateway_lifecycle: gateway::Lifecycle::default(),
             job_idempotency: Arc::new(jobs::job_idempotency_store()),
@@ -319,6 +321,21 @@ impl AppState {
     pub fn with_mcp_resources(mut self, resources: mcp_gateway::ArtifactResources) -> Self {
         self.mcp_resources = resources;
         self
+    }
+
+    fn mcp_server(&self, handle: CapabilityHandle) -> mcp_gateway::Server {
+        mcp_gateway::Server::for_interface(
+            (self.bind_runtime)(handle.clone()),
+            handle,
+            self.events.clone(),
+            self.mcp_resources.clone(),
+        )
+        .with_success_screenshots(self.mcp_success_screenshots)
+        .with_workflow_dirs(self.mcp_workflow_dirs.clone())
+        .with_operational_metrics(self.mcp_operational_metrics.clone())
+        .with_jobs(Arc::new(mcp_gateway::InProcessJobPort::new(Arc::clone(
+            &self.scheduler,
+        ))))
     }
 }
 
@@ -803,6 +820,7 @@ where
         .and_then(mcp_gateway::toolset::Toolset::parse);
     state.mcp_success_screenshots = config.mcp.success_screenshots;
     state.mcp_workflow_dirs = config.mcp.workflow_search_dirs();
+    state.mcp_operational_metrics = Some(runtime.operational_metrics());
     let gateway_lifecycle = state.gateway_lifecycle.clone();
     let app = router(state);
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
@@ -1175,7 +1193,7 @@ pub mod testing {
         // life of this router. The observation hook fires on every bind *request*, cache
         // hit or not, so `last_bound_principal` tracks the most recent caller.
         let bindings = crate::RuntimeBindingCache::new(max_principals);
-        let state = AppState::new(
+        let mut state = AppState::new(
             persistent_authority as Arc<dyn Authority>,
             move |handle| {
                 record_bound_principal(handle.principal_id());
@@ -1189,6 +1207,7 @@ pub mod testing {
             },
             interface,
         );
+        state.mcp_operational_metrics = Some(served_runtime.operational_metrics());
         let scheduler = Arc::clone(&state.scheduler);
         let gateways = state.gateway_lifecycle.clone();
         let state_for_router = state;
