@@ -53,26 +53,51 @@ then discards the temporary corpus.
 
 ## Review and reserve examples
 
-Run the remaining commands from `scripts/vision-mlx`. Use fresh private
-directories for each split. Keep the original immutable.
+Run the remaining commands from `scripts/vision-mlx`. Freeze one private
+selector capture for one approved profile and origin. Use the trusted
+`PROFILE_ID` and `SITE_ID` digests described below. Use fresh private
+directories for each split. Keep captures, indexes and evidence outside Git.
 
 ```sh
 umask 077
-python training/corpus_lint.py --summary --input "$PRIVATE/selector/vision-corpus.jsonl"
+CAPTURE="$PRIVATE/selector/vision-corpus.jsonl"
+python training/corpus_lint.py --summary --input "$CAPTURE"
+python training/review_corpus.py --input "$CAPTURE" \
+  --profile-id "$PROFILE_ID" --site-id "$SITE_ID" > "$PRIVATE/index.json"
 ```
 
-Join each decision to an independent receipt from the controlled task. For
-example, if only the second button can reach the expected destination, verify
-one arrival, confirm that button at index 1 in the recorded pre-action window,
-and check `success: true` and `targetIndex: 1`. Only then add
-`"labelEvidence": "verifiedTarget"` on the reviewed copy. For a verified
-no-match window use `"labelEvidence": "confirmedAbsent"`, `success: false`
-and no target index. A failed click, low score, timeout, ambiguous control or
-missing label supplies neither fact. Never backfill a missing privacy marker.
+Have the independent task verifier write one JSON object per reviewed
+decision to `receipts.jsonl`. Omit unknown outcomes. Keep the original
+observations for audit. The join checks consistency and evidence reuse.
+It relies on the verifier for the truth of each observation. Never infer
+a label from a click, timeout, score or model response alone.
 
-Use a task-specific `journey` for each reviewed group, preserving the real
-`runId`, `profileId`, `siteId`, timestamp and control order. Exclude rows
-without scope. Reserve a distinct journey called `unseen` for new layouts.
+| Receipt fields | Source |
+| --- | --- |
+| `captureSha256` | Index digest of the entire capture |
+| `line`, `recordSha256`, `runId` | Matching entry in `decisions`. Lines start at 1. The record digest includes the final newline. |
+| `evidenceSha256` | Unique lowercase SHA-256 of the independent observation for that decision |
+| `journey` | Task group of up to 32 lowercase letters, digits or hyphens starting with a letter. Keep private identifiers out. |
+| `labelEvidence` | Either `verifiedTarget` or `confirmedAbsent` |
+
+For `verifiedTarget`, add `destinationCount` equal to 1 and the independently
+verified zero-based `targetIndex`, `role` and `name` from the pre-action
+window. The control must be unique and match the successful selection.
+For `confirmedAbsent`, add only `windowInspected` equal to true and
+`matchingControls` equal to 0 after inspecting the entire window. The
+capture must show a failed or rejected decision without a target index.
+Use UTF-8 JSONL with a final newline and at most 64 KiB per line.
+
+```sh
+python training/review_corpus.py --input "$CAPTURE" \
+  --profile-id "$PROFILE_ID" --site-id "$SITE_ID" \
+  --receipts "$PRIVATE/receipts.jsonl" --output "$PRIVATE/reviewed.jsonl" \
+  > "$PRIVATE/review-summary.json"
+```
+
+The command refuses to replace existing data. Check the reported digests,
+counts and unresolved decisions before splitting. A changed capture needs
+a fresh index and another review. Reserve the journey `unseen` for new layouts.
 Set `CUTOFF` to the UTC start of the later visits. Each run must fall wholly
 on one side. Later visits may repeat known layouts. Keep them independent of
 the unseen layouts.
