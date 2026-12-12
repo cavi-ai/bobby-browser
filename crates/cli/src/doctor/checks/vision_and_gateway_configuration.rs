@@ -319,32 +319,25 @@ pub(in crate::doctor) fn check_vision_model(vision: &VisionConfig) -> Option<Doc
 
 pub(in crate::doctor) fn check_vision_readiness(vision: &VisionConfig) -> Option<DoctorCheck> {
     let (provider, profile) = vision.selected_provider()?;
-    let outcome = match (
-        provider.eq_ignore_ascii_case("mlx"),
+    let model_server = provider.eq_ignore_ascii_case("mlx") && vision.model_server.is_some();
+    let outcome = crate::vision_readiness::check_provider_or_model_server_readiness(
+        provider,
+        profile,
         vision.model_server.as_deref(),
-    ) {
-        (true, Some(url)) => Ok(crate::vision_readiness::check_model_server_readiness(
-            url,
-            &profile.model,
-            Duration::from_secs(3),
-        )),
-        _ => crate::vision_readiness::check_provider_readiness(
-            provider,
-            profile,
-            &crate::vision_readiness::ReadinessOptions {
-                timeout: Duration::from_secs(3),
-                allow_download: false,
-                allow_start: false,
-                python: vision.python.clone(),
-            },
-        ),
-    };
+        Duration::from_secs(3),
+        &crate::vision_readiness::ReadinessOptions {
+            timeout: Duration::from_secs(3),
+            allow_download: false,
+            allow_start: false,
+            python: vision.python.clone(),
+        },
+    );
     match outcome {
         Ok(crate::vision_readiness::ReadinessOutcome::Ready { provider, model }) => {
             Some(DoctorCheck {
                 status: DoctorStatus::Ok,
                 name: "vision-readiness".to_string(),
-                detail: if provider == "mlx" && vision.model_server.is_some() {
+                detail: if model_server {
                     format!("{provider} / {model} completed an image inference request")
                 } else {
                     format!("{provider} / {model} is reachable")
@@ -359,7 +352,11 @@ pub(in crate::doctor) fn check_vision_readiness(vision: &VisionConfig) -> Option
             })
         }
         Err(error) => Some(DoctorCheck {
-            status: DoctorStatus::Warn,
+            status: if model_server {
+                DoctorStatus::Fail
+            } else {
+                DoctorStatus::Warn
+            },
             name: "vision-readiness".to_string(),
             detail: error.to_string(),
         }),
