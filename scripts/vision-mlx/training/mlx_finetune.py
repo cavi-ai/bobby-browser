@@ -7,6 +7,7 @@ See TRAINING_RECIPE.md for the capture and evaluation commands.
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -43,6 +44,8 @@ class MLXFineTuneConfig:
     train_ratio: float = 0.9
     schema: str = "candidate"
     snapshot: Path | None = None
+    profile_id: str | None = None
+    site_id: str | None = None
 
 
 SYSTEM_PROMPT = (
@@ -232,7 +235,42 @@ def snapshot_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def read_scope(path, profile_id, site_id):
+    rows, sha = load_snapshot(path)
+    if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (profile_id, site_id)):
+        raise ValueError("expected trusted profile and origin digests")
+    if not rows or len(supervised_examples(rows, "v1")) != len(rows):
+        raise ValueError("expected independently labelled selector decisions")
+    for row in rows:
+        if (row.get("profile_id"), row.get("site_id")) != (profile_id, site_id):
+            raise ValueError("record outside the authorized profile or origin")
+        if row.get("corpus_schema") != "selector/1" or any(
+            k in row for k in ("imageB64", "image_b64", "context_url", "context")
+        ):
+            raise ValueError("expected image-free selector/1 data")
+        if row.get("stuck") not in ("targetMissing", "targetAmbiguous"):
+            raise ValueError("only unresolved controls qualify")
+    return rows, sha
+
+
+def prepare_training(config: MLXFineTuneConfig):
+    # Validate the exact snapshot used for both partitions before importing
+    # MLX or touching the output directory. General corpora remain supported.
+    if config.profile_id is None and config.site_id is None:
+        rows, sha256 = load_snapshot(config.input_path)
+    else:
+        if config.schema != "v1" or config.snapshot is None:
+            raise ValueError("site training requires v1 and a pinned snapshot")
+        rows, sha256 = read_scope(config.input_path, config.profile_id, config.site_id)
+    return training_manifest(rows, sha256, config.schema, config.train_ratio, config.seed)
+
+
 def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
+    training, validation, manifest = prepare_training(config)
+    print("Excluded diagnostics:", manifest["excluded"])
+    if not 1 <= config.batch_size <= min(len(training), len(validation)):
+        raise ValueError("batch size must fit both training and validation partitions")
+
     import types
 
     import mlx.optimizers as optim
@@ -240,14 +278,6 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
     from mlx_lm.tuner import TrainingArgs, train
     from mlx_lm.tuner.datasets import CacheDataset, load_dataset
     from mlx_lm.tuner.utils import linear_to_lora_layers
-
-    rows, sha256 = load_snapshot(config.input_path)
-    training, validation, manifest = training_manifest(
-        rows, sha256, config.schema, config.train_ratio, config.seed,
-    )
-    print("Excluded diagnostics:", manifest["excluded"])
-    if not 1 <= config.batch_size <= min(len(training), len(validation)):
-        raise ValueError("batch size must fit both training and validation partitions")
 
     output_path = Path(config.output_dir) / f"mlx-lora-bobby-{config.schema}"
     output_path.mkdir(parents=True, exist_ok=True)
@@ -332,6 +362,8 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="Bobby MLX LoRA fine-tuning")
     parser.add_argument("--snapshot", type=Path, help="Pinned local MLX snapshot for offline shadow evaluation")
+    parser.add_argument("--profile-id", help="Trusted profile digest for a site selector, paired with --site-id")
+    parser.add_argument("--site-id", help="Trusted origin digest for a site selector, paired with --profile-id")
     parser.add_argument("--model", default="mlx-community/Qwen2.5-7B-Instruct-4bit", help="MLX model (HF repo or local path)")
     parser.add_argument("--input", required=True, help="Reviewed training partition JSONL")
     parser.add_argument("--output", default="models", help="Output directory")
@@ -350,6 +382,8 @@ def main():
     config = MLXFineTuneConfig(
         model_name=args.model,
         snapshot=args.snapshot,
+        profile_id=args.profile_id,
+        site_id=args.site_id,
         input_path=args.input,
         output_dir=args.output,
         iters=args.iters,

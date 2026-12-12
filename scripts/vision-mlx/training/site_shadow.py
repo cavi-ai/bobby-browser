@@ -8,33 +8,13 @@ import argparse
 import json
 import math
 from pathlib import Path
-import re
 from time import perf_counter
 
-from corpus import supervised_examples
 from corpus_split import layout, split_manifest
-from mlx_finetune import load_snapshot, snapshot_digest
+from mlx_finetune import read_scope, snapshot_digest
 from model_promotion import adapter_digest, check_training, read_adapter_metadata
 from selector_metrics import v1_metrics
 import selector_contract
-
-
-def read_scope(path, profile_id, site_id):
-    rows, sha = load_snapshot(path)
-    if not all(re.fullmatch(r"[0-9a-f]{64}", key) for key in (profile_id, site_id)):
-        raise ValueError("expected trusted profile and origin digests")
-    if not rows or len(supervised_examples(rows, "v1")) != len(rows):
-        raise ValueError("expected independently labelled selector decisions")
-    for row in rows:
-        if (row.get("profile_id"), row.get("site_id")) != (profile_id, site_id):
-            raise ValueError("record outside the authorized profile or origin")
-        if row.get("corpus_schema") != "selector/1" or any(
-            k in row for k in ("imageB64", "image_b64", "context_url", "context")
-        ):
-            raise ValueError("expected image-free selector/1 data")
-        if row.get("stuck") not in ("targetMissing", "targetAmbiguous"):
-            raise ValueError("only unresolved controls qualify")
-    return rows, sha
 
 
 def check_identity(metadata, model, snapshot_sha):
