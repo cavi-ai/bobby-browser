@@ -30,3 +30,10 @@ function settleFocus(doc, el) {
         setTimeout(poll, 10);
     });
 }
+
+/** @param {HTMLElement} el @returns {Promise<boolean>} */
+function focusAndSettle(el) {
+    const doc = el.ownerDocument;
+    el.focus();
+    return settleFocus(doc, el);
+}

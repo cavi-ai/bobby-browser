@@ -5443,28 +5443,81 @@ impl worker_pool::InputEngine for FirefoxCompanionWorker {
             .target
             .as_ref()
             .is_some_and(|target| !target.frame_path.is_empty());
-        let selection = self.transport.send("script.evaluate", json!({
-            "expression": format!("(()=>{{const element={COMPOSED_QUERY}({selector_json});if(element instanceof HTMLInputElement&&(element.type==='checkbox'||element.type==='radio')){{if({value_json}!=='true'&&{value_json}!=='false')return 'invalid-checked';const checked={value_json}==='true';if(element.type==='radio'&&!checked)return 'radio-uncheck';if(element.checked!==checked)element.click();return `checked:${{element.checked}}`;}}if(!(element instanceof HTMLSelectElement))return 'not-select';const wanted={value_json};const norm=s=>s.trim().toLowerCase();const byValue=[...element.options].filter(option=>option.value===wanted);const options=byValue.length?byValue:[...element.options].filter(option=>norm(option.label)===norm(wanted)||norm(option.textContent)===norm(wanted));if(options.length===0)return 'missing';if(options.length!==1)return 'ambiguous';if(options[0].disabled)return 'disabled';element.value=options[0].value;element.dispatchEvent(new Event('input',{{bubbles:true}}));element.dispatchEvent(new Event('change',{{bubbles:true}}));return element.value===options[0].value?({private_frame}?'selected:[redacted]':`selected:${{element.value}}`):'missing';}})()"),
-            "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-            "awaitPromise": false,
-            "resultOwnership": "none",
-        })).await?;
+        let classify = worker_pool::typed_focus::TYPING_TARGET_SCRIPT;
+        let selection_script = format!(
+            r#"(() => {{
+                {classify}
+                const element = {COMPOSED_QUERY}({selector_json});
+                if (!element) return 'missing-target';
+                const kind = typingTargetKind(element);
+                if (kind === 'uneditable') return kind;
+                if (kind === 'text') return 'not-select';
+                const wanted = {value_json};
+                if (kind === 'checkable') {{
+                    if (wanted !== 'true' && wanted !== 'false') return 'invalid-checked';
+                    const checked = wanted === 'true';
+                    if (element.type === 'radio' && !checked) return 'radio-uncheck';
+                    if (element.checked !== checked) element.click();
+                    return `checked:${{element.checked}}`;
+                }}
+                const norm = s => s.trim().toLowerCase();
+                const byValue = [...element.options].filter(option => option.value === wanted);
+                const options = byValue.length ? byValue : [...element.options].filter(option =>
+                    norm(option.label) === norm(wanted) || norm(option.textContent) === norm(wanted));
+                if (!options.length) return 'missing';
+                if (options.length !== 1) return 'ambiguous';
+                if (options[0].disabled) return 'disabled';
+                element.value = options[0].value;
+                element.dispatchEvent(new Event('input', {{bubbles: true}}));
+                element.dispatchEvent(new Event('change', {{bubbles: true}}));
+                if (element.value !== options[0].value) return 'missing';
+                return {private_frame} ? 'selected:[redacted]' : `selected:${{element.value}}`;
+            }})()"#
+        );
+        let selection = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": selection_script,
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
         match selection.pointer("/result/value").and_then(Value::as_str) {
+            Some("missing-target") => {
+                return Err(driver_error(
+                    if command.target.is_some() {
+                        ErrorCode::TargetNotFound
+                    } else {
+                        ErrorCode::NotFound
+                    },
+                    "native input target was not found",
+                    false,
+                ))
+            }
+            Some("uneditable") => {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    worker_pool::typed_focus::NOT_EDITABLE_MESSAGE,
+                    false,
+                ))
+            }
             Some(value) if value.starts_with("selected:") => {
                 let selected_value = value.trim_start_matches("selected:");
-                let selected_value = if command
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| !target.frame_path.is_empty())
-                {
-                    "[redacted]"
-                } else {
-                    selected_value
-                };
                 let mut evidence = vec![
                     Evidence::Element {
                         selector: command.selector.clone(),
-                        text: Some(selected_value.to_owned()),
+                        text: Some(
+                            if private_frame {
+                                "[redacted]"
+                            } else {
+                                selected_value
+                            }
+                            .into(),
+                        ),
                     },
                     Evidence::Configuration {
                         name: "typedControlKind".into(),

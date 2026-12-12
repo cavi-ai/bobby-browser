@@ -24,6 +24,14 @@ async fn associated_labels_and_plain_downloads() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Firefox and paired test profile"]
+async fn typing_targets_and_focus_replacements() {
+    let rig = Rig::firefox().await;
+    cases::type_text_rejects_noneditable_controls_before_dispatch(&rig).await;
+    cases::typing_follows_focus_into_a_swapped_editor(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
 async fn named_dismissal_and_split_code_regressions() {
     let rig = Rig::firefox().await;
     cases::named_dismissal_checks_its_own_dialog(&rig).await;
