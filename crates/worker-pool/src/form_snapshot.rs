@@ -5,8 +5,8 @@ use types::{
     CommandError, ControlAction, ControlActionEvidence, ErrorCode, ErrorLayer, FormControl,
     FormControlConstraints, FormControlKind, FormControlOperation, FormControlState,
     FormControlTarget, FormControlValidity, FormDescriptor, FormGroup, FormOption, FormSnapshot,
-    FormValidity, FormValidityFlag, PageId, SemanticTargetSegment, FORM_SNAPSHOT_SCHEMA_VERSION,
-    MAX_FORM_SNAPSHOT_CONTROLS,
+    FormValidity, FormValidityFlag, PageId, RevealedControl, SemanticTargetSegment,
+    FORM_SNAPSHOT_SCHEMA_VERSION, MAX_FORM_SNAPSHOT_CONTROLS,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +47,7 @@ pub struct RawFormOption {
     pub group_label: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RawFormControl {
     pub key: String,
@@ -107,6 +107,82 @@ pub struct RawFormControl {
     pub dom_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawControlStructure {
+    form_key: Option<String>,
+    tag: String,
+    input_type: Option<String>,
+    content_editable: bool,
+    explicit_role: Option<String>,
+    accessible_name: Option<String>,
+    has_popup: Option<String>,
+    multiple: bool,
+    frame_path: Vec<SemanticTargetSegment>,
+    shadow_path: Vec<SemanticTargetSegment>,
+    stamp: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawFormStructure {
+    form_keys: Vec<String>,
+    controls: Vec<RawControlStructure>,
+}
+
+pub fn decode_form_structure(encoded: &str) -> Result<Vec<RevealedControl>, CommandError> {
+    let raw: RawFormStructure = serde_json::from_str(encoded).map_err(|error| {
+        snapshot_error(
+            ErrorCode::BrowserCommandFailed,
+            format!("invalid raw form structure: {error}"),
+        )
+    })?;
+    let controls: Vec<_> = raw
+        .controls
+        .into_iter()
+        .take(MAX_FORM_SNAPSHOT_CONTROLS)
+        .map(|control| RawFormControl {
+            form_key: control.form_key,
+            tag: control.tag,
+            input_type: control.input_type,
+            content_editable: control.content_editable,
+            explicit_role: control.explicit_role,
+            accessible_name: control.accessible_name,
+            has_popup: control.has_popup,
+            multiple: control.multiple,
+            frame_path: control.frame_path,
+            shadow_path: control.shadow_path,
+            stamp: Some(control.stamp),
+            ..RawFormControl::default()
+        })
+        .collect();
+    let target_totals = count_control_targets(&controls);
+    let mut target_seen = BTreeMap::new();
+    let mut by_form: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for control in controls {
+        let kind = control_kind(&control);
+        let target = normalize_control_target(&control, kind, &target_totals, &mut target_seen);
+        if target.is_some() {
+            by_form
+                .entry(control.form_key)
+                .or_default()
+                .push(RevealedControl {
+                    control_kind: kind,
+                    accessible_name: control.accessible_name,
+                    target,
+                });
+        }
+    }
+    let mut ordered = Vec::new();
+    for key in raw.form_keys {
+        if let Some(controls) = by_form.remove(&Some(key)) {
+            ordered.extend(controls);
+        }
+    }
+    ordered.extend(by_form.into_values().flatten());
+    Ok(ordered)
+}
+
 pub fn normalize_form_snapshot(
     page_id: PageId,
     raw: RawFormSnapshot,
@@ -145,17 +221,7 @@ pub fn normalize_form_snapshot(
         })
         .collect::<BTreeMap<_, _>>();
 
-    let mut target_totals = BTreeMap::new();
-    for control in &retained {
-        if let Some(role) = control_role(control) {
-            let name = control.accessible_name.clone().unwrap_or_default();
-            if !name.is_empty() || control_kind(control) == FormControlKind::File {
-                *target_totals
-                    .entry(target_key(role, name.clone(), control))
-                    .or_insert(0usize) += 1;
-            }
-        }
-    }
+    let target_totals = count_control_targets(&retained);
     let mut target_seen = BTreeMap::new();
     let mut normalized = Vec::with_capacity(retained.len());
     for control in retained {
@@ -334,17 +400,26 @@ fn target_key(role: String, name: String, control: &RawFormControl) -> TargetKey
     )
 }
 
-fn normalize_control(
-    raw: RawFormControl,
-    id: String,
-    form_ids: &BTreeMap<String, String>,
-    group_ids: &BTreeMap<String, String>,
+fn count_control_targets(controls: &[RawFormControl]) -> BTreeMap<TargetKey, usize> {
+    let mut totals = BTreeMap::new();
+    for control in controls {
+        if let Some(role) = control_role(control) {
+            let name = control.accessible_name.clone().unwrap_or_default();
+            if !name.is_empty() || control_kind(control) == FormControlKind::File {
+                *totals.entry(target_key(role, name, control)).or_insert(0) += 1;
+            }
+        }
+    }
+    totals
+}
+
+fn normalize_control_target(
+    raw: &RawFormControl,
+    kind: FormControlKind,
     target_totals: &BTreeMap<TargetKey, usize>,
     target_seen: &mut BTreeMap<TargetKey, usize>,
-) -> FormControl {
-    let kind = control_kind(&raw);
-    let role = control_role(&raw);
-    let target = role
+) -> Option<FormControlTarget> {
+    control_role(raw)
         .zip(
             raw.accessible_name.clone().or_else(|| {
                 (kind == FormControlKind::File || raw.stamp.is_some()).then(String::new)
@@ -369,7 +444,7 @@ fn normalize_control(
                     shadow_path: raw.shadow_path.clone(),
                 });
             }
-            let key = target_key(role.clone(), name.clone(), &raw);
+            let key = target_key(role.clone(), name.clone(), raw);
             let seen = target_seen.entry(key.clone()).or_default();
             let ordinal =
                 (target_totals.get(&key).copied().unwrap_or_default() > 1).then_some(*seen);
@@ -394,7 +469,19 @@ fn normalize_control(
                 frame_path: raw.frame_path.clone(),
                 shadow_path: raw.shadow_path.clone(),
             })
-        });
+        })
+}
+
+fn normalize_control(
+    raw: RawFormControl,
+    id: String,
+    form_ids: &BTreeMap<String, String>,
+    group_ids: &BTreeMap<String, String>,
+    target_totals: &BTreeMap<TargetKey, usize>,
+    target_seen: &mut BTreeMap<TargetKey, usize>,
+) -> FormControl {
+    let kind = control_kind(&raw);
+    let target = normalize_control_target(&raw, kind, target_totals, target_seen);
     let state = match kind {
         FormControlKind::Password => FormControlState::Redacted {
             present: raw.value_present,
@@ -941,23 +1028,28 @@ pub fn form_snapshot_expression(page_id: &PageId) -> String {
 }
 
 pub fn form_snapshot_expression_with_limit(_page_id: &PageId, max_controls: usize) -> String {
-    form_projection_expression(max_controls, true, None)
+    form_projection_expression(max_controls, true, None, false)
+}
+
+pub fn form_structure_expression() -> String {
+    form_projection_expression(MAX_FORM_SNAPSHOT_CONTROLS, true, None, true)
 }
 
 /// The snapshot of a frame and its readable descendants. New stamps come
 /// from a range already reserved in the top document.
 pub(crate) fn frame_form_snapshot_expression(max_controls: usize, first_stamp: u32) -> String {
-    form_projection_expression(max_controls, true, Some(first_stamp))
+    form_projection_expression(max_controls, true, Some(first_stamp), false)
 }
 
 pub(crate) fn inspection_form_expression(max_controls: usize) -> String {
-    form_projection_expression(max_controls, false, None)
+    form_projection_expression(max_controls, false, None, false)
 }
 
 fn form_projection_expression(
     max_controls: usize,
     stamp_controls: bool,
     first_reserved_stamp: Option<u32>,
+    structure_only: bool,
 ) -> String {
     let first_reserved_stamp = first_reserved_stamp
         .map(|stamp| stamp.to_string())
@@ -967,6 +1059,10 @@ fn form_projection_expression(
         .replace(
             "__STAMP_CONTROLS__",
             if stamp_controls { "true" } else { "false" },
+        )
+        .replace(
+            "__STRUCTURE_ONLY__",
+            if structure_only { "true" } else { "false" },
         )
         .replace("__CONTROL_FUNCTIONS__", RAW_CONTROL_FUNCTIONS)
         .replace("__SHOWN_VALUE_FUNCTION__", SHOWN_VALUE_FUNCTION)
@@ -993,7 +1089,7 @@ pub(crate) fn file_input_control_script() -> String {
 
 fn form_control_projection_script(skip: &str) -> String {
     format!(
-        "{RAW_CONTROL_FUNCTIONS}if({skip})return null;return JSON.stringify(rawControl(el,[],[],0,new Map(),new Map()));"
+        "const STRUCTURE_ONLY=false;{RAW_CONTROL_FUNCTIONS}if({skip})return null;return JSON.stringify(rawControl(el,[],[],0,new Map(),new Map()));"
     )
     .replace("__SHOWN_VALUE_FUNCTION__", SHOWN_VALUE_FUNCTION)
     .replace("__CONTROL_LABEL_FUNCTION__", dom_engine::control_label_function())
@@ -1055,12 +1151,84 @@ const containerText=e=>{
     }
     return null;
 };
-const rawControl=(e,framePath,shadowPath,index,formKeys,groupKeys)=>{const owner=e.form&&formKeys.get(e.form)||null;const fieldset=e.closest('fieldset');const groupKey=fieldset&&groupKeys.get(fieldset)||null;const tag=e.tagName.toLowerCase();const type=text(e.getAttribute('type'))||('type'in e?text(e.type):null);const isPassword=type==='password';const describedBy=resolveRefs(e,'aria-describedby');const description=text(describedBy.join(' '))||text(e.getAttribute('aria-description'));const validity=e.validity||{};const validityFlags=['valueMissing','typeMismatch','patternMismatch','tooLong','tooShort','rangeUnderflow','rangeOverflow','stepMismatch','badInput','customError'].filter(name=>validity[name]);const own='value'in e?clip(e.value,4096):clip((e.isContentEditable?e.innerText:e.textContent)||e.textContent||'',4096);const current=own||(e.getAttribute('role')==='combobox'&&(tag==='input'||tag==='textarea')?shownValue(e):'');const groupMet=type==='checkbox'&&!e.checked&&validityFlags.length===1&&validityFlags[0]==='valueMissing'&&checkedPeer(e);const options=[];if(e.options)for(const option of [...e.options].slice(0,512)){const group=option.parentElement?.tagName==='OPTGROUP'?option.parentElement:null;options.push({value:clip(option.value,4096),label:clip(option.label||option.textContent||'',2048),disabled:Boolean(option.disabled||group?.disabled),selected:Boolean(option.selected),groupLabel:text(group?.label)})}return{key:`raw-control-${index+1}`,formKey:owner,groupKey,tag,inputType:type,contentEditable:Boolean(e.isContentEditable),explicitRole:text(e.getAttribute('role')),accessibleName:label(e),label:text(controlLabel(e)),description,containerDescription:description?null:containerText(e),placeholder:text(e.getAttribute('placeholder')),autocomplete:text(e.getAttribute('autocomplete')),value:isPassword?null:current,valuePresent:Boolean(isPassword?e.value:current),checked:Boolean(e.checked||e.getAttribute('aria-checked')==='true'||pressed(e)),fileCount:type==='file'?Math.min(e.files?.length||0,512):0,fileNames:type==='file'?fileNames(e):[],hasPopup:text(e.getAttribute('aria-haspopup')),required:Boolean(e.required||e.getAttribute('aria-required')==='true'),readOnly:Boolean(e.readOnly||e.getAttribute('aria-readonly')==='true'),disabled:Boolean(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true'||e.closest('[inert]')),pattern:text(e.getAttribute('pattern')),minLength:Number.isInteger(e.minLength)&&e.minLength>=0?e.minLength:null,maxLength:Number.isInteger(e.maxLength)&&e.maxLength>=0?e.maxLength:null,min:text(e.getAttribute('min')),max:text(e.getAttribute('max')),step:text(e.getAttribute('step')),multiple:Boolean(e.multiple||e.getAttribute('aria-multiselectable')==='true'),accept:(e.getAttribute('accept')||'').split(',').map(value=>text(value)).filter(Boolean).slice(0,128),willValidate:Boolean(e.willValidate),valid:validity.valid!==false||groupMet,validityFlags:groupMet?[]:validityFlags,validationMessage:isPassword||groupMet?null:text(e.validationMessage,1024),describedBy,options,selectedValues:e.selectedOptions?[...e.selectedOptions].slice(0,512).map(option=>clip(option.value,4096)):null,framePath,shadowPath}};
+ const rawControl = (e, framePath, shadowPath, index, formKeys, groupKeys) => {
+     const tag = e.tagName.toLowerCase();
+     const type = text(e.getAttribute('type')) || ('type' in e ? text(e.type) : null);
+     const identity = {
+         formKey: e.form && formKeys.get(e.form) || null,
+         tag,
+         inputType: type,
+         contentEditable: Boolean(e.isContentEditable),
+         explicitRole: text(e.getAttribute('role')),
+         accessibleName: label(e),
+         hasPopup: text(e.getAttribute('aria-haspopup')),
+         multiple: Boolean(e.multiple || e.getAttribute('aria-multiselectable') === 'true'),
+         framePath,
+         shadowPath,
+     };
+     if (STRUCTURE_ONLY) return identity;
+
+     const fieldset = e.closest('fieldset');
+     const isPassword = type === 'password';
+     const describedBy = resolveRefs(e, 'aria-describedby');
+     const description = text(describedBy.join(' ')) || text(e.getAttribute('aria-description'));
+     const validity = e.validity || {};
+     const validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
+         'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].filter(name => validity[name]);
+     const own='value'in e?clip(e.value,4096):clip((e.isContentEditable?e.innerText:e.textContent)||e.textContent||'',4096);
+     const current = own || (e.getAttribute('role') === 'combobox' && (tag === 'input' || tag === 'textarea') ? shownValue(e) : '');
+     const groupMet = type === 'checkbox' && !e.checked && validityFlags.length === 1
+         && validityFlags[0] === 'valueMissing' && checkedPeer(e);
+     const options = [];
+     if (e.options) for (const option of [...e.options].slice(0, 512)) {
+         const group = option.parentElement?.tagName === 'OPTGROUP' ? option.parentElement : null;
+         options.push({
+             value: clip(option.value, 4096),
+             label: clip(option.label || option.textContent || '', 2048),
+             disabled: Boolean(option.disabled || group?.disabled),
+             selected: Boolean(option.selected),
+             groupLabel: text(group?.label),
+         });
+     }
+     return {
+         ...identity,
+         key: `raw-control-${index + 1}`,
+         groupKey: fieldset && groupKeys.get(fieldset) || null,
+         label: text(controlLabel(e)),
+         description,
+         containerDescription: description ? null : containerText(e),
+         placeholder: text(e.getAttribute('placeholder')),
+         autocomplete: text(e.getAttribute('autocomplete')),
+         value: isPassword ? null : current,
+         valuePresent: Boolean(isPassword ? e.value : current),
+         checked: Boolean(e.checked || e.getAttribute('aria-checked') === 'true' || pressed(e)),
+         fileCount: type === 'file' ? Math.min(e.files?.length || 0, 512) : 0,
+         fileNames: type === 'file' ? fileNames(e) : [],
+         required: Boolean(e.required || e.getAttribute('aria-required') === 'true'),
+         readOnly: Boolean(e.readOnly || e.getAttribute('aria-readonly') === 'true'),
+         disabled: Boolean(e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true' || e.closest('[inert]')),
+         pattern: text(e.getAttribute('pattern')),
+         minLength: Number.isInteger(e.minLength) && e.minLength >= 0 ? e.minLength : null,
+         maxLength: Number.isInteger(e.maxLength) && e.maxLength >= 0 ? e.maxLength : null,
+         min: text(e.getAttribute('min')),
+         max: text(e.getAttribute('max')),
+         step: text(e.getAttribute('step')),
+         accept: (e.getAttribute('accept') || '').split(',').map(value => text(value)).filter(Boolean).slice(0, 128),
+         willValidate: Boolean(e.willValidate),
+         valid: validity.valid !== false || groupMet,
+         validityFlags: groupMet ? [] : validityFlags,
+         validationMessage: isPassword || groupMet ? null : text(e.validationMessage, 1024),
+         describedBy,
+         options,
+         selectedValues: e.selectedOptions ? [...e.selectedOptions].slice(0, 512).map(option => clip(option.value, 4096)) : null,
+     };
+ };
 "#;
 
 const RAW_FORM_SNAPSHOT_SCRIPT: &str = r#"JSON.stringify((()=>{
-const LIMIT=Math.max(1,Math.min(512,__MAX_CONTROLS__));
-const STAMP_CONTROLS=__STAMP_CONTROLS__;
+ const LIMIT=Math.max(1,Math.min(512,__MAX_CONTROLS__));
+ const STAMP_CONTROLS=__STAMP_CONTROLS__;
+ const STRUCTURE_ONLY=__STRUCTURE_ONLY__;
 __CONTROL_FUNCTIONS__
 const frameName=f=>text(resolveRefs(f,'aria-labelledby').join(' '))||text(f.getAttribute('aria-label'))||text(f.title)||'';
 const frameHops=root=>{const frames=[...root.querySelectorAll('iframe')].filter(f=>f.getClientRects().length>0);const names=frames.map(frameName);const totals=new Map();for(const name of names)totals.set(name,(totals.get(name)||0)+1);const seen=new Map();return new Map(frames.map((f,i)=>{const name=names[i];const index=name?(seen.get(name)||0):i;if(name)seen.set(name,index+1);const total=name?totals.get(name):frames.length;return[f,{role:'iframe',accessibleName:name,ordinal:total>1?index:null}]}))};
@@ -1070,13 +1238,13 @@ const hostHops=root=>{const named=[...root.querySelectorAll('*')].filter(el=>!el
 const roots=[];const scanRoot=(root,framePath=[],shadowPath=[])=>{roots.push({root,framePath,shadowPath});const hops=frameHops(root);const hostHop=hostHops(root);for(const el of root.querySelectorAll('*')){if(el.shadowRoot)scanRoot(el.shadowRoot,framePath,[...shadowPath,hostHop(el)]);if(STAMP_CONTROLS&&el.tagName==='IFRAME'){try{if(el.contentDocument)scanRoot(el.contentDocument,[...framePath,hops.get(el)||{role:'iframe',accessibleName:frameName(el),ordinal:null}],shadowPath)}catch{}}}};scanRoot(document);
 const formElements=[];for(const {root} of roots)for(const form of root.querySelectorAll('form'))if(!formElements.includes(form))formElements.push(form);let truncated=formElements.length>64;formElements.splice(64);
 const formKeys=new Map(formElements.map((form,index)=>[form,`raw-form-${index+1}`]));
-const groupElements=[];for(const form of formElements)for(const group of form.querySelectorAll('fieldset'))if(groupElements.length<128)groupElements.push(group);else truncated=true;
+ const groupElements=[];if(!STRUCTURE_ONLY)for(const form of formElements)for(const group of form.querySelectorAll('fieldset'))if(groupElements.length<128)groupElements.push(group);else truncated=true;
 const groupKeys=new Map(groupElements.map((group,index)=>[group,`raw-group-${index+1}`]));
 const controlElements=[];for(const {root,framePath,shadowPath} of roots){for(const element of root.querySelectorAll('__CONTROL_SELECTOR__')){if(controlElements.length>=LIMIT){truncated=true;break}if(element.getClientRects().length===0&&!(element.tagName==='INPUT'&&element.type==='file'))continue;if(!controlElements.some(item=>item.element===element))controlElements.push({element,framePath,shadowPath})}}
-const forms=formElements.map((form,index)=>{const scope=roots.find(item=>item.root===form.getRootNode())||{framePath:[],shadowPath:[]};return{key:formKeys.get(form),accessibleName:text(form.getAttribute('aria-label'))||text(resolveRefs(form,'aria-labelledby').join(' '))||text(form.getAttribute('name')),description:text(resolveRefs(form,'aria-describedby').join(' '))||text(form.getAttribute('aria-description')),framePath:scope.framePath,shadowPath:scope.shadowPath}});
+ const forms=STRUCTURE_ONLY?[]:formElements.map(form=>{const scope=roots.find(item=>item.root===form.getRootNode())||{framePath:[],shadowPath:[]};return{key:formKeys.get(form),accessibleName:text(form.getAttribute('aria-label'))||text(resolveRefs(form,'aria-labelledby').join(' '))||text(form.getAttribute('name')),description:text(resolveRefs(form,'aria-describedby').join(' '))||text(form.getAttribute('aria-description')),framePath:scope.framePath,shadowPath:scope.shadowPath}});
 const groups=groupElements.map(group=>({key:groupKeys.get(group),formKey:formKeys.get(group.closest('form')),label:text(group.querySelector(':scope > legend')?.textContent),description:text(resolveRefs(group,'aria-describedby').join(' '))||text(group.getAttribute('aria-description'))})).filter(group=>group.formKey);
 const readControl=({element,framePath,shadowPath},index)=>{
-  if(element.options?.length>512)truncated=true;
+   if(!STRUCTURE_ONLY&&element.options?.length>512)truncated=true;
   return rawControl(element,framePath,shadowPath,index,formKeys,groupKeys);
 };
 if(!STAMP_CONTROLS){
@@ -1113,7 +1281,7 @@ const controls=controlElements.map((control,index)=>{
   return{...readControl(control,index),stamp};
 });
 if(firstReservedStamp===null&&docEl&&docEl.getAttribute(nextKey)!==String(next))docEl.setAttribute(nextKey,String(next));
-return{forms,groups,controls,truncated};})())"#;
+ return STRUCTURE_ONLY?{formKeys:[...formKeys.values()],controls}:{forms,groups,controls,truncated};})())"#;
 
 const _LEGACY_FORM_SNAPSHOT_SCRIPT: &str = r#"JSON.stringify((()=>{
 const clip=(v,n)=>{let s=String(v??'').replace(/[\u0000-\u001f\u007f-\u009f]/gu,' ');const enc=new TextEncoder();let bytes=enc.encode(s).length;while(bytes>n&&s){s=s.slice(0,Math.max(0,Math.floor(s.length*n/bytes)));bytes=enc.encode(s).length}return s};

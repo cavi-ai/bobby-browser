@@ -3717,25 +3717,18 @@ pub(crate) struct ChromiumPreparedControl {
 impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
     type Prepared = ChromiumPreparedControl;
 
-    async fn read_snapshot(
+    async fn read_control_structure(
         &self,
         page_id: &PageId,
-        _after: bool,
-    ) -> Result<types::FormSnapshot, CommandError> {
+    ) -> Result<Vec<types::RevealedControl>, CommandError> {
         let page = self.page_handle(page_id).await?;
-        let value: serde_json::Value = page
-            .evaluate(crate::form_snapshot_expression(page_id))
+        let encoded: String = page
+            .evaluate(crate::form_structure_expression())
             .await
             .map_err(command_failed)?
             .into_value()
             .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
-        let encoded = value.as_str().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "form snapshot returned non-text JSON",
-            )
-        })?;
-        crate::decode_form_snapshot(page_id.clone(), encoded, 512)
+        crate::decode_form_structure(&encoded)
     }
 
     async fn resolve(
