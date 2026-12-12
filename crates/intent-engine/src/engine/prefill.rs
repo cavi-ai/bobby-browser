@@ -1,6 +1,43 @@
 use super::*;
 
+pub(super) struct PrefillField<'a> {
+    pub(super) plan: &'a CompleteFormFieldPlan,
+    pub(super) scoped_key: Option<String>,
+}
+
+impl PrefillField<'_> {
+    fn key(&self) -> &str {
+        self.scoped_key.as_deref().unwrap_or(&self.plan.purpose)
+    }
+}
+
+pub(super) fn form_fields(fields: &[CompleteFormFieldPlan]) -> Vec<PrefillField<'_>> {
+    let purposes: Vec<_> = fields
+        .iter()
+        .map(|field| field.purpose.trim().to_lowercase())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let repeated: BTreeSet<_> = purposes
+        .iter()
+        .filter(|purpose| !seen.insert(*purpose))
+        .collect();
+    let scope = (!repeated.is_empty()).then(types::CommandId::new);
+    fields
+        .iter()
+        .zip(&purposes)
+        .enumerate()
+        .map(|(index, (plan, purpose))| PrefillField {
+            plan,
+            scoped_key: scope
+                .as_ref()
+                .filter(|_| repeated.contains(purpose))
+                .map(|scope| format!("complete-form:{}:{index}", scope.0)),
+        })
+        .collect()
+}
+
 struct PrefillRequest {
+    key: String,
     purpose: String,
     stuck: StuckKind,
     context: Option<crate::VisionPromptContext>,
@@ -37,7 +74,7 @@ pub(super) async fn proactive_prefill(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
     vision: &VisionContext,
-    fields: &[CompleteFormFieldPlan],
+    fields: &[PrefillField<'_>],
     prefill_deadline: Option<tokio::time::Instant>,
 ) {
     let (Some(proposals), Some(assist)) = (&vision.proposals, &vision.assist) else {
@@ -71,13 +108,10 @@ pub(super) async fn proactive_prefill(
         if retained.len() == MAX_CACHED_PROPOSALS {
             break;
         }
-        let key = field.purpose.trim().to_lowercase();
-        if retained_keys.contains(&key) {
-            continue;
-        }
-        if let Some(proposal) = proposals.proposal_for(page_id, &field.purpose) {
+        let key = field.key().trim().to_lowercase();
+        if let Some(proposal) = proposals.proposal_for(page_id, field.key()) {
             retained_keys.insert(key);
-            retained.push((field.purpose.clone(), proposal));
+            retained.push((field.key().to_owned(), proposal));
         }
     }
 
@@ -114,7 +148,7 @@ async fn collect_prefill_batch(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
     vision: &VisionContext,
-    fields: &[CompleteFormFieldPlan],
+    fields: &[PrefillField<'_>],
     retained_keys: &BTreeSet<String>,
     batch: &mut Vec<(String, crate::CachedProposal)>,
 ) {
@@ -123,7 +157,8 @@ async fn collect_prefill_batch(
     };
 
     let mut requests = Vec::new();
-    for field in fields {
+    for entry in fields {
+        let field = entry.plan;
         if requests.len() == MAX_CACHED_PROPOSALS - retained_keys.len() {
             break;
         }
@@ -132,13 +167,14 @@ async fn collect_prefill_batch(
             // control is clicked in `execute_complete_form`.
             continue;
         }
-        if retained_keys.contains(&field.purpose.trim().to_lowercase()) {
+        if retained_keys.contains(&entry.key().trim().to_lowercase()) {
             continue;
         }
         // A remembered label answers this field when it executes.
-        if remembered_label(vision, Some(&field.purpose))
-            .await
-            .is_some()
+        if entry.scoped_key.is_none()
+            && remembered_label(vision, Some(&field.purpose))
+                .await
+                .is_some()
         {
             continue;
         }
@@ -175,6 +211,7 @@ async fn collect_prefill_batch(
         let mut context = vision.prompt_context.clone().unwrap_or_default();
         context.candidates = prompt_candidates;
         requests.push(PrefillRequest {
+            key: entry.key().to_owned(),
             purpose: field.purpose.clone(),
             stuck,
             context: Some(context),
@@ -299,7 +336,7 @@ async fn collect_prefill_batch(
                     None,
                 );
                 Some((
-                    request.purpose,
+                    request.key,
                     crate::CachedProposal {
                         action: crate::CachedProposalAction::TypeIntoCandidate {
                             candidates: context.candidates.clone(),
