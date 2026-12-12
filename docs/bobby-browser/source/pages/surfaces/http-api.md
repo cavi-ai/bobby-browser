@@ -88,7 +88,7 @@ Failures return `{"error": {...}}` with `code`, `message`, `correlationId` and r
 
 `browserCommandFailed` means the browser failed a page read such as a form snapshot; `retryable: true` means the same request can succeed when resent.
 
-`engineUnreachable` means the browser engine did not answer. Run `bobby doctor`, fix the engine it names, and resend the same request.
+`engineUnreachable` means the browser engine did not answer. Run `bobby doctor` and resolve the reported issue before retrying session creation. If reconciliation is required, verify the outcome before taking any further action.
 
 A command outcome maps to 200, 403, 409, 429 or 503 by its `status`. The SDKs check the status against the body.
 

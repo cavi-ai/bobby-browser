@@ -9002,6 +9002,7 @@ pub async fn a_collect_links_workflow_reads_every_page(rig: &Rig) {
         .await;
     assert_eq!(collected["status"], "completed", "{collected}");
     assert_eq!(collected["pages"], 2, "{collected}");
+    assert_eq!(collected["pageDerived"], true);
     let links = collected["links"]
         .as_array()
         .map(|links| {
@@ -9150,6 +9151,101 @@ pub async fn a_workflow_file_fills_a_form_from_its_inputs(rig: &Rig, dir: &std::
     live.close().await;
 }
 
+/// The server accepts the submission, then holds the reply past the command
+/// deadline. An allowed error must not permit a second write or the next step.
+pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &std::path::Path) {
+    let site = FixtureSite::spawn(vec![
+        (
+            "/form",
+            Route::Html(page(
+                "Form",
+                r#"<form><button>Send</button></form>
+            <script>document.querySelector('form').onsubmit = event => {
+                event.preventDefault();
+                const request = new XMLHttpRequest();
+                request.open('POST', '/sent', false);
+                request.send('contact');
+            };</script>"#,
+            )),
+        ),
+        (
+            "/sent",
+            Route::Delayed {
+                delay: std::time::Duration::from_secs(70),
+                content_type: "text/plain",
+                body: "Saved".to_owned(),
+            },
+        ),
+        ("/after", Route::Html(page("After", "Done"))),
+    ])
+    .await;
+    write_workflow(
+        dir,
+        "send",
+        json!({"name":"send","inputs":{"button":{"type":"string"}},
+        "steps":[{"id":"submit","tool":"intent_submit_and_verify",
+          "args":{"purpose":"send the form","hints":{"role":"button","accessibleName":{"$input":"button"}}},
+          "continueOn":["deadlineExceeded","browserCommandFailed"]}]}),
+    );
+    write_workflow(
+        dir,
+        "batch",
+        json!({"name":"batch","inputs":{"buttons":{"type":"array"}},
+        "steps":[{"id":"each","workflow":"send","forEach":{"$input":"buttons"},
+            "args":{"button":{"$item":""}},
+            "continueOn":["targetNotFound","deadlineExceeded","browserCommandFailed"]},
+          {"id":"after","tool":"navigate","args":{"url":site.url("/after")}}]}),
+    );
+    let live = Live::open(rig, &site.url("/form")).await;
+    let result = live
+        .call(
+            "workflow_run",
+            json!({"workflow":"batch","inputs":{"buttons":["Missing","Send","Send"]}}),
+        )
+        .await;
+    assert_eq!(site.hits("/sent"), 1, "{result}");
+    assert_eq!(site.bodies("/sent"), [b"contact".to_vec()]);
+    assert_eq!(site.hits("/after"), 0, "{result}");
+    assert_eq!(result["status"], "needsReconciliation", "{result}");
+    assert_eq!(result["stoppedAt"], "each");
+    assert_eq!(result["stoppedItem"], 1);
+    let items = result["steps"][0]["result"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["error"]["code"], "targetNotFound");
+    assert_eq!(items[1]["status"], "needsReconciliation");
+    assert!(
+        matches!(
+            items[1]["error"]["code"].as_str(),
+            Some("browserCommandFailed" | "deadlineExceeded")
+        ),
+        "{result}"
+    );
+    let refused = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"batch",
+                "runId":result["runId"],"from":"each","inputs":{"buttons":["Missing","Send","Send"]}
+            }}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "workflowRun",
+        "{refused}"
+    );
+    assert_eq!(site.hits("/sent"), 1);
+    assert!(result["commandId"].is_string());
+    assert_eq!(
+        items[1]["steps"][0]["result"]["commandId"],
+        result["commandId"]
+    );
+    assert!(result["error"]["repair"]["action"]
+        .as_str()
+        .unwrap()
+        .starts_with("Do not retry"));
+    live.close().await;
+}
+
 /// A rerun with `runId` and `from` starts at the named step: the steps
 /// before it keep their recorded results for refs and outputs and do not run
 /// again, so the form is neither reopened nor sent twice.
@@ -9186,6 +9282,23 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
     assert_eq!(site.hits("/sent"), 1);
 
     inputs["nextLink"] = json!("Done");
+    let mut changed = inputs.clone();
+    changed["formUrl"] = json!(site.url("/start"));
+    let rejected = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"contact",
+                "runId":failed["runId"],"from":"reply","inputs":changed
+            }}),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["reason"], "workflowRun",
+        "{rejected}"
+    );
+    assert_eq!(site.hits("/done/7"), 0, "rejected rerun followed the reply");
+    assert_eq!(site.hits("/sent"), 1, "rejected rerun resent the form");
     let resumed = live
         .call(
             "workflow_run",
@@ -9194,6 +9307,8 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
         .await;
     assert_eq!(resumed["status"], "completed", "{resumed}");
     assert_eq!(resumed["runId"], failed["runId"], "{resumed}");
+    assert_eq!(resumed["workflowId"], failed["workflowId"]);
+    assert_eq!(resumed["pageDerived"], true);
     assert_eq!(
         step_ids(&resumed),
         ["open", "help", "fill", "send", "reply"],
@@ -9281,6 +9396,8 @@ pub async fn a_for_each_step_runs_a_workflow_per_item(rig: &Rig, dir: &std::path
         .as_array()
         .unwrap_or_else(|| panic!("forEach result is an array: {read}"));
     assert_eq!(each.len(), 3, "{read}");
+    assert_eq!(read["pageDerived"], true);
+    assert_eq!(each[0]["pageDerived"], true);
     for (item, path) in [(0, "/apply/1"), (1, "/apply/2")] {
         assert_eq!(each[item]["status"], "completed", "{read}");
         assert!(

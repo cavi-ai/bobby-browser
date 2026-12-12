@@ -29,6 +29,23 @@ pub(super) async fn decide(
     Ok(Decision { census, resolution })
 }
 
+// A model index identifies a slot in a ranked window, never a DOM ordinal.
+// Check at most the bounded shortlist against the full original census,
+// including hidden and disabled siblings, with the resolver's name rules.
+fn unique_follow_control(candidate: &Candidate, census: &[Candidate]) -> bool {
+    let target = TargetSpec {
+        role: candidate.role.clone(),
+        accessible_name: candidate.name.clone(),
+        ..TargetSpec::default()
+    };
+    let policy = ResolutionPolicy {
+        require_visible: false,
+        ..ResolutionPolicy::default()
+    };
+    dom_engine::rank_candidates(&target, census, &policy)
+        .is_ok_and(|matches| matches.len() == 1 && std::ptr::eq(matches[0].0, candidate))
+}
+
 pub(super) fn decide_candidates(
     target: &TargetSpec,
     census: &[Candidate],
@@ -311,6 +328,29 @@ pub(super) async fn locate(
             }
             let candidates = if request.intent_kind == "locate" || action.is_some() {
                 near_miss_evidence(page_id, browser, &request, &census, action).await
+            } else if request.intent_kind == "follow"
+                && vision.session_ok
+                && vision.capability_ok
+                && vision.assist.is_some()
+                && !vision.defer_escalation
+                && request.target.ordinal.is_none()
+                && request.target.frame_path.is_empty()
+                && request.target.shadow_path.is_empty()
+            {
+                // Give assisted navigation a bounded window from the existing
+                // census. Candidate clicks re-resolve by role and name at the
+                // top level, so nested controls cannot be represented here.
+                ranked_window_for(&census, request.purpose, |candidate| {
+                    candidate.frame_path.is_empty()
+                        && candidate.state.attached
+                        && candidate.state.visible
+                        && candidate.state.enabled
+                        && matches!(candidate.role.as_deref(), Some("button" | "link"))
+                })
+                .into_iter()
+                .filter(|(candidate, _)| unique_follow_control(candidate, &census))
+                .map(|(_, row)| row)
+                .collect()
             } else {
                 Vec::new()
             };

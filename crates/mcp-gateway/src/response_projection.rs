@@ -2,6 +2,77 @@
 
 use serde_json::{json, Value};
 
+pub(crate) fn apply_text(response: &mut Value, mode: Option<bool>) {
+    match mode {
+        Some(true) => prepend_compact_text(response),
+        Some(false) => prepend_json_text(response),
+        None => {}
+    }
+}
+
+/// Measure the actual serialization (including escaped legacy text) without
+/// allocating another frame, stopping at the first byte beyond the limit.
+pub(crate) fn exceeds(value: &Value, budget: usize) -> bool {
+    !write_limited(value, budget, std::io::sink())
+}
+
+pub(crate) fn limited_json(value: &Value, budget: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    write_limited(value, budget, &mut bytes)
+        .then(|| String::from_utf8(bytes).expect("serialized JSON"))
+}
+
+fn write_limited(value: &Value, budget: usize, out: impl std::io::Write) -> bool {
+    struct Remaining<W>(usize, W);
+    impl<W: std::io::Write> std::io::Write for Remaining<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            self.1.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Remaining(budget, out), value).is_ok()
+}
+
+pub(crate) fn limit_workflow(response: &mut Value, details: Option<String>, mode: Option<bool>) {
+    let result = &mut response["result"];
+    result["content"] = json!([]);
+    let value = &mut result["structuredContent"];
+    value["steps"] = json!([]);
+    value["truncated"] = json!(true);
+    if let Some(uri) = details {
+        value["detailsUri"] = json!(uri);
+    } else {
+        value["detailsUnavailable"] = json!(true);
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("evidence");
+        for key in ["links", "outputs"] {
+            if fields
+                .get(key)
+                .is_some_and(|value| exceeds(value, 32 * 1024))
+            {
+                fields.remove(key);
+            }
+        }
+        if let Some(error) = fields.get_mut("error").and_then(Value::as_object_mut) {
+            error.retain(|key, value| {
+                matches!(
+                    key.as_str(),
+                    "code" | "message" | "repair" | "retryable" | "reconciliationRequired"
+                ) && !exceeds(value, 16 * 1024)
+            });
+        }
+    }
+    apply_text(response, mode);
+}
+
 pub(crate) fn compact_tool_response(response: &mut Value) {
     if let Some(outcome) = response.pointer_mut("/result/structuredContent") {
         compact_outcome(outcome, false);
@@ -145,6 +216,28 @@ mod tests {
             "content":[{"type":"resource_link","uri":"artifact://proof"}],
             "structuredContent":outcome,"isError":false
         }})
+    }
+
+    #[test]
+    fn large_reconciliation_receipts_keep_the_action_and_loop_location() {
+        let mut call = response(json!({
+            "workflow":"batch","runId":"run","workflowId":"workflow","pageDerived":true,
+            "status":"needsReconciliation","stoppedAt":"send","stoppedItem":1,"commandId":"command",
+            "steps":[],"outputs":{"body":"x".repeat(40 * 1024)},
+            "error":{"code":"deadlineExceeded","repair":crate::repair::reconciliation_repair()}
+        }));
+        call["result"]["isError"] = json!(true);
+        limit_workflow(&mut call, None, Some(false));
+        let summary = &call["result"]["structuredContent"];
+        assert_eq!(summary["stoppedItem"], 1);
+        assert_eq!(summary["commandId"], "command");
+        assert_eq!(
+            summary["error"]["repair"],
+            crate::repair::reconciliation_repair()
+        );
+        assert_eq!(summary["detailsUnavailable"], true);
+        assert!(summary.get("outputs").is_none());
+        assert!(!exceeds(&call, 4096));
     }
 
     fn completed() -> Value {

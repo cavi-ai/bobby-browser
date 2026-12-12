@@ -230,7 +230,7 @@ impl SessionManager {
                         // detail cross to an external agent. Preserve the concrete
                         // factory/companion/lease error body after the prefix.
                         RuntimeError::EngineUnreachable(format!(
-                            "browser launch failed: {}; run `bobby doctor` -- check Firefox BiDi endpoint readiness and companion bind (configured may be ephemeral 127.0.0.1:0; install default is 127.0.0.1:9876)",
+                            "browser launch failed: {}",
                             error.message
                         ))
                     } else {

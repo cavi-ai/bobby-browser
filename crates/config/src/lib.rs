@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 pub use vision::{
     NodeConfig, NodeKind, VisionAcpProfile, VisionAuthKind, VisionBackendKind,
-    VisionBackendSelection, VisionConfig, VisionDirectProfile, VisionProviderConfig,
-    VisionTextTierConfig,
+    VisionBackendSelection, VisionConfig, VisionCorpusMode, VisionDirectProfile,
+    VisionProviderConfig, VisionTextTierConfig,
 };
 pub use vision_write::{
     ensure_loopback_vision_defaults, set_success_screenshots, set_vision_install_state,
@@ -271,6 +271,17 @@ const fn default_context_ttl_days() -> u32 {
 
 #[cfg(test)]
 mod context_limit_tests {
+    #[test]
+    fn corpus_mode_requires_an_explicit_directory_and_a_known_schema() {
+        use super::{VisionConfig, VisionCorpusMode};
+        let legacy: VisionConfig = toml::from_str("corpus_dir = 'local'").unwrap();
+        assert_eq!(legacy.corpus_mode, VisionCorpusMode::Masked);
+        let structural: VisionConfig = toml::from_str("corpus_mode = 'structural'").unwrap();
+        assert_eq!(structural.corpus_mode, VisionCorpusMode::Structural);
+        assert!(structural.corpus_dir.is_none());
+        assert!(toml::from_str::<VisionConfig>("corpus_mode = 'raw'").is_err());
+    }
+
     #[test]
     fn invalid_context_limits_are_rejected_before_runtime_start() {
         for field in [

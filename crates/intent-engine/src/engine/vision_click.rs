@@ -54,6 +54,7 @@ pub(super) enum PlacedClick {
     Click {
         x: f64,
         y: f64,
+        resolved: Option<(String, String)>,
     },
     /// Scaled action that is not a point click.
     Other(VisionAction),
@@ -91,10 +92,27 @@ pub(super) async fn scale_action(
 
 /// A click on no control snaps to the only control within a few pixels and is
 /// declined when several are; lookup errors leave the click unchanged.
-async fn ground_click(page_id: &PageId, browser: &dyn IntentBrowser, x: f64, y: f64) -> Grounded {
+async fn ground_click(
+    page_id: &PageId,
+    browser: &dyn IntentBrowser,
+    x: f64,
+    y: f64,
+) -> PlacedClick {
+    let unchanged = PlacedClick::Click {
+        x,
+        y,
+        resolved: None,
+    };
     match browser.element_at_point(page_id, x, y).await {
-        Ok(hit) if !hit.as_ref().is_some_and(|(role, _)| is_page_control(role)) => {}
-        _ => return Grounded::Unchanged,
+        Ok(hit) if is_page_control_hit(&hit) => {
+            return PlacedClick::Click {
+                x,
+                y,
+                resolved: hit,
+            }
+        }
+        Ok(_) => {}
+        Err(_) => return unchanged,
     }
     let mut found: Vec<((String, String), (f64, f64))> = Vec::new();
     for radius in GROUNDING_RADII {
@@ -102,7 +120,7 @@ async fn ground_click(page_id: &PageId, browser: &dyn IntentBrowser, x: f64, y: 
             let (px, py) = (x + dx * radius, y + dy * radius);
             let hit = match browser.element_at_point(page_id, px, py).await {
                 Ok(hit) => hit,
-                Err(_) => return Grounded::Unchanged,
+                Err(_) => return unchanged,
             };
             if let (true, Some(pair)) = (is_page_control_hit(&hit), hit) {
                 if !found.iter().any(|(seen, _)| *seen == pair) {
@@ -111,21 +129,20 @@ async fn ground_click(page_id: &PageId, browser: &dyn IntentBrowser, x: f64, y: 
             }
         }
     }
-    match found.as_slice() {
-        [] => Grounded::Unchanged,
-        [(_, (x, y))] => Grounded::Snapped { x: *x, y: *y },
-        _ => Grounded::Ambiguous,
+    let mut hits = found.into_iter();
+    match (hits.next(), hits.next()) {
+        (None, _) => unchanged,
+        (Some((hit, (x, y))), None) => PlacedClick::Click {
+            x,
+            y,
+            resolved: Some(hit),
+        },
+        _ => PlacedClick::Ambiguous,
     }
 }
 
 fn is_page_control_hit(hit: &Option<(String, String)>) -> bool {
     hit.as_ref().is_some_and(|(role, _)| is_page_control(role))
-}
-
-enum Grounded {
-    Unchanged,
-    Snapped { x: f64, y: f64 },
-    Ambiguous,
 }
 
 pub(super) async fn place_click(
@@ -140,14 +157,18 @@ pub(super) async fn place_click(
         return PlacedClick::Other(scaled);
     };
     match policy {
-        PlacePolicy::Snap => match ground_click(page_id, browser, x, y).await {
-            Grounded::Unchanged => PlacedClick::Click { x, y },
-            Grounded::Snapped { x, y } => PlacedClick::Click { x, y },
-            Grounded::Ambiguous => PlacedClick::Ambiguous,
-        },
+        PlacePolicy::Snap => ground_click(page_id, browser, x, y).await,
         PlacePolicy::ClearOfPageControls => match browser.element_at_point(page_id, x, y).await {
-            Ok(None) => PlacedClick::Click { x, y },
-            Ok(Some((role, _))) if !is_page_control(&role) => PlacedClick::Click { x, y },
+            Ok(None) => PlacedClick::Click {
+                x,
+                y,
+                resolved: None,
+            },
+            Ok(Some((role, _))) if !is_page_control(&role) => PlacedClick::Click {
+                x,
+                y,
+                resolved: None,
+            },
             Ok(Some((role, _))) => PlacedClick::OnPageControl { role },
             Err(error) => PlacedClick::Unchecked {
                 message: format!(

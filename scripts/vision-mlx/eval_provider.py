@@ -58,7 +58,7 @@ def request_for(example: dict) -> ProposeRequest:
         purpose=example["purpose"],
         intent_kind=example["intent_kind"],
         stuck=example["stuck"],
-        screenshot_b64=example.get("image_b64") or example["imageB64"],
+        screenshot_b64=example.get("image_b64") or example.get("imageB64", ""),
         context=VisionContext(
             url=example.get("context_url"),
             candidates=[
@@ -133,14 +133,23 @@ def model_of(source) -> str | None:
 
 def evaluate(provider, examples: list, limit: int | None = None) -> tuple[dict, list]:
     """Window-pick suite over corpus examples."""
-    examples = supervised_examples(examples, "v1")
+    excluded = {}
+    examples = supervised_examples(examples, "v1", excluded)
     if limit:
         examples = examples[:limit]
     print(f"Evaluating {provider.name} on {len(examples)} windows...")
 
+    def propose(example):
+        request = request_for(example)
+        if hasattr(provider, "propose_with_index"):
+            response, parsed = provider.propose_with_index(request)
+            return response.to_dict(), parsed is None
+        return provider.propose(request).to_dict(), False
+
     rows = []
     for i, example in enumerate(examples):
-        response, error, elapsed = timed(lambda: provider.propose(request_for(example)).to_dict())
+        result, error, elapsed = timed(lambda: propose(example))
+        response, invalid = result if result is not None else (None, True)
         n_candidates = len(example.get("context_candidates") or [])
         rows.append({
             "example_idx": i,
@@ -150,15 +159,17 @@ def evaluate(provider, examples: list, limit: int | None = None) -> tuple[dict, 
             "target_index": example.get("target_index"),
             "response": response,
             "pick": runtime_pick(response, n_candidates),
+            "invalid": invalid,
             "error": error,
             "elapsed": elapsed,
         })
 
     picks = [
-        {"prediction": None if r["pick"] is None else {"action": {"index": r["pick"]}}}
+        {"prediction": None if r["pick"] is None or r["invalid"] else {"action": {"index": r["pick"]}}}
         for r in rows
     ]
     window = v1_metrics(picks, examples)
+    window["excluded"] = excluded
     window["point_answers"] = sum(1 for r in rows if r["pick"] is None)
     window["errors"] = sum(1 for r in rows if r["error"] is not None)
     results = {
@@ -166,7 +177,7 @@ def evaluate(provider, examples: list, limit: int | None = None) -> tuple[dict, 
         "model": model_of(provider),
         "confidence_floor": VISION_CONFIDENCE_FLOOR,
         "window": window,
-        "calibration": calibration_metrics(
+        "calibration": None if provider.name == "v1" else calibration_metrics(
             [{"prediction": r["response"]} for r in rows], examples
         ),
         "latency": latency([r["elapsed"] for r in rows]),

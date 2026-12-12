@@ -1,9 +1,11 @@
+mod corpus_event;
 mod enter_code;
 mod locate;
 mod page_change;
 mod prefill;
 pub mod submit_settlement;
 mod vision_click;
+use corpus_event::{capture_sanitized_corpus_screenshot, CorpusEvent, DecisionOutcome};
 use locate::{locate, LocateMode, LocateRequest, LocatedTarget};
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -826,13 +828,25 @@ fn ranked_near_miss_window<'a>(
     action: Option<&ControlAction>,
     purpose: Option<&str>,
 ) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
+    ranked_window_for(candidates, purpose, |candidate| {
+        action.is_none_or(|action| compatible(action, candidate))
+    })
+}
+
+// Apply the consumer's eligibility rules before ranking. Otherwise a run of
+// unrelated controls can crowd every actionable choice out of the window.
+fn ranked_window_for<'a>(
+    candidates: &'a [Candidate],
+    purpose: Option<&str>,
+    eligible: impl Fn(&Candidate) -> bool,
+) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
     let tokens = near_miss_tokens(purpose);
     let mut scored = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| {
             vision_window_eligible(candidate.role.as_deref(), candidate.name.as_deref())
-                && action.is_none_or(|action| compatible(action, candidate))
+                && eligible(candidate)
         })
         .map(|(index, candidate)| {
             let haystack = format!(
@@ -1052,7 +1066,7 @@ async fn rank_candidates_from_context(
             )),
         );
     };
-    let Some(site) = store.site(&site_key).await else {
+    let Some(site) = store.site_snapshot(&site_key).await else {
         return (
             candidates,
             Some(ContextCandidateRankingResult::without_source(
@@ -1852,7 +1866,7 @@ async fn press_password_manager_prompt(
     )
     .await
     {
-        vision_click::PlacedClick::Click { x, y } => {
+        vision_click::PlacedClick::Click { x, y, .. } => {
             return match browser.click_xy(page_id, x, y).await {
                 Ok(mut clicked) => {
                     evidence.append(&mut clicked);
@@ -3858,11 +3872,14 @@ async fn escalate_extract_field_with_vision(
         })
         .collect();
 
-    let corpus_screenshot_png = if vision.corpus.is_some() || assist.collects_training_data() {
-        capture_sanitized_corpus_screenshot(browser, page_id).await
-    } else {
-        None
-    };
+    let (event, corpus_screenshot_png) = CorpusEvent::prepare(
+        vision.corpus.as_ref(),
+        browser,
+        page_id,
+        assist.collects_training_data(),
+        context.as_ref(),
+    )
+    .await;
     let propose_started = std::time::Instant::now();
     let metric_context = assist.operational_metrics();
     let proposal = match assist
@@ -3870,7 +3887,7 @@ async fn escalate_extract_field_with_vision(
             purpose: field.purpose.clone(),
             intent_kind: "extract".to_owned(),
             screenshot_png: Some(png),
-            corpus_screenshot_png: corpus_screenshot_png.clone(),
+            corpus_screenshot_png,
             stuck,
             context,
         })
@@ -3925,57 +3942,19 @@ async fn escalate_extract_field_with_vision(
         }),
     );
 
-    if let (Some(corpus), Some(screenshot_png)) = (&vision.corpus, corpus_screenshot_png) {
-        let context_candidates = prompt_window
-            .iter()
-            .map(|candidate| crate::CorpusCandidate {
-                role: candidate.role.clone().expect("filtered role"),
-                name: candidate.name.clone().expect("filtered name"),
-            })
-            .collect::<Vec<_>>();
-        if !context_candidates.is_empty() {
-            let target_index = match proposal.action {
-                VisionAction::ExtractFromCandidate { index } if value.is_some() => {
-                    usize::try_from(index)
-                        .ok()
-                        .filter(|index| *index < context_candidates.len())
-                }
-                _ => None,
-            };
-            corpus.record(&crate::CorpusRecord {
-                image_b64: base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    screenshot_png,
-                ),
-                purpose: field.purpose.clone(),
-                intent_kind: "extract".into(),
-                stuck: stuck_label(stuck).into(),
-                context_url: vision
-                    .prompt_context
-                    .as_ref()
-                    .and_then(|context| context.url.clone()),
-                context_candidates,
-                target_index,
-                resolved_element: None,
-                model_response: crate::corpus::CorpusModelResponse {
-                    confidence: proposal.confidence,
-                    action: crate::corpus::raw_action(&proposal.action, target_index),
-                },
-                success: value.is_some(),
-                journey: "production".into(),
-                step: "extract".into(),
-                outcome_stage: if value.is_some() {
-                    "visionFallback"
-                } else {
-                    "visionActFailed"
-                }
-                .into(),
-                error_message: value
-                    .is_none()
-                    .then(|| "candidate extraction failed".into()),
-            });
-        }
-    }
+    event
+        .record(
+            &field.purpose,
+            "extract",
+            stuck,
+            &proposal,
+            if value.is_some() {
+                DecisionOutcome::Completed(None)
+            } else {
+                DecisionOutcome::Failed
+            },
+        )
+        .await;
 
     let mut evidence = screenshot_evidence;
     evidence.push(Evidence::Extraction {
@@ -4344,7 +4323,17 @@ async fn execute_solve_challenge(
                 );
                 let action =
                     vision_click::scale_action(page_id, browser, frame_width, action).await;
-                match execute_vision_action(page_id, browser, &action, &[], &[], None).await {
+                match execute_vision_action(
+                    page_id,
+                    browser,
+                    "solveChallenge",
+                    &action,
+                    &[],
+                    &[],
+                    None,
+                )
+                .await
+                {
                     Ok(mut step_evidence) => {
                         act_evidence.append(&mut step_evidence);
                     }
@@ -4733,6 +4722,7 @@ async fn stuck_outcome_with_prior_evidence(
             match execute_vision_action(
                 page_id,
                 browser,
+                intent_kind,
                 &action,
                 &prompt_candidates,
                 &[],
@@ -4804,6 +4794,7 @@ async fn stuck_outcome_with_prior_evidence(
             match execute_vision_action(
                 page_id,
                 browser,
+                intent_kind,
                 &action,
                 &candidates,
                 &[],
@@ -4858,10 +4849,10 @@ async fn remembered_label(
     let store = vision.context_store.as_ref()?;
     let url = vision.prompt_context.as_ref()?.url.as_deref()?;
     let key = context_store::label_key(purpose?)?;
-    let mut site = store.site(&context_store::site_key(url)?).await?;
-    let mut page = site.pages.remove(&context_store::page_pattern(url)?)?;
-    let label = page.labels.remove(&key)?;
-    (label.trusted() && label.ordinal.unwrap_or(0) == 0).then_some(label)
+    let site = store.site_snapshot(&context_store::site_key(url)?).await?;
+    let page = site.pages.get(&context_store::page_pattern(url)?)?;
+    let label = page.labels.get(&key)?;
+    (label.trusted() && label.ordinal.unwrap_or(0) == 0).then(|| label.clone())
 }
 
 fn cached_candidate_evidence(
@@ -5165,31 +5156,14 @@ async fn escalate_with_vision(
     } else {
         (None, Vec::new())
     };
-    // Corpus capture: snapshot the exact prompt inputs before they move into
-    // the request, so the record shows what the model actually saw.
-    let corpus_screenshot_png = if corpus.is_some() || assist.collects_training_data() {
-        capture_sanitized_corpus_screenshot(browser, page_id).await
-    } else {
-        None
-    };
-    let corpus_inputs = corpus_screenshot_png.as_ref().map(|image| {
-        (
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image),
-            context.as_ref().and_then(|c| c.url.clone()),
-            context
-                .as_ref()
-                .map(|c| {
-                    c.candidates
-                        .iter()
-                        .map(|p| crate::CorpusCandidate {
-                            role: p.role.clone(),
-                            name: p.name.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
-    });
+    let (event, corpus_screenshot_png) = CorpusEvent::prepare(
+        corpus.as_ref(),
+        browser,
+        page_id,
+        assist.collects_training_data(),
+        context.as_ref(),
+    )
+    .await;
     let frame_width = frame_width(png.as_deref());
     let propose_started = std::time::Instant::now();
     let metric_context = assist.operational_metrics();
@@ -5249,21 +5223,15 @@ async fn escalate_with_vision(
             confidence = proposal.confidence,
             "vision.rejection_floor"
         );
-        record_escalation(
-            &corpus,
-            corpus_inputs.as_ref(),
-            &purpose,
-            intent_kind,
-            kind,
-            &proposal,
-            false,
-            "visionRejectionFloor",
-            Some(format!(
-                "proposal confidence {:.2} below floor {VISION_CONFIDENCE_FLOOR}",
-                proposal.confidence
-            )),
-            None,
-        );
+        event
+            .record(
+                purpose.as_deref().unwrap_or_default(),
+                intent_kind,
+                kind,
+                &proposal,
+                DecisionOutcome::Rejected,
+            )
+            .await;
         let mut evidence = base_evidence;
         evidence.append(&mut screenshot_evidence);
         evidence.push(intent_evidence(execution_record_with_path(
@@ -5299,6 +5267,7 @@ async fn escalate_with_vision(
     // The model indexes into the exact list the prompt carried; resolve
     // against that same view.
     let mut action = proposal.action.clone();
+    let mut resolved = None;
     match vision_click::place_click(
         page_id,
         browser,
@@ -5308,7 +5277,15 @@ async fn escalate_with_vision(
     )
     .await
     {
-        vision_click::PlacedClick::Click { x, y } => action = VisionAction::Click { x, y },
+        vision_click::PlacedClick::Click {
+            x,
+            y,
+            resolved: hit,
+        } => {
+            action = VisionAction::Click { x, y };
+            // Activation may navigate or replace the control immediately.
+            resolved = hit;
+        }
         vision_click::PlacedClick::Other(scaled) => action = scaled,
         vision_click::PlacedClick::Ambiguous => {
             let message = "vision pointed between controls".to_string();
@@ -5320,18 +5297,15 @@ async fn escalate_with_vision(
                 VisionProposalOutcome::Rejected,
                 Some(VerificationMetricResult::OtherRejected),
             );
-            record_escalation(
-                &corpus,
-                corpus_inputs.as_ref(),
-                &purpose,
-                intent_kind,
-                kind,
-                &proposal,
-                false,
-                "visionPointAmbiguous",
-                Some(message.clone()),
-                None,
-            );
+            event
+                .record(
+                    purpose.as_deref().unwrap_or_default(),
+                    intent_kind,
+                    kind,
+                    &proposal,
+                    DecisionOutcome::Ambiguous,
+                )
+                .await;
             let mut evidence = base_evidence;
             evidence.append(&mut screenshot_evidence);
             evidence.push(intent_evidence(execution_record_with_path(
@@ -5363,6 +5337,7 @@ async fn escalate_with_vision(
     let mut act_evidence = match execute_vision_action(
         page_id,
         browser,
+        intent_kind,
         &action,
         &prompt_candidates,
         &screen,
@@ -5380,18 +5355,15 @@ async fn escalate_with_vision(
                 VisionProposalOutcome::Rejected,
                 Some(VerificationMetricResult::OtherRejected),
             );
-            record_escalation(
-                &corpus,
-                corpus_inputs.as_ref(),
-                &purpose,
-                intent_kind,
-                kind,
-                &proposal,
-                false,
-                "visionActFailed",
-                Some(format!("vision act failed: {}", error.message)),
-                None,
-            );
+            event
+                .record(
+                    purpose.as_deref().unwrap_or_default(),
+                    intent_kind,
+                    kind,
+                    &proposal,
+                    DecisionOutcome::Failed,
+                )
+                .await;
             let mut evidence = base_evidence;
             evidence.append(&mut screenshot_evidence);
             evidence.push(intent_evidence(execution_record_with_path(
@@ -5423,28 +5395,15 @@ async fn escalate_with_vision(
     evidence.append(&mut screenshot_evidence);
     evidence.append(&mut act_evidence);
     let artifact_ids = artifact_ids_from(&evidence);
-    // Ground the executed action back onto the candidate list before the
-    // record is written; only clicks resolve (point-based).
-    let resolved = match &action {
-        VisionAction::Click { x, y } => browser
-            .element_at_point(page_id, *x, *y)
-            .await
-            .ok()
-            .flatten(),
-        _ => None,
-    };
-    record_escalation(
-        &corpus,
-        corpus_inputs.as_ref(),
-        &purpose,
-        intent_kind,
-        kind,
-        &proposal,
-        true,
-        "visionFallback",
-        None,
-        resolved,
-    );
+    event
+        .record(
+            purpose.as_deref().unwrap_or_default(),
+            intent_kind,
+            kind,
+            &proposal,
+            DecisionOutcome::Completed(resolved),
+        )
+        .await;
     record_context_ranked_vision_metric(
         metric_context.as_ref(),
         context_ranked,
@@ -5515,23 +5474,6 @@ fn screen_window(
     kept
 }
 
-async fn capture_sanitized_corpus_screenshot(
-    browser: &dyn IntentBrowser,
-    page_id: &PageId,
-) -> Option<Vec<u8>> {
-    match browser.capture_sanitized_screenshot(page_id).await {
-        Ok(bytes) if !bytes.is_empty() => Some(bytes),
-        Ok(_) => {
-            tracing::warn!("vision.corpus_skipped_empty_sanitized_screenshot");
-            None
-        }
-        Err(error) => {
-            tracing::warn!(code = ?error.code, "vision.corpus_skipped_unsanitized_screenshot");
-            None
-        }
-    }
-}
-
 fn record_context_ranked_vision_metric(
     metric_context: Option<&(OperationalMetrics, ProviderMode)>,
     context_ranked: bool,
@@ -5578,82 +5520,6 @@ fn record_vision_metric(
     }
 }
 
-/// Write one corpus record for a terminal escalation branch. No-ops unless
-/// `[vision].corpus_dir` threaded a sink through the `VisionContext`.
-#[allow(clippy::too_many_arguments)]
-fn record_escalation(
-    corpus: &Option<crate::VisionCorpus>,
-    inputs: Option<&(String, Option<String>, Vec<crate::CorpusCandidate>)>,
-    purpose: &Option<String>,
-    intent_kind: &str,
-    kind: StuckKind,
-    proposal: &crate::VisionProposal,
-    success: bool,
-    stage: &'static str,
-    error_message: Option<String>,
-    resolved: Option<(String, String)>,
-) {
-    let (Some(corpus), Some((image_b64, context_url, candidates))) = (corpus, inputs) else {
-        return;
-    };
-    // An empty candidate window is not selection signal: the model was asked
-    // to pick from nothing, so any outcome — especially a floor rejection —
-    // says nothing about its judgment. Recording it would mislabel backend
-    // or gather failure as an ambiguous-negative and poison the corpus.
-    if candidates.is_empty() {
-        tracing::info!(
-            intent = intent_kind,
-            stage,
-            "vision.corpus_skipped_empty_candidates"
-        );
-        return;
-    }
-    let resolved_element = resolved.map(|(role, name)| crate::ResolvedElement { role, name });
-    let target_index = match proposal.action {
-        VisionAction::ClickCandidate { index }
-        | VisionAction::TypeIntoCandidate { index }
-        | VisionAction::ExtractFromCandidate { index }
-            if success =>
-        {
-            usize::try_from(index)
-                .ok()
-                .filter(|index| *index < candidates.len())
-        }
-        _ => resolved_element.as_ref().and_then(|element| {
-            crate::corpus::match_resolved(candidates, &(element.role.clone(), element.name.clone()))
-        }),
-    };
-    corpus.record(&crate::CorpusRecord {
-        image_b64: image_b64.clone(),
-        purpose: purpose.clone().unwrap_or_default(),
-        intent_kind: intent_kind.to_owned(),
-        stuck: stuck_label(kind).to_owned(),
-        context_url: context_url.clone(),
-        context_candidates: candidates.clone(),
-        target_index,
-        resolved_element,
-        model_response: crate::corpus::CorpusModelResponse {
-            confidence: proposal.confidence,
-            action: crate::corpus::raw_action(&proposal.action, target_index),
-        },
-        success,
-        journey: "production".into(),
-        step: intent_kind.to_owned(),
-        outcome_stage: stage.to_owned(),
-        error_message,
-    });
-}
-
-fn stuck_label(kind: StuckKind) -> &'static str {
-    match kind {
-        StuckKind::TargetMissing => "targetMissing",
-        StuckKind::TargetAmbiguous => "targetAmbiguous",
-        StuckKind::ObstructionSuspected => "obstructionSuspected",
-        StuckKind::VerifyNoDomSignal => "verifyNoDomSignal",
-        StuckKind::ChallengePresent => "challengePresent",
-    }
-}
-
 /// Width in pixels of a viewport screenshot.
 fn frame_width(png: Option<&[u8]>) -> Option<u32> {
     png.and_then(crate::frame::png_size).map(|(width, _)| width)
@@ -5662,6 +5528,7 @@ fn frame_width(png: Option<&[u8]>) -> Option<u32> {
 async fn execute_vision_action(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
+    intent_kind: &str,
     action: &VisionAction,
     prompt_candidates: &[types::CandidateEvidence],
     screen: &[crate::ScreenControl],
@@ -5682,16 +5549,17 @@ async fn execute_vision_action(
             // The runtime owns spatial grounding: resolve the index against
             // the exact candidate list the model saw, then click the element
             // through the DOM path rather than by pixel.
+            let mut target = prompt_candidate_target("clickCandidate", *index, prompt_candidates)?;
+            if intent_kind == "follow" {
+                // Recheck uniqueness at dispatch if the page changed during inference.
+                target.ordinal = None;
+            }
             browser
                 .click(
                     page_id,
                     &ClickCommand {
                         selector: String::new(),
-                        target: Some(prompt_candidate_target(
-                            "clickCandidate",
-                            *index,
-                            prompt_candidates,
-                        )?),
+                        target: Some(target),
                         boundary: false,
                         expected_url: None,
                         modifiers: Vec::new(),

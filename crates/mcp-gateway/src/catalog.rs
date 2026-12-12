@@ -172,10 +172,10 @@ tools! {
     command_execute { order: 9, title: "Execute command envelope", description: "Execute one bounded browser command envelope naming its own capability and evidence. Requires browser:mutate, plus whatever the wrapped command needs. Produces the same evidence as the named command it wraps. On failure with deadlineOutOfRange, set the envelope's deadline within the allowed window and resubmit.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: command_execute_schema, args: CommandExecuteArgs,
         phases: ACT, group: Primitives, hints: (false, false, false, true) }
-    context_ask { order: 4, title: "Ask where a control is", description: "Resolve a described control from retained context. Requires page:read. Returns a target and confidence. On failure or after a page change, refresh with a11y_snapshot.",
+    context_ask { order: 4, title: "Ask where a control is", description: "Memory-only control lookup. Requires page:read. Use workflow_observe with goal for live fallback.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: context_ask_schema, args: ContextAskArgs,
         phases: ACT | INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
-    context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Show the remembered form structure around a described control: its form, sibling controls, and per-intent success counters, marked as remembered rather than live-observed. Requires context:read. Returns nothing for an unknown site or control.",
+    context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Recall a control's form, siblings and per-intent success counts. Unknown sites or controls return nothing. Requires context:read.",
         capabilities: &[types::Capability::ContextRead], operation: Some(types::InterfaceOperation::ReadContext), schema: context_ask_schema, args: ContextNeighborsArgs,
         phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     control_action { order: 10, title: "Form control action", description: "Apply native action to a verbatim snapshot target and reread state. On failure with targetNotFound refresh form_snapshot. Requires browser:mutate; file:upload for setFiles.",
@@ -211,7 +211,7 @@ tools! {
     events_read { order: 25, title: "Read events", description: "Read retained events after a cursor. Requires session:read. It blocks until a newer event or deadline; notifications/bobby/event pushes the same frames. On failure, resume from the last cursor.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::SubscribeEvents), schema: events_read_schema, args: EventsReadArgs,
         phases: VERIFY, group: Workflow, hints: (true, false, false, false) }
-    extract_structured { order: 33, title: "Extract structured data", description: "Extract schema-shaped JSON from a page via the configured vision provider. Requires browser:mutate and vision:assist. Produces structured-extraction evidence with the schema-shaped value. On failure with visionAssistDenied, the session's vision policy or provider isn't enabled -- read the page with inspect or a11y_snapshot instead.",
+    extract_structured { order: 33, title: "Extract structured data", description: "Use vision to read schema-shaped JSON. Requires browser:mutate and vision:assist. On failure with visionAssistDenied, check the session policy and provider or use inspect or a11y_snapshot.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::VisionAssist,
@@ -248,13 +248,13 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_enter_code_schema, args: IntentEnterCodeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("EnterCode", "Boundary if it submits, else Reconciliable"), hints: (false, true, false, true) }
-    intent_extract { order: 14, title: "Extract fields", description: "Read named fields off the page without mutating it (Replayable). Requires browser:mutate and intent:execute. Produces one extraction result per named field, with a resolution path and error code for any that failed. On failure with notFound, the session or page id is stale -- call page_list; a single unresolved field is reported per field, not as a call failure.",
+    intent_extract { order: 14, title: "Extract fields", description: "Read named fields (Replayable). Requires browser:mutate and intent:execute. Each field reports its resolution path or error independently. On failure with notFound, refresh stale IDs via page_list.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_extract_schema, args: IntentExtractArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, page_derived: true, intent: ("Extract", "Replayable"), hints: (true, false, false, false) }
-    intent_fill { order: 15, title: "Fill control", description: "Fill one described form control and verify the value (Reconciliable). Requires browser:mutate and intent:execute. accessibleName may be a controlId from form_snapshot. Produces fill evidence carrying the browser's own validity state. On failure with verificationFailed, read the retained validation message and re-fill; on targetNotFound, take a fresh a11y_snapshot and pass the new target.",
+    intent_fill { order: 15, title: "Fill control", description: "Fill one control and verify validity (Reconciliable). Requires browser:mutate and intent:execute. accessibleName accepts a form_snapshot controlId. On failure with verificationFailed, correct the retained validation error. For targetNotFound, refresh the target via a11y_snapshot.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -266,7 +266,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_follow_schema, args: IntentFollowArgs,
         phases: EXPLORE | INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("Follow", "Boundary if `boundary: true`, else Reconciliable"), hints: (false, true, false, true) }
-    intent_locate { order: 17, title: "Locate element", description: "Locate an element by described purpose and hints, without acting on it (Replayable). Requires browser:mutate and intent:execute. Produces resolution evidence with the matched target's fingerprint. On failure with targetNotFound or targetAmbiguous, narrow the purpose or hints and retry.",
+    intent_locate { order: 17, title: "Locate element", description: "Find a target and its fingerprint without acting (Replayable). Requires browser:mutate and intent:execute. On failure with targetNotFound or targetAmbiguous, narrow the purpose or hints.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -357,18 +357,18 @@ tools! {
     wait_for { order: 50, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 52, title: "Observe retained workflow", description: "Read retained or live accessibility. includeForms adds form_snapshot. Requires page:read.",
+    workflow_observe { order: 52, title: "Observe retained workflow", description: "Reuse relevant postState first. A goal checks memory then falls back live. includeForms adds form_snapshot. Requires page:read.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
     workflow_recover { order: 53, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
         capabilities: &[types::Capability::RecoveryWrite], operation: Some(types::InterfaceOperation::RecoverWorkflow), schema: workflow_recover_schema, args: WorkflowRecoverArgs,
         phases: VERIFY, group: Workflow, hints: (false, false, false, false) }
-    workflow_run { order: 55, title: "Run a named workflow", description: "Run fillForm, extractPage, collectLinks or a workflow file; bobby://workflows lists them and their inputs. Requires browser:mutate and intent:execute. On failure stoppedAt names the step; rerun with runId and from.",
+    workflow_run { order: 55, title: "Run a named workflow", description: "Run fillForm, extractPage, collectLinks or a file from bobby://workflows. Requires browser:mutate and intent:execute. On failure check stoppedAt and error.repair. For needsReconciliation stop and check recovery_status. Files only, reuse runId and from on this connection with an unchanged prefix. Never replay a stopped loop.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_run_schema, args: WorkflowRunArgs,
-        phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, true, false, true) }
+        phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (false, true, false, true) }
     workflow_start { order: 51, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }

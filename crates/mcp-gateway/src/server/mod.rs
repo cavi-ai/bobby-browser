@@ -50,6 +50,7 @@ mod dispatch_primitives;
 mod dispatch_workflow;
 mod dispatch_workflow_run;
 mod tool_dispatch;
+mod workflow_outcome;
 
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
 /// Only the error text starting at this marker may cross the MCP boundary
@@ -289,7 +290,8 @@ pub struct Server {
     /// Directories `workflow_run` reads workflow files from.
     workflow_dirs: Vec<std::path::PathBuf>,
     /// Recent file-workflow runs, for reruns with `runId` and `from`.
-    workflow_runs: std::sync::Mutex<std::collections::VecDeque<dispatch_workflow_run::StoredRun>>,
+    workflow_runs:
+        std::sync::Mutex<std::collections::VecDeque<Arc<dispatch_workflow_run::StoredRun>>>,
 }
 
 impl Server {
@@ -483,6 +485,10 @@ impl Server {
             // that already completed its handshake stays ready.
             self.pending_cancellations.lock().await.clear();
             self.workflow_handles.reset();
+            self.workflow_runs
+                .lock()
+                .expect("workflow runs lock")
+                .clear();
             self.boundary_executions.lock().await.clear();
             if *lifecycle != Lifecycle::Ready {
                 *lifecycle = Lifecycle::AwaitingInitializedNotification;
@@ -581,6 +587,7 @@ impl Server {
         }
         let meta = params.get("_meta");
         let enabled = |key| meta.and_then(|meta| meta.get(key)).and_then(Value::as_bool);
+        let is_workflow = method == "tools/call" && params["name"] == "workflow_run";
         let tool_text = (method == "tools/call"
             && enabled(STRUCTURED_ONLY_EXTENSION) != Some(true))
         .then(|| enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default));
@@ -595,10 +602,10 @@ impl Server {
             ),
         };
         self.in_flight.lock().await.remove(&key);
-        match tool_text {
-            Some(true) => crate::response_projection::prepend_compact_text(&mut response),
-            Some(false) => crate::response_projection::prepend_json_text(&mut response),
-            None => {}
+        crate::response_projection::apply_text(&mut response, tool_text);
+        if is_workflow && crate::response_projection::exceeds(&response, MAX_FRAME_BYTES) {
+            let details = self.workflow_details_uri(&response["result"]["structuredContent"]);
+            crate::response_projection::limit_workflow(&mut response, details, tool_text);
         }
         Some(response)
     }
@@ -987,6 +994,12 @@ impl Server {
             Ok(input) => input,
             Err(()) => return error(id, INVALID_PARAMS, "Invalid params", None),
         };
+        if let Some(page) = self.workflow_details(&input.uri) {
+            return success(
+                id,
+                json!({"contents":[{"uri":input.uri,"mimeType":"application/json","text":page.to_string()}]}),
+            );
+        }
         if let Some(text) = crate::workflows::resource_text(&self.workflow_dirs, &input.uri) {
             let context = self.request_context();
             if let Err(error) = self
@@ -1340,7 +1353,11 @@ impl Server {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .is_some_and(|message| message.starts_with("target resolves to a file input;"));
-        let repair = if status == Some("needsReconciliation") {
+        let repair = if status == Some("needsReconciliation")
+            && value["error"]["reconciliationRequired"] == true
+        {
+            Some(crate::repair::unresolved_outcome_repair())
+        } else if status == Some("needsReconciliation") {
             Some(crate::repair::reconciliation_repair())
         } else if candidate_limit {
             Some(crate::repair::candidate_limit_repair())
@@ -1451,8 +1468,10 @@ impl Server {
         );
         let mut response = success(
             id,
-            json!({"content":content,"structuredContent":value,"isError":is_error}),
+            json!({"content":[],"structuredContent":null,"isError":is_error}),
         );
+        response["result"]["content"] = Value::Array(content);
+        response["result"]["structuredContent"] = value;
         if images.is_empty() {
             return response;
         }
@@ -1670,16 +1689,18 @@ impl Server {
         Ok(value)
     }
 
-    async fn submit_envelope(
-        &self,
+    // A file workflow enters the dispatcher again for every step. Keep the
+    // submission future off the dispatcher stack, including in debug builds
+    // where each intent arm reserves its own submission slot.
+    fn submit_envelope<'a>(
+        &'a self,
         context: types::RequestContext,
         envelope: types::CommandEnvelope,
-        handle: Option<&str>,
+        handle: Option<&'a str>,
         tool: &str,
-    ) -> interface_core::InterfaceResult<Value> {
+    ) -> Pin<Box<impl Future<Output = interface_core::InterfaceResult<Value>> + Send + 'a>> {
         let retry_on_opener = descriptor(tool).is_some_and(|tool| tool.read_only);
-        self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener)
-            .await
+        Box::pin(self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener))
     }
 
     /// The closed-page rule: when `handle` names a workflow binding and this
@@ -2452,7 +2473,7 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
         .ok()
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "internal".to_owned());
-    let mut diagnostic = match interface_error.required_capability {
+    let diagnostic = match interface_error.required_capability {
         Some(capability) => format!(
             "Runtime interface error: {code} (requires {})",
             capability.as_str()
@@ -2462,18 +2483,11 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
     // MCP clients are external agents: the message may carry secrets, so only
     // an allowlisted, operator-actionable diagnostic crosses this boundary.
     let safe_diagnostic = browser_launch_diagnostic(&interface_error.message);
-    // Hosts commonly render only `error.message`, so an allowlisted diagnostic
-    // parked in `data` reaches no one. Carry it on the message too, or the
-    // agent sees a bare code that blames its arguments for an environment fault.
-    if let Some(safe_diagnostic) = safe_diagnostic.as_deref() {
-        diagnostic.push_str(": ");
-        diagnostic.push_str(safe_diagnostic);
-    }
     interface_error.message = "runtime interface request failed".to_owned();
-    let repair = if safe_diagnostic.is_some() {
-        crate::repair::browser_launch_repair()
-    } else if interface_error.reconciliation_required {
+    let repair = if interface_error.reconciliation_required {
         crate::repair::unresolved_outcome_repair()
+    } else if safe_diagnostic.is_some() {
+        crate::repair::browser_launch_repair()
     } else {
         crate::repair::repair_for_code(&code)
             .unwrap_or_else(|| crate::repair::repair_for_rpc_code(INTERFACE_ERROR))
@@ -3070,6 +3084,13 @@ mod tests {
         let conflict = interface_error_response(json!(10), error(false));
         let message = conflict["error"]["message"].as_str().unwrap();
         assert!(message.contains("Mint a fresh"), "{message}");
+
+        let mut launch = error(true);
+        launch.message = format!("{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} {}", "x".repeat(2048));
+        let unresolved = interface_error_response(json!(11), launch);
+        let message = unresolved["error"]["message"].as_str().unwrap();
+        assert!(message.len() <= MAX_INTERFACE_ERROR_MESSAGE_BYTES);
+        assert!(message.contains("Do not retry"), "{message}");
     }
 
     #[test]
@@ -3098,7 +3119,7 @@ mod tests {
     #[test]
     fn interface_error_message_carries_the_allowlisted_diagnostic_and_repair_action() {
         let diagnostic = format!(
-            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} failed to bind companion server on 127.0.0.1:9876 (Address already in use); run `bobby doctor`"
+            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} Timeout while resolving websocket URL from browser process"
         );
         let response = interface_error_response(
             json!(9),
@@ -3115,7 +3136,8 @@ mod tests {
             },
         );
         let message = response["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&diagnostic), "{message}");
+        assert_eq!(message.matches(&diagnostic).count(), 1, "{message}");
+        assert!(!message.contains("Firefox"), "{message}");
         let repair_action = crate::repair::browser_launch_repair()["action"]
             .as_str()
             .unwrap()
