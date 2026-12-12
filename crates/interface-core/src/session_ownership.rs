@@ -152,6 +152,12 @@ impl SessionOwnershipRecorder {
         }
     }
 
+    pub fn release_session(&self, session: &SessionId) {
+        if let Ok(mut state) = self.inner.state.write() {
+            state.owners.remove(session);
+        }
+    }
+
     #[doc(hidden)]
     pub fn inject_finalize_failure_once_for_test(&self) {
         if let Ok(mut state) = self.inner.state.write() {

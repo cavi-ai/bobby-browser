@@ -645,6 +645,28 @@ impl RuntimeService {
         self.sessions.list().await
     }
 
+    pub async fn reap_idle_sessions(&self, max_idle: std::time::Duration) -> Vec<types::SessionId> {
+        let reaped = self
+            .sessions
+            .reap_idle_at(max_idle, types::WireTimestamp::now())
+            .await;
+        let mut ids = Vec::with_capacity(reaped.len());
+        let mut all_pages = Vec::new();
+        for (session_id, pages) in reaped {
+            ids.push(session_id);
+            all_pages.extend(pages);
+        }
+        if !all_pages.is_empty() {
+            self.pages.context().forget_all(&all_pages);
+        }
+        if !ids.is_empty() {
+            if let Some(promotion) = self.pages.context_promotion() {
+                promotion.flush().await;
+            }
+        }
+        ids
+    }
+
     pub async fn open_page(&self, req: OpenPageRequest) -> Result<PageState, RuntimeError> {
         self.sessions.get(&req.session_id).await?;
         let page = self.pages.open_browser(req.session_id).await?;
@@ -886,6 +908,9 @@ impl RuntimeService {
         // flag is false: no vision escalation, fingerprint spoofing, or
         // humanized input.
         let session = self.sessions.get(&envelope.session_id).await;
+        if session.is_ok() {
+            self.sessions.touch(&envelope.session_id).await;
+        }
         let policy = session
             .as_ref()
             .map(|session| session.execution_policy.clone())
