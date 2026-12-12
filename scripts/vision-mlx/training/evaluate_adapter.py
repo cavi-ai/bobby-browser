@@ -36,6 +36,9 @@ from candidate_action_contract import (
     SNAKE_CASE_CANDIDATE_KINDS,
 )
 
+import selector_contract
+from selector_contract import parse_index as parse_v1_response
+from selector_metrics import v1_metrics
 from mlx_finetune import (
     build_completion,
     build_prompt,
@@ -90,56 +93,29 @@ def parse_prediction(text: str) -> dict | None:
     return parsed
 
 
-def parse_v1_response(text: str, n_candidates: int) -> int | None:
-    """Decode the strict BOBBY-VISION/1 wire format.
-
-    Only a bare in-range integer or the explicit ``-1`` abstention token is
-    valid. Malformed output is a parse failure, not an abstention.
-    """
-    stripped = text.strip()
-    try:
-        value = int(stripped)
-    except ValueError:
-        return None
-    if value == -1:
-        return -1
-    if 0 <= value < n_candidates:
-        return value
-    return None
-
-
 def generate_predictions(model, tokenizer, examples: list, max_tokens: int, schema: str = "candidate") -> list:
     examples = supervised_examples(examples, schema)
-    from mlx_lm.generate import generate
+    if schema != "v1":
+        from mlx_lm.generate import generate
 
     predictions = []
     for i, example in enumerate(examples):
         start = time.time()
         prompt = build_prompt(example, schema)
-        messages = [{"role": "user", "content": prompt}]
-        template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-        if schema == "v1":
-            # The v1 wire is a bare index; the instruct template's thinking
-            # channel would emit an empty <think> wrapper and break strict
-            # decoders. Qwen3 supports suppressing it at the template.
-            try:
-                text = tokenizer.apply_chat_template(
-                    messages, enable_thinking=False, **template_kwargs
-                )
-            except TypeError:
-                text = tokenizer.apply_chat_template(messages, **template_kwargs)
-        else:
-            text = tokenizer.apply_chat_template(messages, **template_kwargs)
         try:
-            output = generate(model, tokenizer, prompt=text, max_tokens=max_tokens, verbose=False)
             if schema == "v1":
+                output = selector_contract.generate_index(model, tokenizer, prompt)
                 n = len(example.get("context_candidates") or [])
                 index = parse_v1_response(output, n)
                 prediction = None if index is None else {"action": {"kind": "v1", "index": index}}
             else:
+                text = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
+                )
+                output = generate(model, tokenizer, prompt=text, max_tokens=max_tokens, verbose=False)
                 prediction = parse_prediction(output)
         except Exception as e:
-            print(f"  Error on example {i}: {e}")
+            print(f"  Error on example {i}: {type(e).__name__}")
             prediction = None
         predictions.append({
             "example_idx": i,
@@ -337,83 +313,6 @@ def calibration_metrics(predictions: list, examples: list) -> dict:
     return {"ece": ece, "selective": selective, "separation": separation, "scored": len(pairs)}
 
 
-def v1_metrics(predictions: list, examples: list) -> dict:
-    """BOBBY-VISION/1 scoring.
-
-    Positive examples (target_index present): correct iff predicted index
-    equals the target. Negative examples (flagged, no target): correct iff
-    the model abstains (-1). Also reports abstention precision/recall — the
-    routing signal confidence could not provide.
-    """
-    examples = [normalize_corpus_example(example) for example in examples]
-    answered_scored = 0
-    answered_correct = 0
-    pos_total = 0
-    pos_abstained = 0
-    neg_total = 0
-    neg_abstained = 0
-    # Split the abstain class: production negatives (real escalations,
-    # load-bearing) vs scripted ambiguous singletons (boundary research;
-    # their recall flaps 66-100% between identical-config retrains at this
-    # corpus scale). The gate floors them separately.
-    neg_prod_total = 0
-    neg_prod_abstained = 0
-    # Singleton classes (scripted ambiguous boundaries, absent-target
-    # probes) flap between retrains the way every singleton
-    # class does; they are reported separately so the mass class (real
-    # production rejections) holds the hard floor.
-    neg_singleton_total = 0
-    neg_singleton_abstained = 0
-
-    for p, e in zip(predictions, examples):
-        pred = p.get("prediction")
-        index = None if pred is None else pred.get("action", {}).get("index")
-        if e.get("negative") or e.get("target_index") is None:
-            neg_total += 1
-            stage = e.get("outcome_stage")
-            is_singleton_class = stage in ("scriptedAmbiguous", "realSiteAbsent")
-            if is_singleton_class:
-                neg_singleton_total += 1
-            else:
-                neg_prod_total += 1
-            if index == -1:
-                neg_abstained += 1
-                if is_singleton_class:
-                    neg_singleton_abstained += 1
-                else:
-                    neg_prod_abstained += 1
-            continue
-        pos_total += 1
-        if index == -1:
-            pos_abstained += 1
-            continue
-        if index is None:
-            continue
-        answered_scored += 1
-        if index == e["target_index"]:
-            answered_correct += 1
-
-    return {
-        "total_examples": len(predictions),
-        "positive_examples": pos_total,
-        "negative_examples": neg_total,
-        "answered": answered_scored,
-        "element_accuracy": answered_correct / answered_scored if answered_scored else 0.0,
-        "abstain_rate_positive": pos_abstained / pos_total if pos_total else 0.0,
-        "abstain_recall": neg_abstained / neg_total if neg_total else None,
-        "abstain_recall_production": (
-            neg_prod_abstained / neg_prod_total if neg_prod_total else None
-        ),
-        "abstain_recall_singletons": (
-            neg_singleton_abstained / neg_singleton_total if neg_singleton_total else None
-        ),
-        "abstain_precision": (
-            neg_abstained / (neg_abstained + pos_abstained)
-            if (neg_abstained + pos_abstained) else None
-        ),
-    }
-
-
 def main():
     parser = argparse.ArgumentParser(description="Evaluate Bobby MLX LoRA adapter")
     parser.add_argument("--model", required=True, help="Base MLX model (HF repo or local path)")
@@ -428,8 +327,6 @@ def main():
     parser.add_argument("--schema", choices=["coords", "candidate", "v1"], default="candidate", help="Output schema the model was trained with")
     args = parser.parse_args()
 
-    from mlx_lm import load
-
     from fine_tune_vision import FineTuneConfig, VisionEvaluator
 
     excluded = {}
@@ -443,17 +340,21 @@ def main():
     print(f"Evaluating {len(examples)} examples on {args.model}"
           + (f" + adapter {args.adapter}" if args.adapter else " (base, no adapter)"))
 
-    model, tokenizer = load(args.model)
-    if args.adapter:
-        from mlx_lm.tuner.utils import linear_to_lora_layers
+    if args.schema == "v1":
+        model, tokenizer = selector_contract.load_model(args.model, args.adapter)
+    else:
+        from mlx_lm import load
+        model, tokenizer = load(args.model)
+        if args.adapter:
+            from mlx_lm.tuner.utils import linear_to_lora_layers
 
-        model.freeze()
-        linear_to_lora_layers(
-            model,
-            args.num_layers,
-            {"rank": args.lora_rank, "scale": args.lora_alpha, "dropout": 0.0},
-        )
-        model.load_weights(args.adapter, strict=False)
+            model.freeze()
+            linear_to_lora_layers(
+                model,
+                args.num_layers,
+                {"rank": args.lora_rank, "scale": args.lora_alpha, "dropout": 0.0},
+            )
+            model.load_weights(args.adapter, strict=False)
 
     predictions = generate_predictions(model, tokenizer, examples, args.max_tokens, args.schema)
 
@@ -465,7 +366,11 @@ def main():
               f"({results['positive_examples']} positive, {results['negative_examples']} negative)")
         print(f"Element accuracy (answered): {results['element_accuracy']:.2%} "
               f"on {results['answered']} answered")
-        print(f"Abstain rate on positives: {results['abstain_rate_positive']:.2%}")
+        if results["positive_examples"]:
+            print(f"Correct over all positives: {results['correct_positive_rate']:.2%}")
+            print(f"Answer coverage: {results['answer_coverage']:.2%}")
+            print(f"Abstain rate on positives: {results['abstain_rate_positive']:.2%}")
+        print(f"Invalid outputs: {results['invalid_outputs']}")
         if results["abstain_recall"] is not None:
             print(f"Abstain recall (negatives caught): {results['abstain_recall']:.2%}")
         if results["abstain_precision"] is not None:

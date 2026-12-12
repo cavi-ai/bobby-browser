@@ -9,13 +9,14 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 from model_promotion import (
-    PromotionError,
+    PromotionError, PROMOTION_FLOORS,
     activate_release,
     adapter_digest,
     build_assessment,
     promote_adapter,
     sha256_file,
 )
+from selector_metrics import v1_metrics
 from adapter_freshness import write_promotion_assessment
 from mlx_finetune import (
     MLXFineTuneConfig,
@@ -76,52 +77,15 @@ class ModelPromotionTests(unittest.TestCase):
         (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
 
         self.heldout = self.root / "heldout.jsonl"
-        self.write_heldout([record(step=f"heldout-{i}", journey="documents") for i in range(3)])
-
-        self.suites = {
-            "corpus": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall_production": 1.0,
-                    "abstain_recall_singletons": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 0.98,
-                    "abstain_recall_production": 1.0,
-                    "abstain_recall_singletons": 0.5,
-                    "abstain_precision": 0.95,
-                },
-            },
-            "paraphrase": {
-                "metrics": {"element_accuracy": 0.9},
-                "floors": {"element_accuracy": 0.85},
-            },
-            "contrastive": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 0.66,
-                    "abstain_precision": 1.0,
-                },
-            },
-            "heldout": {
-                "metrics": {
-                    "element_accuracy": 1.0,
-                    "abstain_recall": 1.0,
-                    "abstain_precision": 1.0,
-                },
-                "floors": {
-                    "element_accuracy": 0.98,
-                    "abstain_recall": None,
-                    "abstain_precision": None,
-                },
-            },
-        }
+        heldout = [record(step=f"heldout-{i}", journey="documents") for i in range(2)]
+        heldout.append(record(None, success=False, purpose="Unknown", step="absent", journey="documents"))
+        self.write_heldout(heldout)
+        probe = heldout + [dict(heldout[-1], outcome_stage="realSiteAbsent")]
+        self.suites = {}
+        for name, floors in PROMOTION_FLOORS.items():
+            cases = heldout if name == "heldout" else probe
+            predictions = [{"prediction": {"action": {"index": r.get("target_index", -1)}}} for r in cases]
+            self.suites[name] = {"metrics": v1_metrics(predictions, cases), "floors": dict(floors)}
 
     def tearDown(self):
         self.temp.cleanup()
@@ -165,12 +129,26 @@ class ModelPromotionTests(unittest.TestCase):
             assessment["suites"]["heldout"]["floors"]["element_accuracy"], 0.98
         )
 
-    def test_heldout_abstention_is_reported_without_a_floor(self):
-        suites = copy.deepcopy(self.suites)
-        suites["heldout"]["metrics"]["abstain_recall"] = 0.1
-        assessment = self.assessment(suites)
-        self.assertEqual(assessment["verdict"], "passed")
-        self.assertEqual(assessment["suites"]["heldout"]["metrics"]["abstain_recall"], 0.1)
+    def test_heldout_missing_nonfinite_and_inconsistent_metrics_block(self):
+        for key, value in (("abstain_recall", 0.1), ("positive_examples", None),
+                           ("correct", True), ("answer_coverage", float("nan")),
+                           ("abstain_precision", float("inf")), ("sites", [])):
+            suites = copy.deepcopy(self.suites)
+            suites["heldout"]["metrics"][key] = value
+            with self.subTest(key=key), self.assertRaises(PromotionError):
+                self.assessment(suites)
+
+    def test_heldout_one_answer_out_of_a_hundred_is_insufficient(self):
+        cases = [record(step=f"case-{i}", journey="another") for i in range(100)]
+        cases.extend(record(None, success=False, step=f"absent-{i}", journey="another") for i in range(25))
+        self.write_heldout(cases)
+        picks = [{"prediction": {"action": {"index": 0 if i == 0 else -1}}} for i in range(125)]
+        metrics = v1_metrics(picks, cases)
+        self.assertEqual(metrics["element_accuracy"], 1.0)
+        self.assertEqual(metrics["correct_positive_rate"], 0.01)
+        self.suites["heldout"]["metrics"] = metrics
+        with self.assertRaisesRegex(PromotionError, "answer_coverage"):
+            self.assessment()
 
     def test_heldout_element_accuracy_below_floor_fails(self):
         suites = copy.deepcopy(self.suites)
@@ -356,26 +334,7 @@ class ModelPromotionTests(unittest.TestCase):
 
     def test_freshness_results_write_a_promotion_assessment(self):
         report = self.root / "assessment.json"
-        metrics = {
-            "corpus": {
-                "element_accuracy": 1.0,
-                "abstain_recall_production": 1.0,
-                "abstain_recall_singletons": 1.0,
-                "abstain_precision": 1.0,
-            },
-            "paraphrase": {"element_accuracy": 0.9},
-            "contrastive": {
-                "element_accuracy": 1.0,
-                "abstain_recall": 1.0,
-                "abstain_precision": 1.0,
-            },
-            "heldout": {
-                "element_accuracy": 1.0,
-                "abstain_recall": 0.5,
-                "abstain_precision": 1.0,
-            },
-        }
-
+        metrics = {name: suite["metrics"] for name, suite in self.suites.items()}
         assessment = write_promotion_assessment(
             adapter_dir=self.adapter,
             corpus_path=self.corpus,
