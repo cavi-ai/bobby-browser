@@ -248,9 +248,35 @@ impl SessionManager {
     }
 
     pub async fn delete(&self, id: &SessionId) -> Result<(), RuntimeError> {
-        if !self.inner.read().await.contains_key(id) {
-            return Err(RuntimeError::NotFound("session".into()));
+        self.remove_session(id, None)
+            .await
+            .map(|_| ())
+            .ok_or_else(|| RuntimeError::NotFound("session".into()))
+    }
+
+    async fn remove_session(
+        &self,
+        id: &SessionId,
+        idle_cutoff: Option<(types::WireTimestamp, jiff::SignedDuration)>,
+    ) -> Option<SessionState> {
+        let mut sessions = self.inner.write().await;
+        if let Some((now, ttl)) = idle_cutoff {
+            let session = sessions.get(id)?;
+            if now.duration_since(session.last_used_at) < ttl {
+                return None;
+            }
         }
+        let session = sessions.remove(id)?;
+        if let Some(ledger) = &self.ledger {
+            ledger
+                .owners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(id);
+        }
+        self.persist(&sessions);
+        drop(sessions);
+
         // The session is unregistered whatever the browser does: a dead or hung
         // browser must not keep a closed session listed and holding capacity.
         if let Some(workers) = &self.workers {
@@ -265,19 +291,8 @@ impl SessionManager {
             }
             workers.forget_session_engine(id).await;
         }
-        let mut sessions = self.inner.write().await;
-        sessions.remove(id);
-        if let Some(ledger) = &self.ledger {
-            ledger
-                .owners
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(id);
-        }
-        self.persist(&sessions);
-        drop(sessions);
         tracing::info!(session_id = %id.0, "session.deleted");
-        Ok(())
+        Some(session)
     }
 
     /// Passive inspection never leases or launches a worker.
@@ -318,28 +333,19 @@ impl SessionManager {
         let Ok(ttl) = jiff::SignedDuration::try_from(max_idle) else {
             return Vec::new();
         };
-        let expired: Vec<(SessionId, Vec<PageId>)> = {
+        let expired: Vec<SessionId> = {
             let sessions = self.inner.read().await;
             sessions
                 .values()
-                .filter(|session| session.last_used_at + ttl <= now)
-                .map(|session| (session.id.clone(), session.page_ids.clone()))
+                .filter(|session| now.duration_since(session.last_used_at) >= ttl)
+                .map(|session| session.id.clone())
                 .collect()
         };
         let mut reaped = Vec::new();
-        for (id, pages) in expired {
-            let still_idle = {
-                let sessions = self.inner.read().await;
-                sessions
-                    .get(&id)
-                    .is_some_and(|session| session.last_used_at + ttl <= now)
-            };
-            if !still_idle {
-                continue;
-            }
-            if self.delete(&id).await.is_ok() {
+        for id in expired {
+            if let Some(session) = self.remove_session(&id, Some((now, ttl))).await {
                 tracing::info!(session_id = %id.0, "session.idle_reaped");
-                reaped.push((id, pages));
+                reaped.push((id, session.page_ids));
             }
         }
         reaped
@@ -434,6 +440,13 @@ mod tests {
                 types::WireTimestamp::now() - jiff::SignedDuration::from_secs(3_600);
         }
         manager.touch(&s2.id).await;
+        assert!(manager
+            .reap_idle_at(
+                Duration::from_secs(i64::MAX as u64),
+                types::WireTimestamp::now()
+            )
+            .await
+            .is_empty());
 
         let reaped = manager
             .reap_idle_at(Duration::from_secs(1_800), types::WireTimestamp::now())
