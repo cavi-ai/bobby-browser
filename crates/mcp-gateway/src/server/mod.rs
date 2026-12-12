@@ -79,6 +79,7 @@ const MAX_PENDING_NOTIFICATION_WRITES: usize = 64;
 /// reading responses cannot grow `pending` without limit.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const STRUCTURED_ONLY_EXTENSION: &str = "cavi-ai.xyz/structuredOnly";
+const COMPACT_TOOL_TEXT_EXTENSION: &str = "cavi-ai.xyz/compactToolText";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
@@ -413,6 +414,14 @@ impl Server {
     }
 
     pub async fn handle_message(&self, message: Value) -> Option<Value> {
+        self.handle_message_with_text_default(message, false).await
+    }
+
+    async fn handle_message_with_text_default(
+        &self,
+        message: Value,
+        compact_default: bool,
+    ) -> Option<Value> {
         let Some(object) = message.as_object() else {
             return Some(error(Value::Null, INVALID_REQUEST, "Invalid Request", None));
         };
@@ -484,7 +493,10 @@ impl Server {
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
-                            "experimental": {(STRUCTURED_ONLY_EXTENSION): {}},
+                            "experimental": {
+                                (STRUCTURED_ONLY_EXTENSION): {},
+                                (COMPACT_TOOL_TEXT_EXTENSION): {}
+                            },
                             "tools": {"listChanged": true},
                             "resources": {"subscribe": false, "listChanged": false},
                             "prompts": {"listChanged": false}
@@ -567,12 +579,11 @@ impl Server {
         if self.shutting_down.load(Ordering::Acquire) {
             cancelled.notify_one();
         }
-        let legacy_tool_text = method == "tools/call"
-            && params
-                .get("_meta")
-                .and_then(|meta| meta.get(STRUCTURED_ONLY_EXTENSION))
-                .and_then(Value::as_bool)
-                != Some(true);
+        let meta = params.get("_meta");
+        let enabled = |key| meta.and_then(|meta| meta.get(key)).and_then(Value::as_bool);
+        let tool_text = (method == "tools/call"
+            && enabled(STRUCTURED_ONLY_EXTENSION) != Some(true))
+        .then(|| enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default));
         let mut response = tokio::select! {
             biased;
             response = self.dispatch_request(id.clone(), method, params) => response,
@@ -584,8 +595,10 @@ impl Server {
             ),
         };
         self.in_flight.lock().await.remove(&key);
-        if legacy_tool_text {
-            crate::response_projection::prepend_json_text(&mut response);
+        match tool_text {
+            Some(true) => crate::response_projection::prepend_compact_text(&mut response),
+            Some(false) => crate::response_projection::prepend_json_text(&mut response),
+            None => {}
         }
         Some(response)
     }
@@ -678,6 +691,7 @@ impl Server {
         > = FuturesUnordered::new();
         let mut notifications = self.notifications.subscribe().await;
         let mut notifications_open = true;
+        let mut compact_tool_text = false;
         // Notification writes are queued, not awaited inline, so a client that
         // stops draining stdout cannot stall the read loop and deadlock the
         // session. Notifications arrive unbidden, so they need the cap that the
@@ -738,18 +752,29 @@ impl Server {
                                     .get("method")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                let serialize = matches!(
-                                    method,
-                                    "initialize" | "notifications/initialized"
-                                ) || *self.lifecycle.lock().await != Lifecycle::Ready;
+                                let initializing = method == "initialize";
+                                let serialize = initializing
+                                    || method == "notifications/initialized"
+                                    || *self.lifecycle.lock().await != Lifecycle::Ready;
                                 if serialize {
-                                    let response = self.handle_message(message).await;
+                                    let compact_requested = initializing
+                                        && message["params"]["capabilities"]["experimental"]
+                                            [COMPACT_TOOL_TEXT_EXTENSION]
+                                            .is_object();
+                                    let response = self
+                                        .handle_message_with_text_default(message, compact_tool_text)
+                                        .await;
+                                    if initializing && response.as_ref().is_some_and(|r| r.get("result").is_some()) {
+                                        compact_tool_text = compact_requested;
+                                    }
                                     write_response(&output, response).await?;
                                     None
                                 } else {
                                     let output = output.clone();
                                     pending.push(Box::pin(async move {
-                                        let response = self.handle_message(message).await;
+                                        let response = self
+                                            .handle_message_with_text_default(message, compact_tool_text)
+                                            .await;
                                         write_response(&output, response).await
                                     }));
                                     if let Some(Some(result)) = pending.next().now_or_never() {
