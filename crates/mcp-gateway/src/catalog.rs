@@ -17,9 +17,9 @@ pub(crate) const WORKFLOW_START_OPERATION: types::InterfaceOperation =
     types::InterfaceOperation::CreateSession;
 
 pub(crate) const WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES: &[types::Capability] =
-    &[types::Capability::BrowserMutate];
+    &[types::Capability::PageRead];
 pub(crate) const WORKFLOW_OBSERVE_OPERATION: types::InterfaceOperation =
-    types::InterfaceOperation::SubmitCommand;
+    types::InterfaceOperation::ReadPage;
 
 pub(crate) const ALWAYS: u8 = 1;
 pub(crate) const EXPLORE: u8 = 2;
@@ -112,6 +112,12 @@ pub(crate) fn required_operation(name: &str) -> Option<types::InterfaceOperation
     descriptor(name).and_then(|tool| tool.operation)
 }
 
+pub(crate) fn legacy_observation_grant(name: &str, capabilities: &types::CapabilitySet) -> bool {
+    matches!(name, "a11y_snapshot" | "inspect" | "workflow_observe")
+        && capabilities.contains(types::Capability::BrowserMutate)
+        && !capabilities.contains(types::Capability::PageRead)
+}
+
 pub(crate) fn tool_description(name: &str) -> &'static str {
     descriptor(name).map_or("Runtime operation.", |tool| tool.description)
 }
@@ -145,8 +151,8 @@ pub(crate) fn tool_annotations(name: &str) -> Value {
 }
 
 tools! {
-    a11y_snapshot { order: 32, title: "Accessibility snapshot", description: "Accessibility tree with actionable targets and frame hops; use the in-frame target directly. Requires browser:mutate.",
-        capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: a11y_snapshot_schema, args: A11ySnapshotArgs,
+    a11y_snapshot { order: 32, title: "Accessibility snapshot", description: "Accessibility tree with actionable targets and frame hops; use the in-frame target directly. Requires page:read.",
+        capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: a11y_snapshot_schema, args: A11ySnapshotArgs,
         phases: EXPLORE | ACT | INTENT | VERIFY, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     checkpoint_save { order: 0, title: "Save checkpoint", description: "Persist a verified checkpoint from evidenceRefs. Requires recovery:write. Save before Boundary commands with pinned boundary IDs. On failure, confirm each referenced command completed.",
         capabilities: &[types::Capability::RecoveryWrite], operation: Some(types::InterfaceOperation::CreateCheckpoint), schema: checkpoint_save_schema, args: CheckpointSaveArgs,
@@ -162,7 +168,7 @@ tools! {
         phases: ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, true) }
     click_and_wait_for_popup { order: 3, title: "Click and wait for popup", description: "Click for popup + postState. Handle follows popup; omit IDs. On failure: needsReconciliation -> recovery_status. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: click_and_wait_for_download_schema, args: ClickAndWaitForPopupArgs,
-        phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
+        phases: ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
     command_execute { order: 9, title: "Execute command envelope", description: "Execute one bounded browser command envelope naming its own capability and evidence. Requires browser:mutate, plus whatever the wrapped command needs. Produces the same evidence as the named command it wraps. On failure with deadlineOutOfRange, set the envelope's deadline within the allowed window and resubmit.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: command_execute_schema, args: CommandExecuteArgs,
         phases: ACT, group: Primitives, hints: (false, false, false, true) }
@@ -213,11 +219,11 @@ tools! {
         phases: INTENT, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (false, false, false, true) }
     form_snapshot { order: 34, title: "Form snapshot", description: "Read form controls, values and validity (passwords redacted). Use accessible names to target fields in intent_complete_form. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: form_snapshot_input_schema, args: FormSnapshotArgs,
-        phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
-    inspect { order: 26, title: "Inspect page", description: "Read a page's visible text, optionally scoped to one element by selector or target, with HTML on request. Requires browser:mutate.",
-        capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: inspect_schema, args: InspectArgs,
-        phases: VERIFY, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (true, false, false, false) }
-    intent_complete_form { order: 11, title: "Complete form", description: "Fill without submitting via workflowHandle. Resolve just-in-time; revealedBy activates first. Default evidenceDetail=compact. Retry remaining fields. Blocked: intent_dismiss_obstruction. Requires browser:mutate and intent:execute.",
+        phases: EXPLORE | INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
+    inspect { order: 26, title: "Inspect page", description: "Read visible text, optionally scoped by selector or target, with HTML on request. Requires page:read.",
+        capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: inspect_schema, args: InspectArgs,
+        phases: EXPLORE | VERIFY, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (true, false, false, false) }
+    intent_complete_form { order: 11, title: "Complete form", description: "Fill without submitting via workflowHandle. Resolve just-in-time; revealedBy activates first. Default evidenceDetail=compact. On failure retry remaining fields. Blocked: intent_dismiss_obstruction. Requires browser:mutate and intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -230,12 +236,12 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_detect_challenge_schema, args: IntentDetectChallengeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DetectChallenge", "Replayable"), hints: (true, false, false, false) }
-    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss a popup, overlay or cookie banner. If obstructionSuspected persists, use a11y_snapshot and pass the dismiss control as hints. Vision can help without hints. Requires browser:mutate and intent:execute.",
+    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss a popup, overlay or cookie banner. On failure with obstructionSuspected, refresh a11y_snapshot and pass dismiss hints. Vision can help without hints. Requires browser:mutate and intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_dismiss_obstruction_schema, args: IntentDismissObstructionArgs,
-        phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DismissObstruction", "Reconciliable"), hints: (false, false, false, false) }
+        phases: EXPLORE | INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DismissObstruction", "Reconciliable"), hints: (false, false, false, false) }
     intent_enter_code { order: 54, title: "Enter one-time code", description: "Enter a one-time code on a code step (one field or split boxes) and submit it (Boundary). Requires browser:mutate and intent:execute. Use after a submit returns verificationCodeRequired, with a code from your own mail or SMS tool. Never echoed. On failure with verificationFailed the code was wrong or expired; get a fresh one.",
         capabilities: &[
             types::Capability::BrowserMutate,
@@ -302,16 +308,16 @@ tools! {
         phases: ACT, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
     page_activate { order: 35, title: "Activate page", description: "Bring a page forward. Requires browser:mutate. On failure with notFound call page_list.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_activate_schema, args: PageCloseArgs,
-        phases: ALWAYS, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
+        phases: ACT, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
     page_close { order: 36, title: "Close page", description: "Close a page in an owned session. Requires browser:mutate. Destructive. On failure with notFound, call page_list for current ids.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_close_schema, args: PageCloseArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: PageOps, hints: (false, true, false, false) }
     page_list { order: 37, title: "List pages", description: "List open pages in an owned session. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_list_schema, args: PageListArgs,
-        phases: ALWAYS, group: PageOps, hints: (true, false, false, false) }
+        phases: ACT | VERIFY, group: PageOps, hints: (true, false, false, false) }
     page_open { order: 38, title: "Open page", description: "Open a page. Requires page:write and browser:mutate with url. On failure with notFound check session_list.",
         capabilities: &[types::Capability::PageWrite], operation: Some(types::InterfaceOperation::OpenPage), schema: page_open_schema, args: PageOpenArgs,
-        phases: ALWAYS, group: Lifecycle, hints: (false, false, false, true) }
+        phases: ACT, group: Lifecycle, hints: (false, false, false, true) }
     pdf { order: 39, title: "Print to PDF", description: "Print a page to a PDF artifact with optional layout and scale. Requires browser:mutate. Produces a PDF artifact with its size and checksum. On failure with invalidRequest, scale is out of range -- pass a value between 0.1 and 2.0.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: pdf_schema, args: PdfArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
@@ -332,7 +338,7 @@ tools! {
         phases: ALWAYS, group: Lifecycle, hints: (false, true, false, false) }
     session_create { order: 45, title: "Create session", description: "Create a profiled browser session. On failure with resourceExhausted close an idle session. Requires session:write.",
         capabilities: &[types::Capability::SessionWrite], operation: Some(types::InterfaceOperation::CreateSession), schema: session_create_schema, args: SessionCreateArgs,
-        phases: ALWAYS, group: Lifecycle, hints: (false, false, false, false) }
+        phases: ACT, group: Lifecycle, hints: (false, false, false, false) }
     session_list { order: 46, title: "List sessions", description: "List sessions visible to this principal. Requires session:read.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::ReadSession), schema: empty_schema, args: EmptyArgs,
         phases: ALWAYS, group: Lifecycle, hints: (true, false, false, false) }
@@ -351,7 +357,7 @@ tools! {
     wait_for { order: 50, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 52, title: "Observe retained workflow", description: "Read retained/live accessibility. includeForms adds form_snapshot (page:read). Requires browser:mutate.",
+    workflow_observe { order: 52, title: "Observe retained workflow", description: "Read retained or live accessibility. includeForms adds form_snapshot. Requires page:read.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
     workflow_recover { order: 53, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
@@ -363,7 +369,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_run_schema, args: WorkflowRunArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, true, false, true) }
-    workflow_start { order: 51, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. Requires session:read/write, page:write.",
+    workflow_start { order: 51, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }
 }
