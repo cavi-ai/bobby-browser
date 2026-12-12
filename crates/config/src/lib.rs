@@ -574,6 +574,7 @@ pub struct BrowserConfig {
     /// `timeout_ms`. Larger requests are clamped, not rejected, so a caller cannot
     /// pin a worker lease open indefinitely.
     pub max_js_timeout_ms: u64,
+    pub idle_session_ttl_secs: u64,
 }
 
 impl Default for BrowserConfig {
@@ -592,6 +593,7 @@ impl Default for BrowserConfig {
             max_screenshot_dimension: 16_384,
             max_js_result_bytes: 64 * 1024,
             max_js_timeout_ms: 30_000,
+            idle_session_ttl_secs: 1_800,
         }
     }
 }

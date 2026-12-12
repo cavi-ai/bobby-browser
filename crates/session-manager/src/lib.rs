@@ -304,6 +304,47 @@ impl SessionManager {
             .ok_or_else(|| RuntimeError::NotFound("session".to_string()))
     }
 
+    pub async fn touch(&self, id: &SessionId) {
+        if let Some(session) = self.inner.write().await.get_mut(id) {
+            session.last_used_at = types::WireTimestamp::now();
+        }
+    }
+
+    pub async fn reap_idle_at(
+        &self,
+        max_idle: Duration,
+        now: types::WireTimestamp,
+    ) -> Vec<(SessionId, Vec<PageId>)> {
+        let Ok(ttl) = jiff::SignedDuration::try_from(max_idle) else {
+            return Vec::new();
+        };
+        let expired: Vec<(SessionId, Vec<PageId>)> = {
+            let sessions = self.inner.read().await;
+            sessions
+                .values()
+                .filter(|session| session.last_used_at + ttl <= now)
+                .map(|session| (session.id.clone(), session.page_ids.clone()))
+                .collect()
+        };
+        let mut reaped = Vec::new();
+        for (id, pages) in expired {
+            let still_idle = {
+                let sessions = self.inner.read().await;
+                sessions
+                    .get(&id)
+                    .is_some_and(|session| session.last_used_at + ttl <= now)
+            };
+            if !still_idle {
+                continue;
+            }
+            if self.delete(&id).await.is_ok() {
+                tracing::info!(session_id = %id.0, "session.idle_reaped");
+                reaped.push((id, pages));
+            }
+        }
+        reaped
+    }
+
     pub async fn add_page(&self, id: &SessionId, page_id: PageId) -> Result<(), RuntimeError> {
         let mut guard = self.inner.write().await;
         let session = guard
@@ -359,5 +400,48 @@ impl SessionManager {
             self.persist(&guard);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reap_idle_removes_expired_sessions_and_keeps_touched_ones() {
+        let manager = SessionManager::default();
+        let req = || CreateSessionRequest {
+            profile: "default".into(),
+            proxy: None,
+            execution_policy: ExecutionPolicy::default(),
+            zigzagzig: false,
+        };
+        let s1 = manager.create(req()).await.unwrap();
+        let s2 = manager.create(req()).await.unwrap();
+        let p1 = PageId::new();
+        manager.add_page(&s1.id, p1.clone()).await.unwrap();
+
+        let future = types::WireTimestamp::now() + jiff::SignedDuration::from_secs(600);
+        let kept = manager
+            .reap_idle_at(Duration::from_secs(1_800), future)
+            .await;
+        assert!(kept.is_empty());
+        assert_eq!(manager.list().await.len(), 2);
+
+        {
+            let mut sessions = manager.inner.write().await;
+            sessions.get_mut(&s1.id).unwrap().last_used_at =
+                types::WireTimestamp::now() - jiff::SignedDuration::from_secs(3_600);
+        }
+        manager.touch(&s2.id).await;
+
+        let reaped = manager
+            .reap_idle_at(Duration::from_secs(1_800), types::WireTimestamp::now())
+            .await;
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].0, s1.id);
+        assert_eq!(reaped[0].1, vec![p1]);
+        assert!(manager.get(&s1.id).await.is_err());
+        assert!(manager.get(&s2.id).await.is_ok());
     }
 }
