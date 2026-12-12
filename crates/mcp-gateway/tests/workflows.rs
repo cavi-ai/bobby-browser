@@ -19,7 +19,11 @@ async fn server(dir: &Path) -> Server {
     let token = authority
         .issue(
             PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000031")),
-            vec![Capability::BrowserMutate, Capability::IntentExecute],
+            vec![
+                Capability::BrowserMutate,
+                Capability::IntentExecute,
+                Capability::SessionRead,
+            ],
             types::WireTimestamp::now() + Duration::from_hours(1),
         )
         .await
@@ -179,4 +183,32 @@ async fn workflow_run_names_why_a_workflow_cannot_start() {
     )
     .await;
     assert_eq!(reason(&builtin_resume), "workflowRun", "{builtin_resume}");
+}
+
+#[tokio::test]
+async fn workflow_run_counts_once_with_an_internal_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path());
+    let server = server(dir.path()).await;
+    let run = run(
+        &server,
+        json!({"workflow":"contact","inputs":{"url":"https://example.test/"}}),
+    )
+    .await;
+    assert_eq!(
+        run["result"]["structuredContent"]["steps"][0]["tool"], "navigate",
+        "{run}"
+    );
+
+    let info = server
+        .handle_message(request(
+            4,
+            "tools/call",
+            json!({"name":"runtime_info","arguments":{}}),
+        ))
+        .await
+        .unwrap();
+    let calls = &info["result"]["structuredContent"]["operationalMetrics"]["workflowCalls"];
+    assert_eq!(calls["compositeWorkflow"], 1, "{info}");
+    assert_eq!(calls["mutation"], 0, "{info}");
 }

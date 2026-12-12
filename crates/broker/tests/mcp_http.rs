@@ -111,6 +111,29 @@ async fn mcp_over_http_initializes_and_lists_tools() {
         .collect::<Vec<_>>();
     assert!(names.contains(&"runtime_info"), "{names:?}");
     assert!(names.contains(&"session_create"), "{names:?}");
+
+    let (status, body) = post_mcp(
+        &app,
+        &bearer,
+        tool_call_request(3, "session_list", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["result"]["structuredContent"]["sessions"].is_array(),
+        "{body}"
+    );
+
+    let (status, body) = post_mcp(
+        &app,
+        &bearer,
+        tool_call_request(4, "runtime_info", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let calls = &body["result"]["structuredContent"]["operationalMetrics"]["workflowCalls"];
+    assert_eq!(calls["discovery"], 1, "{body}");
+    assert_eq!(calls["lifecycle"], 1, "{body}");
 }
 
 #[tokio::test]
