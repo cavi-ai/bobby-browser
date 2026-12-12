@@ -5,7 +5,10 @@
 /// Function body with `doc` and `el` bound; `el` is null once the page removed
 /// the field. Resolves once focus has rested on one element for 50 ms (500 ms
 /// at most), to whether focus is on another editable control than `el`.
-pub const FOCUS_SETTLE_SCRIPT: &str = "const focused=()=>{let a=doc.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return a};const editable=a=>a.isContentEditable||a.tagName==='INPUT'||a.tagName==='TEXTAREA';const swapped=a=>Boolean(a&&editable(a)&&(!el||!el.isConnected||(a!==el&&!el.contains(a))));return new Promise(resolve=>{const start=performance.now();let last=focused(),since=start;const poll=()=>{const now=focused(),at=performance.now();if(now!==last){last=now;since=at}if(at-since>=50||at-start>=500){resolve(swapped(now));return}setTimeout(poll,10)};setTimeout(poll,10)});";
+pub const FOCUS_SETTLE_SCRIPT: &str = concat!(
+    include_str!("page_scripts/settle_focus.js"),
+    "\nreturn settleFocus(doc, el);",
+);
 
 /// Function body with `el` bound: whether focus left `el` for a frame from
 /// another origin, such as an inline menu opened as the field took focus.
