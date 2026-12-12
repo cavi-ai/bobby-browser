@@ -78,6 +78,7 @@ const MAX_PENDING_NOTIFICATION_WRITES: usize = 64;
 /// notification branch, so one client pipelining `tools/call` frames without
 /// reading responses cannot grow `pending` without limit.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+const STRUCTURED_ONLY_EXTENSION: &str = "cavi-ai.xyz/structuredOnly";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
@@ -478,6 +479,7 @@ impl Server {
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
+                            "experimental": {(STRUCTURED_ONLY_EXTENSION): {}},
                             "tools": {"listChanged": true},
                             "resources": {"subscribe": false, "listChanged": false},
                             "prompts": {"listChanged": false}
@@ -560,7 +562,13 @@ impl Server {
         if self.shutting_down.load(Ordering::Acquire) {
             cancelled.notify_one();
         }
-        let response = tokio::select! {
+        let legacy_tool_text = method == "tools/call"
+            && params
+                .get("_meta")
+                .and_then(|meta| meta.get(STRUCTURED_ONLY_EXTENSION))
+                .and_then(Value::as_bool)
+                != Some(true);
+        let mut response = tokio::select! {
             biased;
             response = self.dispatch_request(id.clone(), method, params) => response,
             () = cancelled.notified() => error(
@@ -571,6 +579,9 @@ impl Server {
             ),
         };
         self.in_flight.lock().await.remove(&key);
+        if legacy_tool_text {
+            crate::response_projection::prepend_json_text(&mut response);
+        }
         Some(response)
     }
 
@@ -1295,7 +1306,6 @@ impl Server {
                 error["repair"] = repair;
             }
         }
-        let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
         let trusted = self
             .resources
             .list()
@@ -1312,7 +1322,7 @@ impl Server {
             .filter(|item| item.get("kind").and_then(Value::as_str) == Some("screenshot"))
             .filter_map(|item| item.get("artifactId").and_then(Value::as_str))
             .collect::<BTreeSet<_>>();
-        let mut content = vec![json!({"type":"text","text":text})];
+        let mut content = Vec::new();
         let mut images: Vec<Vec<Value>> = Vec::new();
         for artifact_id in referenced.intersection(&trusted) {
             content.push(json!({
@@ -1385,16 +1395,20 @@ impl Server {
                     | "failed"
             )
         );
-        // Images go in while the frame stays under MAX_FRAME_BYTES; the rest
-        // stay readable through their resource links.
-        let frame_len = |content: &Vec<Value>| {
-            serde_json::to_vec(&success(
-                id.clone(),
-                json!({"content":content,"structuredContent":value,"isError":is_error}),
-            ))
-            .map_or(usize::MAX, |bytes| bytes.len())
-        };
-        let mut room = MAX_FRAME_BYTES.saturating_sub(frame_len(&content));
+        let mut response = success(
+            id,
+            json!({"content":content,"structuredContent":value,"isError":is_error}),
+        );
+        if images.is_empty() {
+            return response;
+        }
+        crate::response_projection::prepend_json_text(&mut response);
+        let mut room = MAX_FRAME_BYTES
+            .saturating_sub(serde_json::to_vec(&response).map_or(usize::MAX, |bytes| bytes.len()));
+        let content = response["result"]["content"]
+            .as_array_mut()
+            .expect("tool content array");
+        content.remove(0);
         for group in images {
             let size = group
                 .iter()
@@ -1405,14 +1419,7 @@ impl Server {
                 content.extend(group);
             }
         }
-        success(
-            id,
-            json!({
-                "content":content,
-                "structuredContent":value,
-                "isError":is_error
-            }),
-        )
+        response
     }
 
     /// Record that a Boundary submit completed within a workflow at the
@@ -2508,25 +2515,6 @@ fn attach_evidence_key(response: &mut Value, caller_key: &str) {
         .cloned()
         .unwrap_or(Value::Null);
     outcome["evidenceKey"] = json!({"callerKey": caller_key, "url": url, "sha256": sha256});
-    sync_structured_text(response);
-}
-
-/// Keeps the text block identical to `structuredContent` after a change.
-fn sync_structured_text(response: &mut Value) {
-    let Some(result) = response.get_mut("result") else {
-        return;
-    };
-    let Some(text) = result.get("structuredContent").map(Value::to_string) else {
-        return;
-    };
-    if let Some(block) = result
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-        .and_then(|content| content.first_mut())
-        .filter(|block| block["type"] == "text")
-    {
-        block["text"] = Value::String(text);
-    }
 }
 
 fn collect_artifact_ids(value: &Value, found: &mut BTreeSet<String>) {

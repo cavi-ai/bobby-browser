@@ -67,6 +67,34 @@ async fn initialize(server: &Server) {
 }
 
 #[tokio::test]
+async fn structured_only_tool_output_is_opt_in_per_request() {
+    let server = fixture_server(vec![Capability::SessionRead]).await;
+    let compact = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_list","_meta":{"cavi-ai.xyz/structuredOnly":true}}),
+        ))
+        .await
+        .unwrap();
+    let legacy = server
+        .handle_message(request(3, "tools/call", json!({"name":"session_list"})))
+        .await
+        .unwrap();
+
+    let value = &compact["result"]["structuredContent"];
+    assert_eq!(value, &json!({"sessions":[]}));
+    assert_eq!(compact["result"]["content"], json!([]));
+    assert_eq!(compact["result"]["isError"], false);
+    assert_eq!(legacy["result"]["structuredContent"], *value);
+    assert_eq!(
+        legacy["result"]["content"],
+        json!([{"type":"text","text":value.to_string()}]),
+    );
+    assert!(compact.to_string().len() < legacy.to_string().len());
+}
+
+#[tokio::test]
 async fn challenge_tools_answer_a_call_instead_of_dropping_the_connection() {
     let server = fixture_server(vec![
         Capability::BrowserMutate,
