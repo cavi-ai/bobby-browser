@@ -39,6 +39,7 @@ def record(index=0, *, success=True, purpose="Choose Search", step="step", journ
             "action": {"kind": "clickCandidate", "index": index},
         },
         "success": success,
+        "label_evidence": "verifiedTarget" if success else "confirmedAbsent",
         "journey": journey,
         "step": step,
         "privacy_version": 1,

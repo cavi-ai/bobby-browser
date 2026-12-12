@@ -25,6 +25,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from corpus import (
+    corpus_privacy_errors, label_exclusion, model_response, normalize_corpus_example,
+    selected_index, supervised_examples,
+)
+import selector_contract
+
 
 @dataclass
 class MLXFineTuneConfig:
@@ -88,182 +94,19 @@ def build_prompt(example: dict, schema: str = "candidate") -> str:
     return f"{system}\n\n{user_text}"
 
 
-V1_STABLE_PREFIX = """BOBBY-VISION/1
-ROLE: element selector for a browser automation runtime
-RULES: reply with ONLY the index of the element that satisfies the task. No text, no JSON, no explanation. If nothing fits, reply -1."""
-
-
 def build_v1_prompt(example: dict) -> str:
-    """The BOBBY-VISION/1 wire format: stable prefix + varying block."""
-    example = normalize_corpus_example(example)
-    block = f"TASK: {example['purpose']}"
-    # The intent's role hint narrows the candidate space ("Submit the form"
-    # -> the button), exactly as LocateIntent.hints.role carries in
-    # production. Emitted only when present.
-    hint_role = example.get("hint_role")
-    if hint_role:
-        block += f"\nHINT: role={hint_role}"
-    if example.get("context_url"):
-        block += f"\nPAGE: {example['context_url']}"
-    candidates = example.get("context_candidates") or []
-    if candidates:
-        rows = "\n".join(f"{i}|{c['role']}|{c['name']}" for i, c in enumerate(candidates))
-        block += f"\nELEMENTS:\n{rows}"
-    return f"{V1_STABLE_PREFIX}\n\n{block}"
+    row = normalize_corpus_example(example)
+    return selector_contract.build_prompt(
+        row["purpose"], row.get("context_url"), row.get("context_candidates") or [],
+    )
 
 
 def build_v1_completion(example: dict) -> str:
-    """Bare index ground truth; -1 when the example has no valid target."""
-    index = selected_index(example)
-    return str(-1 if index is None else index)
-
-
-def normalize_corpus_example(example: dict) -> dict:
-    """Normalize the serialized Rust corpus schema without guessing payload fields."""
-    normalized = dict(example)
-    for camel, snake in (
-        ("intentKind", "intent_kind"),
-        ("contextUrl", "context_url"),
-        ("contextCandidates", "context_candidates"),
-        ("targetIndex", "target_index"),
-        ("modelResponse", "model_response"),
-        ("outcomeStage", "outcome_stage"),
-        ("privacyVersion", "privacy_version"),
-    ):
-        if camel in example and snake in example and example[camel] != example[snake]:
-            raise ValueError(f"conflicting {camel}/{snake} fields")
-        if camel in example:
-            normalized[snake] = example[camel]
-    context = normalized.get("context")
-    if isinstance(context, dict):
-        for source, target in (
-            ("url", "context_url"),
-            ("candidates", "context_candidates"),
-            ("recentCommandKinds", "context_recent_commands"),
-        ):
-            if source not in context:
-                continue
-            if target in normalized and normalized[target] != context[source]:
-                raise ValueError(f"conflicting context.{source}/{target} fields")
-            normalized[target] = context[source]
-    return normalized
-
-
-def corpus_privacy_errors(example: dict) -> list[str]:
-    """Return reasons a record is unsafe to persist or train on."""
-    example = normalize_corpus_example(example)
-    errors = []
-    if example.get("privacy_version") != 1:
-        errors.append("privacy_version must be 1")
-
-    url = example.get("context_url")
-    if url:
-        from urllib.parse import urlsplit
-
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            errors.append("unsafe context_url")
-        previous_sensitive = False
-        for segment in parsed.path.split("/"):
-            compact = "".join(ch for ch in segment if ch.isalnum())
-            uuid_shape = len(segment) == 36 and all(
-                segment[index] == "-" for index in (8, 13, 18, 23)
-            )
-            if previous_sensitive and segment != ":id":
-                errors.append("unsafe context_url path segment")
-            elif uuid_shape or (
-                len(segment) >= 24
-                and len(compact) * 10 >= len(segment) * 8
-                and any(ch.isdigit() for ch in segment)
-                and any(ch.isalpha() for ch in segment)
-            ):
-                errors.append("unsafe context_url path segment")
-            previous_sensitive = segment.lower() in {
-                "auth", "code", "credential", "invite", "key", "magic",
-                "password", "reset", "secret", "session", "token",
-            }
-
-    action = model_response(example).get("action") or {}
-    if action.get("kind") in ("typeText", "extractValue") or any(
-        field in action for field in ("text", "value")
-    ):
-        errors.append("payload-bearing action is forbidden")
-
-    forbidden_fields = {
-        "password",
-        "token",
-        "secret",
-        "authorization",
-        "cookie",
-        "modeltext",
-        "modelextracted",
-        "errormessage",
-    }
-    opaque_metadata_fields = {
-        "imageb64",
-        "imagehash",
-        "contexturl",
-        "timestamp",
-    }
-
-    def inspect(value, path="record"):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                compact = "".join(ch for ch in key.lower() if ch.isalnum())
-                if compact in forbidden_fields:
-                    errors.append(f"forbidden sensitive field {path}.{key}")
-                if compact not in opaque_metadata_fields:
-                    inspect(child, f"{path}.{key}")
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                inspect(child, f"{path}[{index}]")
-        elif isinstance(value, str):
-            lower = value.lower()
-            explicit = any(
-                marker in lower
-                for marker in ("bearer ", "basic ", "sk-", "ghp_", "github_pat_", "akia")
-            )
-            tokens = [token.strip("\"'()[]{}<>,;:!?") for token in value.split()]
-            email = any(
-                "@" in token and "." in token.rsplit("@", 1)[-1]
-                for token in tokens
-            )
-            high_entropy = any(
-                len(token) >= 24
-                and sum(ch.isalnum() for ch in token) * 10 >= len(token) * 8
-                and any(ch.isdigit() for ch in token)
-                and any(ch.isalpha() for ch in token)
-                for token in tokens
-            )
-            if explicit or email or high_entropy:
-                errors.append(f"sensitive value at {path}")
-
-    inspect(example)
-    return list(dict.fromkeys(errors))
-
-
-def supervised_examples(examples: list, schema: str = "candidate") -> list:
-    """Exclude diagnostic failure records from supervised model paths.
-
-    V1 keeps abstain-labeled negatives (success=False with no target
-    index): their completion is "-1", which is valid supervision for the
-    abstain class, not a diagnostic (whitepaper §4e/§4f). Other schemas
-    have no abstain target, so all failed records stay excluded.
-    """
-    supervised = []
-    for example in examples:
-        normalized = normalize_corpus_example(example)
-        if normalized.get("success") is True:
-            supervised.append(normalized)
-        elif schema == "v1" and selected_index(normalized) is None:
-            supervised.append(normalized)
-    return supervised
+    row = normalize_corpus_example(example)
+    reason = label_exclusion(row)
+    if reason or corpus_privacy_errors(row):
+        raise ValueError(f"not supervised: {reason or 'privacy'}")
+    return "-1" if row["label_evidence"] == "confirmedAbsent" else str(row["target_index"])
 
 
 def deduplicate_examples(examples: list) -> list:
@@ -283,23 +126,6 @@ def deduplicate_examples(examples: list) -> list:
         seen.add(identity)
         unique.append(example)
     return unique
-
-
-def selected_index(example: dict):
-    """Read the corpus boundary explicitly (Rust camelCase or legacy snake_case)."""
-    camel = example.get("targetIndex")
-    snake = example.get("target_index")
-    if camel is not None and snake is not None and camel != snake:
-        raise ValueError("conflicting target index fields")
-    return camel if camel is not None else snake
-
-
-def model_response(example: dict) -> dict:
-    camel = example.get("modelResponse")
-    snake = example.get("model_response")
-    if camel is not None and snake is not None and camel != snake:
-        raise ValueError("conflicting model response fields")
-    return camel if camel is not None else (snake or {})
 
 
 def build_completion(example: dict, schema: str = "candidate") -> str:
@@ -352,7 +178,7 @@ def build_completion(example: dict, schema: str = "candidate") -> str:
     return json.dumps(out)
 
 
-def load_examples(path: str, schema: str = "candidate") -> list:
+def load_examples(path: str, schema: str = "candidate", excluded=None) -> list:
     examples = []
     with open(path, "r") as f:
         for line in f:
@@ -362,7 +188,7 @@ def load_examples(path: str, schema: str = "candidate") -> list:
                 if errors:
                     raise ValueError("unsafe corpus record: " + "; ".join(errors))
                 examples.append(example)
-    return deduplicate_examples(supervised_examples(examples, schema))
+    return deduplicate_examples(supervised_examples(examples, schema, excluded))
 
 
 def write_mlx_dataset(examples: list, out_dir: Path, train_ratio: float, seed: int, schema: str = "candidate") -> dict:
@@ -377,6 +203,8 @@ def write_mlx_dataset(examples: list, out_dir: Path, train_ratio: float, seed: i
     split = int(len(records) * train_ratio)
     train, valid = records[:split], records[split:]
 
+    if not train or not valid:
+        raise ValueError("need nonempty train and validation partitions")
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, rows in (("train", train), ("valid", valid)):
         with open(out_dir / f"{name}.jsonl", "w") as f:
@@ -435,7 +263,9 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
 
     with open(config.input_path) as corpus_source:
         corpus_records = sum(1 for line in corpus_source if line.strip())
-    examples = load_examples(config.input_path, config.schema)
+    excluded = {}
+    examples = load_examples(config.input_path, config.schema, excluded)
+    print("Excluded diagnostics:", excluded)
     if not examples:
         raise SystemExit(f"no training examples in {config.input_path}")
 

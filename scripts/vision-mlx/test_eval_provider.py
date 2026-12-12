@@ -49,6 +49,8 @@ WINDOWS = [
         "contextCandidates": CANDIDATES,
         "targetIndex": 1,
         "success": True,
+        "privacy_version": 1,
+        "label_evidence": "verifiedTarget",
     },
     {
         "purpose": "Go to Overview",
@@ -58,6 +60,8 @@ WINDOWS = [
         "context_candidates": CANDIDATES,
         "target_index": 0,
         "success": True,
+        "privacy_version": 1,
+        "label_evidence": "verifiedTarget",
     },
     {
         "purpose": "Delete the account",
@@ -67,7 +71,8 @@ WINDOWS = [
         "context_candidates": CANDIDATES,
         "target_index": None,
         "success": False,
-        "outcome_stage": "visionRejectionFloor",
+        "privacy_version": 1,
+        "label_evidence": "confirmedAbsent",
     },
 ]
 
