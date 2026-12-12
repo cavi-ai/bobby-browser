@@ -21,6 +21,7 @@ def record(**overrides):
         "target_index": 0,
         "model_response": {"confidence": 1.0, "action": {"kind": "click"}},
         "success": True,
+        "label_evidence": "verifiedTarget",
         "journey": "unit",
         "step": "s",
         "privacy_version": 1,
@@ -34,7 +35,7 @@ def negative(purpose, **overrides):
         "purpose": purpose,
         "target_index": None,
         "success": False,
-        "outcome_stage": "visionRejectionFloor",
+        "label_evidence": "confirmedAbsent",
     }
     base.update(overrides)
     return record(**base)

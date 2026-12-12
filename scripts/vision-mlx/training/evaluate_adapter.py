@@ -432,8 +432,12 @@ def main():
 
     from fine_tune_vision import FineTuneConfig, VisionEvaluator
 
-    with open(args.input, "r") as f:
-        examples = supervised_examples([json.loads(line) for line in f if line.strip()], args.schema)
+    excluded = {}
+    with open(args.input) as f:
+        examples = supervised_examples((json.loads(line) for line in f if line.strip()), args.schema, excluded)
+    print("Excluded diagnostics:", excluded)
+    if not examples:
+        raise SystemExit("no eligible evaluation examples")
     if args.limit:
         examples = examples[: args.limit]
     print(f"Evaluating {len(examples)} examples on {args.model}"
@@ -455,6 +459,7 @@ def main():
 
     if args.schema == "v1":
         results = v1_metrics(predictions, examples)
+        results["excluded"] = excluded
         print("\n=== V1 Evaluation ===")
         print(f"Examples: {results['total_examples']} "
               f"({results['positive_examples']} positive, {results['negative_examples']} negative)")

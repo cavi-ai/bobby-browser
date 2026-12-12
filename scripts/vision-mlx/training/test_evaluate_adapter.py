@@ -17,14 +17,14 @@ from evaluate_adapter import (
     parse_v1_response,
     v1_metrics,
 )
-from mlx_finetune import build_completion, build_prompt, load_examples
+from mlx_finetune import build_completion, build_prompt, load_examples, supervised_examples
 
 
 class MixedActionEvaluationTests(unittest.TestCase):
     def test_generate_predictions_skips_diagnostics_before_prompt_and_completion(self):
         diagnostic = {"success": False, "targetIndex": 1, "modelResponse": {"action": {"kind": "typeIntoCandidate", "index": 1}}}
         successful = {
-            "success": True,
+            "success": True, "privacyVersion": 1, "labelEvidence": "verifiedTarget",
             "purpose": "Choose B",
             "intentKind": "locate",
             "stuck": "targetAmbiguous",
@@ -55,14 +55,41 @@ class MixedActionEvaluationTests(unittest.TestCase):
                 corpus.flush()
                 self.assertEqual(load_examples(corpus.name), [])
 
-    def test_v1_keeps_abstain_negatives_as_supervised(self):
-        # V1's abstain class is trained on failed records with no target:
-        # their completion is "-1". A schema-blind success filter silently
-        # drops the class (whitepaper §4e/§4f).
+    def test_only_independent_labels_produce_v1_completions(self):
+        row = {
+            "privacyVersion": 1, "purpose": "Select Save", "intentKind": "locate",
+            "contextCandidates": [{"role": "button", "name": "Save"}],
+        }
+        verified = dict(row, labelEvidence="verifiedTarget", success=True, targetIndex=0)
+        absent = dict(row, labelEvidence="confirmedAbsent", success=False, purpose="Select Cancel")
+        excluded = [
+            dict(row, success=False, outcomeStage="visionActFailed"),
+            dict(row, success=None),
+            dict(row, success=True),
+            dict(row, success=True, targetIndex=0),
+            dict(row, success=False, outcomeStage="visionRejectionFloor"),
+            dict(verified, targetIndex=True),
+            dict(verified, targetIndex=1),
+            dict(verified, contextCandidates=row["contextCandidates"] * 2),
+            dict(verified, intentKind="extract"),
+            dict(verified, contextCandidates=row["contextCandidates"] * 6),
+            dict(absent, targetIndex=0),
+            dict(absent, outcomeStage="scriptedAmbiguous"),
+        ]
+        for example in excluded:
+            with self.subTest(example=example), self.assertRaises(ValueError):
+                build_completion(example, "v1")
+        reasons = {}
+        rows = supervised_examples([*excluded, verified, absent], "v1", reasons)
+        self.assertEqual([build_completion(e, "v1") for e in rows], ["0", "-1"])
+        self.assertEqual(sum(reasons.values()), len(excluded))
+        self.assertEqual(reasons["ambiguous"], 2)
+
+    def test_v1_keeps_confirmed_negatives_as_supervised(self):
         negative = {
             "privacyVersion": 1,
             "success": False,
-            "outcomeStage": "visionRejectionFloor",
+            "labelEvidence": "confirmedAbsent",
             "purpose": "the button that moves forward",
             "intentKind": "locate",
             "contextCandidates": [{"role": "button", "name": "Cancel"}],
