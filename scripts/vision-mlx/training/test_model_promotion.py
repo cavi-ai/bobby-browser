@@ -87,6 +87,70 @@ class ModelPromotionTests(unittest.TestCase):
             predictions = [{"prediction": {"action": {"index": r.get("target_index", -1)}}} for r in cases]
             self.suites[name] = {"metrics": v1_metrics(predictions, cases), "floors": dict(floors)}
 
+    def test_shadow_requires_pinned_model_bytes_and_selector_schema(self):
+        from site_shadow import check_identity, snapshot_digest
+
+        base = self.root / "model"
+        base.mkdir()
+        (base / "config.json").write_text("{}")
+        weights = base / "model.safetensors"
+        weights.write_bytes(b"base")
+        sha = snapshot_digest(base)
+        metadata = dict(self.metadata, snapshot_sha256=sha)
+        check_identity(metadata, "local/base", sha)
+        for change in ({"schema": "candidate"}, {"base_model": "other"},
+                       {"training_corpus": {"prompt_version": "unknown"}}):
+            with self.assertRaises(ValueError):
+                check_identity({**metadata, **change}, "local/base", sha)
+        weights.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check_identity(metadata, "local/base", snapshot_digest(base))
+
+    def test_shadow_rejects_a_foreign_profile_origin_and_reused_run_before_loading(self):
+        from site_shadow import read_scope, prepare, snapshot_digest
+        from types import SimpleNamespace
+
+        def capture(step, visit=1, journey="primary"):
+            row = record(step=step, journey=journey)
+            row.pop("context_url")
+            return dict(row, site_id="a"*64, profile_id="b"*64, corpus_schema="selector/1",
+                        run_id=step + str(visit), timestamp=f"2026-01-0{visit}T00:00:00Z")
+
+        def write(path, *rows):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        write(self.corpus, capture("a"), capture("b"))
+        for profile, site in [("b"*64,"c"*64),("c"*64,"a"*64)]:
+            with self.assertRaisesRegex(ValueError, "profile or origin"):
+                read_scope(self.corpus, profile, site)
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+        rows, sha = load_snapshot(self.corpus)
+        _, _, manifest = training_manifest(rows, sha, "v1", .5, 42)
+        config = MLXFineTuneConfig(model_name="local/base", schema="v1")
+        meta = dict(build_training_metadata(config, manifest), snapshot_sha256=snapshot_digest(snapshot))
+        (self.adapter / "metadata.json").write_text(json.dumps(meta))
+        args = SimpleNamespace(corpus=self.corpus, later=self.root / "later.jsonl",
+            unseen=self.heldout, snapshot=snapshot, adapter=self.adapter, profile_id="b"*64,
+            site_id="a"*64, model="local/base", adapter_sha256=adapter_digest(self.adapter), max_calls=4)
+        write(args.later, capture("a", 2))
+        write(args.unseen, capture("c", 3, "unseen"))
+        suites, known, hashes = prepare(args)
+        self.assertEqual(len(known), 2)
+        self.assertEqual(set(suites), {"later", "unseen"})
+        self.assertEqual(hashes["adapter"], args.adapter_sha256)
+        with self.assertRaisesRegex(ValueError, "call budget"):
+            prepare(SimpleNamespace(**{**vars(args), "max_calls": 3}))
+        write(args.later, capture("a", 1))
+        with self.assertRaisesRegex(ValueError, "shared run"):
+            prepare(args)
+        write(args.later, capture("a", 2))
+        (self.adapter / "adapters.safetensors").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "adapter bytes"):
+            prepare(args)
+
     def tearDown(self):
         self.temp.cleanup()
 

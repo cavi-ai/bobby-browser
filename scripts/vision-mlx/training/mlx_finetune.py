@@ -1,19 +1,7 @@
 #!/usr/bin/env python3
-"""
-MLX LoRA fine-tuning for Bobby's action-prediction model.
+"""Train a text selector from verified, independently split decisions.
 
-Converts Bobby training data (screenshot context + expected action JSON) into
-mlx-lm's CompletionsDataset format and runs LoRA fine-tuning on a text model.
-The prompt carries the page context (url, candidates, stuck state); the
-completion is the action JSON. Images stay on the Ollama inference path until
-MLX vision-encoder support lands.
-
-Usage:
-    python mlx_finetune.py \
-        --model mlx-community/Qwen2.5-7B-Instruct-4bit \
-        --input data/training_data.jsonl \
-        --output models/ \
-        --iters 300 --lora-rank 16
+See TRAINING_RECIPE.md for the capture and evaluation commands.
 """
 
 import argparse
@@ -36,7 +24,7 @@ import selector_contract
 @dataclass
 class MLXFineTuneConfig:
     model_name: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
-    input_path: str = "data/training_data.jsonl"
+    input_path: str = "data/oos_train.jsonl"
     output_dir: str = "models"
     iters: int = 300
     batch_size: int = 4
@@ -53,7 +41,8 @@ class MLXFineTuneConfig:
     seed: int = 42
     mask_prompt: bool = True
     train_ratio: float = 0.9
-    schema: str = "candidate"  # candidate index is the privacy-safe corpus boundary
+    schema: str = "candidate"
+    snapshot: Path | None = None
 
 
 SYSTEM_PROMPT = (
@@ -98,7 +87,7 @@ def build_prompt(example: dict, schema: str = "candidate") -> str:
 def build_v1_prompt(example: dict) -> str:
     row = normalize_corpus_example(example)
     return selector_contract.build_prompt(
-        row["purpose"], row.get("context_url"), row.get("context_candidates") or [],
+        row["purpose"], row.get("context_candidates") or [],
     )
 
 
@@ -229,6 +218,20 @@ def build_training_metadata(config: MLXFineTuneConfig, manifest: dict) -> dict:
     }
 
 
+def snapshot_digest(root: Path) -> str:
+    """Bind local MLX weights, config, tokenizer and chat template by content."""
+    if not root.is_dir() or not (root / "config.json").is_file() or not any(root.glob("*.safetensors")):
+        raise ValueError("expected a local MLX model snapshot")
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        name = path.relative_to(root).as_posix().encode()
+        digest.update(len(name).to_bytes(4, "big"))
+        digest.update(name)
+        with path.open("rb") as file:
+            digest.update(hashlib.file_digest(file, "sha256").digest())
+    return digest.hexdigest()
+
+
 def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
     import types
 
@@ -255,7 +258,8 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
         print(f"Dataset: {len(training)} train, {len(validation)} valid")
 
         print(f"Loading model: {config.model_name}")
-        model, tokenizer = load(config.model_name)
+        pinned = snapshot_digest(config.snapshot) if config.snapshot else None
+        model, tokenizer = load(str(config.snapshot or config.model_name))
 
         model.freeze()
         lora_config = {
@@ -299,6 +303,10 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
         )
 
         metadata = build_training_metadata(config, manifest)
+        if pinned:
+            if snapshot_digest(config.snapshot) != pinned:
+                raise ValueError("base snapshot changed during training")
+            metadata["snapshot_sha256"] = pinned
         (output_path / "metadata.json").write_text(json.dumps(metadata, indent=2))
 
         # mlx_lm.load(adapter_path=...) requires adapter_config.json beside
@@ -323,8 +331,9 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="Bobby MLX LoRA fine-tuning")
+    parser.add_argument("--snapshot", type=Path, help="Pinned local MLX snapshot for offline shadow evaluation")
     parser.add_argument("--model", default="mlx-community/Qwen2.5-7B-Instruct-4bit", help="MLX model (HF repo or local path)")
-    parser.add_argument("--input", default="data/training_data.jsonl", help="Bobby training data JSONL")
+    parser.add_argument("--input", required=True, help="Reviewed training partition JSONL")
     parser.add_argument("--output", default="models", help="Output directory")
     parser.add_argument("--iters", type=int, default=300, help="Training iterations")
     parser.add_argument("--batch-size", type=int, default=4, help="Batch size")
@@ -340,6 +349,7 @@ def main():
 
     config = MLXFineTuneConfig(
         model_name=args.model,
+        snapshot=args.snapshot,
         input_path=args.input,
         output_dir=args.output,
         iters=args.iters,
