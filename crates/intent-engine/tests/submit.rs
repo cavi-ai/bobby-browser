@@ -22,6 +22,8 @@ struct CallLog {
     candidates_after_click: Option<Vec<Candidate>>,
     /// A response replaces the rejected form while the network settles.
     clear_form_on_network_quiet: bool,
+    observe_submit_disappearance: bool,
+    observe_rejection: bool,
 }
 
 struct FakeBrowser {
@@ -93,37 +95,53 @@ impl IntentBrowser for FakeBrowser {
         _page_id: &PageId,
         command: &WaitForCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        let settling = self
-            .calls
-            .lock()
-            .expect("call log")
-            .clear_form_on_network_quiet;
-        if settling {
+        let (clear_form, observe_disappearance, observe_rejection, clicked) = {
+            let mut log = self.calls.lock().expect("call log");
+            log.waits.push(command.clone());
+            (
+                log.clear_form_on_network_quiet,
+                log.observe_submit_disappearance,
+                log.observe_rejection,
+                !log.clicks.is_empty(),
+            )
+        };
+        if observe_disappearance {
+            if let WaitCondition::Element { state, .. } = command.condition {
+                return match (clicked, state) {
+                    (false, types::ElementState::Attached)
+                    | (true, types::ElementState::Detached) => Ok(Vec::new()),
+                    _ => {
+                        tokio::time::sleep(std::time::Duration::from_millis(command.timeout_ms))
+                            .await;
+                        Err(unsupported("submit control did not change"))
+                    }
+                };
+            }
+        }
+        if clear_form || observe_rejection {
             match &command.condition {
                 WaitCondition::Element { .. } => {
                     tokio::time::sleep(std::time::Duration::from_millis(command.timeout_ms)).await;
                     return Err(unsupported("submit control still visible"));
                 }
-                WaitCondition::NetworkQuiet { .. } => {
-                    self.calls.lock().expect("call log").form_snapshot =
-                        Some(types::FormSnapshot {
-                            schema_version: types::FORM_SNAPSHOT_SCHEMA_VERSION,
-                            page_id: PageId::new(),
-                            forms: Vec::new(),
-                            unowned_controls: Vec::new(),
-                            truncated: false,
-                            page_busy: false,
-                        });
+                WaitCondition::NetworkQuiet { idle_ms, .. } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(*idle_ms)).await;
+                    if clear_form {
+                        self.calls.lock().expect("call log").form_snapshot =
+                            Some(types::FormSnapshot {
+                                schema_version: types::FORM_SNAPSHOT_SCHEMA_VERSION,
+                                page_id: PageId::new(),
+                                forms: Vec::new(),
+                                unowned_controls: Vec::new(),
+                                truncated: false,
+                                page_busy: false,
+                            });
+                    }
                     return Ok(Vec::new());
                 }
                 _ => {}
             }
         }
-        self.calls
-            .lock()
-            .expect("call log")
-            .waits
-            .push(command.clone());
         if let Some(error) = &self.wait_error {
             return Err(error.clone());
         }
@@ -571,7 +589,7 @@ fn email_snapshot(valid: bool) -> types::FormSnapshot {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn implicit_submit_reads_validation_after_the_response_settles() {
     let calls = Arc::new(Mutex::new(CallLog {
         form_snapshot: Some(email_snapshot(false)),
@@ -610,6 +628,49 @@ async fn implicit_submit_reads_validation_after_the_response_settles() {
         )),
         "the pre-response invalid form must not reject the submit: {evidence:?}"
     );
+    assert_eq!(calls.lock().expect("call log").clicks.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn implicit_rejection_can_settle_before_the_rejection_floor() {
+    let calls = Arc::new(Mutex::new(CallLog {
+        form_snapshot: Some(email_snapshot(false)),
+        observe_rejection: true,
+        ..CallLog::default()
+    }));
+    let browser = FakeBrowser {
+        candidates: Arc::new(vec![button("Submit")]),
+        calls: Arc::clone(&calls),
+        click_evidence: Vec::new(),
+        click_error: None,
+        wait_evidence: Vec::new(),
+        wait_error: None,
+    };
+    let started = tokio::time::Instant::now();
+    let outcome = IntentEngine::execute(
+        &IntentCommand::SubmitAndVerify(SubmitAndVerifyIntent {
+            purpose: "Submit".into(),
+            hints: IntentHints {
+                role: Some("button".into()),
+                ..IntentHints::default()
+            },
+            expected_state: None,
+        }),
+        &PageId::new(),
+        &browser,
+        &VisionContext::default(),
+    )
+    .await;
+    let IntentOutcome::Failed { error, evidence } = outcome else {
+        panic!("expected validation rejection: {outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::VerificationFailed);
+    assert_eq!(
+        settlement_outcomes(&evidence),
+        [types::SubmitSettlementOutcome::ValidationRejected]
+    );
+    let elapsed = started.elapsed().as_millis();
+    assert!((1_000..1_200).contains(&elapsed), "rejected in {elapsed}ms");
     assert_eq!(calls.lock().expect("call log").clicks.len(), 1);
 }
 
@@ -1202,4 +1263,48 @@ async fn submit_and_verify_skips_the_pre_check_for_url_conditions() {
     let log = calls.lock().expect("call log");
     assert_eq!(log.clicks.len(), 1);
     assert_eq!(log.waits.len(), 1, "no pre-check wait for url conditions");
+}
+
+#[tokio::test(start_paused = true)]
+async fn submit_disappearance_checks_the_live_control_without_waiting_for_a_timeout() {
+    let calls = Arc::new(Mutex::new(CallLog {
+        observe_submit_disappearance: true,
+        ..CallLog::default()
+    }));
+    let browser = FakeBrowser {
+        candidates: Arc::new(vec![button("Submit")]),
+        calls: Arc::clone(&calls),
+        click_evidence: Vec::new(),
+        click_error: None,
+        wait_evidence: Vec::new(),
+        wait_error: None,
+    };
+    let expected_state = WaitForCommand {
+        condition: WaitCondition::Element {
+            target: Box::new(TargetSpec {
+                css: Some("#Submit".into()),
+                ..TargetSpec::default()
+            }),
+            state: types::ElementState::Detached,
+        },
+        timeout_ms: 5_000,
+    };
+    let started = tokio::time::Instant::now();
+    let outcome = IntentEngine::execute(
+        &submit("Submit", Some("button"), expected_state.clone()),
+        &PageId::new(),
+        &browser,
+        &VisionContext::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, IntentOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let elapsed = started.elapsed().as_millis();
+    assert!(elapsed < 200, "submit took {elapsed}ms");
+    let log = calls.lock().expect("call log");
+    assert_eq!(log.clicks.len(), 1);
+    assert_eq!(log.waits.len(), 2);
+    assert_eq!(log.waits[1], expected_state);
 }

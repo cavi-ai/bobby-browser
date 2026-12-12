@@ -82,11 +82,12 @@ pub(super) async fn await_change(
                 });
             }
         }
-        // Read validation after the response has settled. Reusing a snapshot
-        // taken before this wait can reject a form the response just replaced.
-        let check_rejection = started.elapsed() >= REJECTION_AFTER
+        // Quiet can start before the rejection floor; the form read must follow it.
+        let check_rejection = started.elapsed()
+            >= REJECTION_AFTER - Duration::from_millis(NETWORK_QUIET_MS)
             && (tokio::time::Instant::now() >= deadline
-                || network_quiet(page_id, browser, CONTROL_POLL_MS * 2).await);
+                || network_quiet(page_id, browser, CONTROL_POLL_MS * 2).await)
+            && started.elapsed() >= REJECTION_AFTER;
         let mut settlement = read_settlement(page_id, browser, before).await;
         if changed_fields(page_id, browser, &settlement)
             .await
