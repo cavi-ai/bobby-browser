@@ -672,6 +672,7 @@ async fn bootstrap_listener_with<T, Clock, Build, BuildFuture, Bind, BindFuture>
     Option<CdpBootstrap>,
     gateway::Lifecycle,
     RuntimeService,
+    interface_core::SessionOwnershipRecorder,
 )>
 where
     Clock: Fn() -> types::WireTimestamp,
@@ -813,15 +814,39 @@ where
         cdp_bootstrap,
         gateway_lifecycle,
         impact_runtime,
+        recorder,
     ))
+}
+
+fn spawn_idle_session_reaper(
+    runtime: RuntimeService,
+    recorder: interface_core::SessionOwnershipRecorder,
+    idle_ttl_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if idle_ttl_secs == 0 {
+        return None;
+    }
+    let ttl = std::time::Duration::from_secs(idle_ttl_secs);
+    let interval = std::time::Duration::from_secs((idle_ttl_secs / 4).clamp(15, 60));
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            for id in runtime.reap_idle_sessions(ttl).await {
+                recorder.release_session(&id);
+            }
+        }
+    }))
 }
 
 pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Result<()> {
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
-    let (app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, runtime) =
+    let (app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, runtime, recorder) =
         bootstrap_listener_with(
             config,
             startup,
@@ -840,6 +865,7 @@ pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Res
         .await?;
     let cdp_listen = spawn_configured_cdp(&cdp_config, cdp_bootstrap).await?;
     runtime.sessions.activate_ledger().await;
+    let reaper_handle = spawn_idle_session_reaper(runtime, recorder, idle_session_ttl_secs);
     let run_handle = {
         let scheduler = Arc::clone(&scheduler);
         tokio::spawn(async move { scheduler.run().await })
@@ -854,6 +880,9 @@ pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Res
         drain_after_signal(shutdown_timeout),
     )
     .await;
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
     gateway_lifecycle.drain(shutdown_timeout).await;
     jobs::shutdown_scheduler(&scheduler, run_handle, shutdown_timeout).await;
     if let Some(cdp) = cdp_listen {
@@ -1479,8 +1508,9 @@ where
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
-    let (mut app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, impact_runtime) =
+    let (mut app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, impact_runtime, recorder) =
         bootstrap_listener_with(
             config,
             startup,
@@ -1500,6 +1530,7 @@ where
     }
     let cdp_listen = spawn_configured_cdp(&cdp_config, cdp_bootstrap).await?;
     impact_runtime.sessions.activate_ledger().await;
+    let reaper_handle = spawn_idle_session_reaper(impact_runtime, recorder, idle_session_ttl_secs);
     let run_handle = {
         let scheduler = Arc::clone(&scheduler);
         tokio::spawn(async move { scheduler.run().await })
@@ -1533,6 +1564,9 @@ where
         },
     )
     .await;
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
     gateway_lifecycle.drain(shutdown_timeout).await;
     jobs::shutdown_scheduler(&scheduler, run_handle, shutdown_timeout).await;
     if let Some(cdp) = cdp_listen {
