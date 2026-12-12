@@ -2715,6 +2715,7 @@ impl FirefoxCompanionWorker {
         let mut local_target = target.clone();
         local_target.frame_path.clear();
         let target_selector = dom_engine::shadow_segment_descriptor(&local_target)?;
+        let read_values;
         let (max_matches, finish) = match read {
             ShadowRead::Selector => (
                 2,
@@ -2724,14 +2725,11 @@ impl FirefoxCompanionWorker {
                 2,
                 "if(matches.length!==1)return 'target-ambiguous';return matches[0];",
             ),
-            ShadowRead::Text => (
-                10000,
-                "return JSON.stringify(matches.map(el=>el.innerText??''));",
-            ),
-            ShadowRead::Value => (
-                10000,
-                "return JSON.stringify(matches.map(el=>el.value??''));",
-            ),
+            ShadowRead::Text | ShadowRead::Value => {
+                let expression = worker_pool::wait::bound_text_read(matches!(read, ShadowRead::Value));
+                read_values = format!("return JSON.stringify(matches.map(el=>({expression})));");
+                (10000, read_values.as_str())
+            }
         };
         let hosts_json = serde_json::to_string(&hosts)
             .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
