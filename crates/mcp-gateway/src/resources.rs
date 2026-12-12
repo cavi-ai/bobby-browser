@@ -351,13 +351,7 @@ impl ArtifactResources {
             gate.release.notified().await;
         }
         let entries = self.entries.read().await;
-        entries
-            .order
-            .iter()
-            .rev()
-            .take(limit)
-            .cloned()
-            .collect()
+        entries.order.iter().rev().take(limit).cloned().collect()
     }
 
     pub(crate) async fn filter_admitted(&self, ids: &BTreeSet<String>) -> Vec<String> {
@@ -385,8 +379,7 @@ impl ArtifactResources {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
-        let Some((session_id, reference)) =
-            self.entries.read().await.map.get(artifact_id).cloned()
+        let Some((session_id, reference)) = self.entries.read().await.map.get(artifact_id).cloned()
         else {
             return Ok(None);
         };
