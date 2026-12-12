@@ -440,17 +440,27 @@ pub(crate) fn run_doctor_fix(options: DoctorFixOptions) -> Result<DoctorFixRepor
                         );
                     }
                 }
-                let readiness = crate::vision_readiness::check_provider_readiness(
-                    provider_name,
-                    &profile,
-                    &crate::vision_readiness::ReadinessOptions {
-                        timeout: Duration::from_secs(45),
-                        allow_download: options.download_model
-                            || provider_name.eq_ignore_ascii_case("ollama"),
-                        allow_start: true,
-                        python: config.vision.python.clone(),
-                    },
-                );
+                let readiness = match (
+                    provider_name.eq_ignore_ascii_case("mlx"),
+                    config.vision.model_server.as_deref(),
+                ) {
+                    (true, Some(url)) => Ok(crate::vision_readiness::check_model_server_readiness(
+                        url,
+                        &profile.model,
+                        Duration::from_secs(5),
+                    )),
+                    _ => crate::vision_readiness::check_provider_readiness(
+                        provider_name,
+                        &profile,
+                        &crate::vision_readiness::ReadinessOptions {
+                            timeout: Duration::from_secs(45),
+                            allow_download: options.download_model
+                                || provider_name.eq_ignore_ascii_case("ollama"),
+                            allow_start: true,
+                            python: config.vision.python.clone(),
+                        },
+                    ),
+                };
                 match readiness {
                     Ok(crate::vision_readiness::ReadinessOutcome::Ready { provider, model }) => {
                         actions.push(DoctorFixAction {
