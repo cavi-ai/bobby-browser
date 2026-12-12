@@ -211,13 +211,13 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: extract_structured_schema, args: ExtractStructuredArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (false, false, false, true) }
-    form_snapshot { order: 34, title: "Form snapshot", description: "Read a bounded inventory of a page's form controls and each one's current state (passwords redacted, no selectors). Requires page:read.",
+    form_snapshot { order: 34, title: "Form snapshot", description: "Read form controls, values and validity (passwords redacted). Use control IDs as field names in intent_complete_form. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: form_snapshot_input_schema, args: FormSnapshotArgs,
         phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     inspect { order: 26, title: "Inspect page", description: "Read a page's visible text, optionally scoped to one element by selector or target, with HTML on request. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: inspect_schema, args: InspectArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (true, false, false, false) }
-    intent_complete_form { order: 11, title: "Complete form", description: "Fill ordered fields without submitting. Use workflowHandle. Resolve just-in-time; revealedBy activates first. Default evidenceDetail=compact. On failure retry remaining fields. Requires browser:mutate and intent:execute.",
+    intent_complete_form { order: 11, title: "Complete form", description: "Fill without submitting via workflowHandle. Resolve just-in-time; revealedBy activates first. Default evidenceDetail=compact. Retry remaining fields. Blocked: intent_dismiss_obstruction. Requires browser:mutate and intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -230,7 +230,7 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_detect_challenge_schema, args: IntentDetectChallengeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DetectChallenge", "Replayable"), hints: (true, false, false, false) }
-    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss a popup, overlay, or cookie banner blocking the page (Reconciliable). Requires browser:mutate and intent:execute. Produces resolution and dismissal evidence. On failure with obstructionSuspected, the obstruction is still present -- the evidence names any open dialog; snapshot it for a dismissal control. Without hints, visionAssist closes an open dialog.",
+    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss a popup, overlay or cookie banner. If obstructionSuspected persists, use a11y_snapshot and pass the dismiss control as hints. Vision can help without hints. Requires browser:mutate and intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -351,7 +351,7 @@ tools! {
     wait_for { order: 50, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 52, title: "Observe retained workflow", description: "Read retained/live accessibility; default evidenceDetail=compact. Requires browser:mutate; forms need page:read.",
+    workflow_observe { order: 52, title: "Observe retained workflow", description: "Read retained/live accessibility. includeForms adds form_snapshot (page:read). Requires browser:mutate.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
     workflow_recover { order: 53, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
@@ -363,7 +363,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_run_schema, args: WorkflowRunArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, true, false, true) }
-    workflow_start { order: 51, title: "Start retained workflow", description: "Create a session/page/workflow; optionally navigate. On failure inspect session_list. Requires session:read/write, page:write.",
+    workflow_start { order: 51, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }
 }
@@ -438,6 +438,9 @@ mod tests {
             complete.contains("just-in-time") && complete.contains("revealedBy"),
             "whole-form intent must explain that fields resolve just-in-time and name revealedBy as the activation hook for a field that only appears once revealed"
         );
+        assert!(complete.contains("intent_dismiss_obstruction"));
+        let observe = tool_description("workflow_observe");
+        assert!(observe.contains("includeForms") && observe.contains("form_snapshot"));
 
         let submit = tool_description("intent_submit_and_verify");
         assert!(
