@@ -311,6 +311,29 @@ pub(super) async fn locate(
             }
             let candidates = if request.intent_kind == "locate" || action.is_some() {
                 near_miss_evidence(page_id, browser, &request, &census, action).await
+            } else if request.intent_kind == "follow"
+                && vision.session_ok
+                && vision.capability_ok
+                && vision.assist.is_some()
+                && !vision.defer_escalation
+                && request.target.ordinal.is_none()
+                && request.target.frame_path.is_empty()
+                && request.target.shadow_path.is_empty()
+            {
+                // Give assisted navigation a bounded window from the existing
+                // census. Candidate clicks re-resolve by role and name at the
+                // top level, so nested controls cannot be represented here.
+                ranked_near_miss_window(&census, None, request.purpose)
+                    .into_iter()
+                    .filter(|(candidate, _)| {
+                        candidate.frame_path.is_empty()
+                            && candidate.state.attached
+                            && candidate.state.visible
+                            && candidate.state.enabled
+                            && matches!(candidate.role.as_deref(), Some("button" | "link"))
+                    })
+                    .map(|(_, row)| row)
+                    .collect()
             } else {
                 Vec::new()
             };
