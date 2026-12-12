@@ -50,6 +50,7 @@ mod dispatch_primitives;
 mod dispatch_workflow;
 mod dispatch_workflow_run;
 mod tool_dispatch;
+mod workflow_outcome;
 
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
 /// Only the error text starting at this marker may cross the MCP boundary
