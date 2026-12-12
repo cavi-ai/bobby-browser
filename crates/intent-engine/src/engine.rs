@@ -2487,6 +2487,72 @@ fn fill_kind(value: &ControlAction) -> &'static str {
     }
 }
 
+async fn submit_pre_satisfied(
+    page_id: &PageId,
+    browser: &dyn IntentBrowser,
+    expected: Option<&WaitForCommand>,
+    control: &TargetSpec,
+) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    match &expected.condition {
+        WaitCondition::Text { .. } | WaitCondition::Value { .. } => {}
+        WaitCondition::Element { target, state } => {
+            let present = match state {
+                types::ElementState::Detached => Some(types::ElementState::Attached),
+                types::ElementState::Hidden => Some(types::ElementState::Visible),
+                _ => None,
+            };
+            if let Some(state) = present {
+                let same_id = control.css.as_ref().is_some_and(|css| {
+                    css.strip_prefix('#').is_some_and(|id| {
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    }) && **target
+                        == (TargetSpec {
+                            css: Some(css.clone()),
+                            frame_path: control.frame_path.clone(),
+                            shadow_path: control.shadow_path.clone(),
+                            ..TargetSpec::default()
+                        })
+                });
+                if (target.as_ref() == control || same_id)
+                    && browser
+                        .wait_for(
+                            page_id,
+                            &WaitForCommand {
+                                condition: WaitCondition::Element {
+                                    target: target.clone(),
+                                    state,
+                                },
+                                timeout_ms: 100,
+                            },
+                        )
+                        .await
+                        .is_ok()
+                {
+                    return false;
+                }
+            }
+        }
+        _ => return false,
+    }
+    // Give late-rendered static content time to appear before the click.
+    browser
+        .wait_for(
+            page_id,
+            &WaitForCommand {
+                condition: expected.condition.clone(),
+                timeout_ms: 2_000,
+            },
+        )
+        .await
+        .is_ok()
+}
+
 async fn execute_submit_and_verify(
     intent: &IntentCommand,
     page_id: &PageId,
@@ -2553,61 +2619,30 @@ async fn execute_submit_and_verify(
         expected_url: expected_state.as_ref().and_then(expected_url_from_wait),
         modifiers: Vec::new(),
     };
-    // If a text/element/value expected-state already holds before the click,
-    // a post-act pass proves nothing — the matcher hit static page copy and
-    // the agent would trust a submit that may never have landed. Url,
-    // document, and networkQuiet states legitimately pre-hold, so they skip
-    // this check. Fail without clicking.
-    //
-    // The 2s window is a settle budget, not a retry: page-scoped text reads
-    // race the SPA's own data fetch, and a matcher against static copy only
-    // shows itself once the app has rendered. A static-copy matcher matches
-    // at the FIRST poll (~50ms) — misuse is caught fast; the full window is
-    // paid only by correctly-scoped matchers whose state genuinely does not
-    // pre-hold, which is the ~1.25s price of not verifying against content
-    // that was still loading. Measured in a --runs 3 batch: a
-    // 750ms window let a static "Atlas" matcher through on a slow-rendering
-    // customer page, the submit "verified" nothing, and the agent re-ran the
-    // Boundary submit (boundary-once now refuses that, but the first line of
-    // defense is a pre-check that outlives the render).
-    if let Some(expected_state) = expected_state.as_ref().filter(|expected| {
-        matches!(
-            expected.condition,
-            WaitCondition::Text { .. }
-                | WaitCondition::Element { .. }
-                | WaitCondition::Value { .. }
-        )
-    }) {
-        let pre_check = WaitForCommand {
-            condition: expected_state.condition.clone(),
-            timeout_ms: 2_000,
+    if submit_pre_satisfied(page_id, browser, expected_state.as_ref(), &submit_control).await {
+        return IntentOutcome::Failed {
+            error: CommandError {
+                code: ErrorCode::ExpectedStatePreSatisfied,
+                message: format!(
+                    "the expected post-state ({verify_kind}) already held before the submit ran; \
+                     the matcher likely hits static page copy. Strengthen expectedState \
+                     to content that only appears after the submit"
+                ),
+                layer: ErrorLayer::Page,
+                retryable: false,
+            },
+            evidence: vec![
+                resolution,
+                intent_evidence(execution_record(
+                    "submitAndVerify",
+                    purpose,
+                    plan_summary,
+                    vec![candidate_evidence],
+                    None,
+                    "verifyPreSatisfied",
+                )),
+            ],
         };
-        if browser.wait_for(page_id, &pre_check).await.is_ok() {
-            return IntentOutcome::Failed {
-                error: CommandError {
-                    code: ErrorCode::ExpectedStatePreSatisfied,
-                    message: format!(
-                        "the expected post-state ({}) already held before the submit ran; \
-                         the matcher likely hits static page copy. Strengthen expectedState \
-                         to content that only appears after the submit",
-                        wait_condition_kind(&expected_state.condition)
-                    ),
-                    layer: ErrorLayer::Page,
-                    retryable: false,
-                },
-                evidence: vec![
-                    resolution,
-                    intent_evidence(execution_record(
-                        "submitAndVerify",
-                        purpose,
-                        plan_summary,
-                        vec![candidate_evidence],
-                        None,
-                        "verifyPreSatisfied",
-                    )),
-                ],
-            };
-        }
     }
     let baseline = match expected_state {
         Some(_) => page_change::Baseline::default(),
