@@ -1,21 +1,18 @@
 //! Compact MCP evidence without changing journaled runtime outcomes.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub(crate) fn compact_tool_response(response: &mut Value) {
-    let Some(result) = response.get_mut("result") else {
-        return;
-    };
-    let Some(outcome) = result.get_mut("structuredContent") else {
-        return;
-    };
-    if compact_outcome(outcome, false) {
-        // MCP clients may consume either representation. Keep the fallback
-        // text and structured result identical; resource/image blocks stay.
-        let text = outcome.to_string();
-        if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
-            if let Some(block) = content.first_mut().filter(|block| block["type"] == "text") {
-                block["text"] = Value::String(text);
+    if let Some(outcome) = response.pointer_mut("/result/structuredContent") {
+        compact_outcome(outcome, false);
+    }
+}
+
+pub(crate) fn prepend_json_text(response: &mut Value) {
+    if let Some(result) = response.get_mut("result") {
+        if let Some(text) = result.get("structuredContent").map(Value::to_string) {
+            if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+                content.insert(0, json!({"type":"text","text":text}));
             }
         }
     }
@@ -23,12 +20,11 @@ pub(crate) fn compact_tool_response(response: &mut Value) {
 
 /// `nested` marks a runtime-owned page-state wrapper; a direct snapshot result
 /// keeps every option.
-fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
+fn compact_outcome(outcome: &mut Value, nested: bool) {
     // Failures and uncertain side effects need their complete repair evidence.
     if outcome.get("status").and_then(Value::as_str) != Some("completed") {
-        return false;
+        return;
     }
-    let mut changed = false;
     if outcome.get("commandId").is_some() {
         if let Some(evidence) = outcome.get_mut("evidence").and_then(Value::as_array_mut) {
             evidence.retain_mut(|item| {
@@ -40,13 +36,10 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
                             .get("status")
                             .and_then(Value::as_u64)
                             .is_some_and(|status| status >= 400) => {}
-                    Some("executionPath" | "browserExecution" | "humanization") => {
-                        changed = true;
-                        return false;
-                    }
+                    Some("executionPath" | "browserExecution" | "humanization") => return false,
                     Some("resolution") => {
                         if let Some(item) = item.as_object_mut() {
-                            changed |= omit_candidate_details(item);
+                            omit_candidate_details(item);
                         }
                     }
                     Some("accessibilitySnapshot") if nested => {
@@ -56,15 +49,15 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
                             .into_iter()
                             .flatten()
                         {
-                            changed |= collapse_combobox_options(node, false);
+                            collapse_combobox_options(node, false);
                         }
                     }
                     Some("intentExecution") => {
                         if let Some(record) = item.get_mut("record").and_then(Value::as_object_mut)
                         {
-                            changed |= omit_candidate_details(record);
+                            omit_candidate_details(record);
                             for field in ["purpose", "waitElapsedMs", "visionProposalSha256"] {
-                                changed |= record.remove(field).is_some();
+                                record.remove(field);
                             }
                         }
                     }
@@ -78,30 +71,28 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
     // checkpoints, or events. Unknown evidence and nested payloads stay intact.
     for field in ["postState", "observationOutcome", "navigationOutcome"] {
         if let Some(child) = outcome.get_mut(field) {
-            changed |= compact_outcome(child, true);
+            compact_outcome(child, true);
         }
     }
-    changed
 }
 
 /// Option children kept per list inside a combobox; `selectOne` matches any
 /// option by value or label, so the rest is counted in `optionsOmitted`.
 const MAX_COMBOBOX_OPTIONS: usize = 10;
 
-fn collapse_combobox_options(node: &mut Value, in_combobox: bool) -> bool {
+fn collapse_combobox_options(node: &mut Value, in_combobox: bool) {
     let Some(node) = node.as_object_mut() else {
-        return false;
+        return;
     };
     let in_combobox = in_combobox || node.get("role").and_then(Value::as_str) == Some("combobox");
     let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
-        return false;
+        return;
     };
-    let mut changed = false;
     let mut kept = 0;
     let mut omitted = 0usize;
     children.retain_mut(|child| {
         if !in_combobox || child.get("role").and_then(Value::as_str) != Some("option") {
-            changed |= collapse_combobox_options(child, in_combobox);
+            collapse_combobox_options(child, in_combobox);
             return true;
         }
         kept += 1;
@@ -111,21 +102,19 @@ fn collapse_combobox_options(node: &mut Value, in_combobox: bool) -> bool {
     if omitted > 0 {
         node.insert("optionsOmitted".into(), Value::from(omitted));
     }
-    changed || omitted > 0
 }
 
-fn omit_candidate_details(record: &mut serde_json::Map<String, Value>) -> bool {
+fn omit_candidate_details(record: &mut serde_json::Map<String, Value>) {
     let Some(candidates) = record.get_mut("candidates").and_then(Value::as_array_mut) else {
-        return false;
+        return;
     };
     if candidates.is_empty() {
-        return false;
+        return;
     }
     // Keep the required array for existing typed MCP consumers. The marker
     // distinguishes withheld diagnostic details from an observed empty list.
     candidates.clear();
     record.insert("candidateDetailsOmitted".into(), Value::Bool(true));
-    true
 }
 
 #[cfg(test)]
@@ -135,8 +124,7 @@ mod tests {
 
     fn response(outcome: Value) -> Value {
         json!({"result":{
-            "content":[{"type":"text","text":outcome.to_string()},
-                {"type":"resource_link","uri":"artifact://proof"}],
+            "content":[{"type":"resource_link","uri":"artifact://proof"}],
             "structuredContent":outcome,"isError":false
         }})
     }
@@ -169,8 +157,11 @@ mod tests {
     fn compact_success_keeps_decisions_and_reduces_response_bytes() {
         let raw = completed();
         let mut wire = response(raw.clone());
-        let before = wire.to_string().len();
+        let mut legacy = wire.clone();
+        prepend_json_text(&mut legacy);
+        let before = legacy.to_string().len();
         compact_tool_response(&mut wire);
+        prepend_json_text(&mut wire);
         let compact = &wire["result"]["structuredContent"];
         assert!(
             wire.to_string().len() * 4 < before,
@@ -226,6 +217,7 @@ mod tests {
             "evidence":[snapshot],"postState":post_state});
         let mut wire = response(raw.clone());
         compact_tool_response(&mut wire);
+        prepend_json_text(&mut wire);
         let compact = &wire["result"]["structuredContent"];
         assert_eq!(compact["evidence"], raw["evidence"]);
         let nodes = &compact["postState"]["evidence"][0]["nodes"];
