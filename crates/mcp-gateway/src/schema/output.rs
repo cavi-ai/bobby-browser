@@ -175,6 +175,8 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
                     MAX_COLLECTION_ITEMS,
                 ),
                 "stoppedAt": string(1, 64),
+                "stoppedItem": {"type":"integer","minimum":0},
+                "commandId": id(),
                 "error": {"type":"object"},
                 "evidence": {"type":"array","items":{"type":"object"}},
                 "outputs": {"type":"object"},
