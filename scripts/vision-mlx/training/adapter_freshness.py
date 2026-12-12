@@ -32,7 +32,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from model_promotion import PROMOTION_FLOORS, build_assessment
+from model_promotion import PROMOTION_FLOORS, adapter_digest, build_assessment, sha256_file
 
 HERE = Path(__file__).parent
 
@@ -192,9 +192,17 @@ def main():
     workdir = Path.cwd()
     all_failures = {}
     metrics_by_suite = {}
-    for name in args.suites:
+    inputs = {
+        name: {"corpus": args.corpus, "heldout": args.heldout}.get(name) or SUITES[name]["input"]
+        for name in args.suites
+    }
+
+    def identity():
+        return adapter_digest(args.adapter), {name: sha256_file(path) for name, path in inputs.items()}
+
+    started = identity()
+    for name, input_path in inputs.items():
         suite = SUITES[name]
-        input_path = {"corpus": args.corpus, "heldout": args.heldout}.get(name) or suite["input"]
         print(f"[{name}] evaluating {input_path} ...", flush=True)
         metrics = run_suite(args.model, args.adapter, input_path, workdir)
         metrics_by_suite[name] = metrics
@@ -208,6 +216,8 @@ def main():
         if failures:
             all_failures[name] = failures
 
+    if identity() != started:
+        raise SystemExit("adapter or suite data changed during evaluation")
     if all_failures:
         print("\nFRESHNESS GATE FAILED:")
         for name, failures in all_failures.items():

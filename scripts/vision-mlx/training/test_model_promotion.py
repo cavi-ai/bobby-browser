@@ -20,7 +20,7 @@ from adapter_freshness import write_promotion_assessment
 from mlx_finetune import (
     MLXFineTuneConfig,
     build_training_metadata,
-    deduplicate_examples,
+    deduplicate_examples, load_snapshot, training_manifest,
 )
 
 
@@ -32,7 +32,7 @@ def record(index=0, *, success=True, purpose="Choose Search", step="step", journ
         "context_url": "https://example.com/search",
         "context_candidates": [
             {"role": "button", "name": "Search"},
-            {"role": "link", "name": "Cancel"},
+            {"role": "link", "name": "Cancel " + step},
         ],
         "model_response": {
             "confidence": 1.0,
@@ -41,6 +41,10 @@ def record(index=0, *, success=True, purpose="Choose Search", step="step", journ
         "success": success,
         "label_evidence": "verifiedTarget" if success else "confirmedAbsent",
         "journey": journey,
+        "profile_id": "one",
+        "run_id": step,
+        "site_id": "fixture",
+        "timestamp": "2026-01-01T00:00:00Z",
         "step": step,
         "privacy_version": 1,
     }
@@ -59,14 +63,17 @@ class ModelPromotionTests(unittest.TestCase):
         (self.adapter / "adapter_config.json").write_text(
             json.dumps({"fine_tune_type": "lora", "num_layers": 16})
         )
-        (self.adapter / "metadata.json").write_text(
-            json.dumps({"base_model": "local/base", "schema": "v1"})
-        )
 
         self.corpus = self.root / "vision-corpus.jsonl"
         rows = [record(step=f"positive-{i}") for i in range(4)]
         rows.append(record(None, success=False, purpose="Unknown control", step="negative"))
         self.corpus.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        config = MLXFineTuneConfig(model_name="local/base", input_path=str(self.corpus), schema="v1")
+        snapshot, sha = load_snapshot(self.corpus)
+        _, _, manifest = training_manifest(snapshot, sha, "v1", config.train_ratio, config.seed)
+        self.metadata = build_training_metadata(config, manifest)
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
 
         self.heldout = self.root / "heldout.jsonl"
         self.write_heldout([record(step=f"heldout-{i}", journey="documents") for i in range(3)])
@@ -399,29 +406,45 @@ class ModelPromotionTests(unittest.TestCase):
             "action": {"kind": "clickCandidate", "index": 1},
         }
 
-        unique = deduplicate_examples([first, replay, different_label])
-
-        self.assertEqual(unique, [first, different_label])
+        self.assertEqual(deduplicate_examples([first, replay]), [first])
+        with self.assertRaisesRegex(ValueError, "conflicting labels"):
+            deduplicate_examples([first, replay, different_label])
 
     def test_training_metadata_binds_corpus_without_recording_private_path(self):
-        config = MLXFineTuneConfig(
-            model_name="local/base",
-            input_path=str(self.corpus),
-            schema="v1",
-        )
-
-        metadata = build_training_metadata(
-            config,
-            {"train": 4, "valid": 1},
-            corpus_records=5,
-            supervised_examples=5,
-        )
+        metadata = self.metadata
+        split = metadata["training_corpus"]["split"]
+        self.assertEqual(len(split["train"]["selected"]), 4)
+        self.assertEqual(len(split["test"]["selected"]), 1)
 
         self.assertNotIn("training_data", metadata)
         self.assertNotIn(str(self.root), json.dumps(metadata))
         self.assertEqual(metadata["training_corpus"]["sha256"], sha256_file(self.corpus))
         self.assertEqual(metadata["training_corpus"]["records"], 5)
         self.assertEqual(metadata["training_corpus"]["supervised_examples"], 5)
+
+    def test_reject_missing_or_false_training_identity_before_assessment_and_promotion(self):
+        assessment = self.assessment()
+        report = self.root / "assessment.json"
+        other = self.corpus.read_text().replace("Choose Search", "Choose Lookup")
+        self.corpus.write_text(other)
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
+        assessment["corpus"]["sha256"] = sha256_file(self.corpus)
+        report.write_text(json.dumps(assessment))
+        store = self.root / "promoted"
+        with self.assertRaisesRegex(PromotionError, "training"):
+            promote_adapter(self.adapter, self.corpus, report, store, "v1", self.heldout)
+        self.assertFalse((store / "current").exists())
+        self.assertFalse((store / "releases" / "v1").exists())
+        self.corpus.write_text(other.replace("Choose Lookup", "Choose Search"))
+        self.metadata["training_corpus"]["split"]["train"]["selected"].reverse()
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
+        del self.metadata["training_corpus"]
+        (self.adapter / "metadata.json").write_text(json.dumps(self.metadata))
+        with self.assertRaisesRegex(PromotionError, "training"):
+            self.assessment()
 
     def test_activation_supports_verified_rollback_and_rejects_tampering(self):
         report = self.root / "assessment.json"
