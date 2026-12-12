@@ -25,11 +25,30 @@ fn failed(code: &str, message: impl Into<String>) -> Value {
     json!({"status":"failed","error":{"code":code,"message":message.into()}})
 }
 
-/// The error code of a step result that did not complete, if it did not.
-fn failure_code(result: &Value) -> Option<&str> {
-    match result["status"].as_str() {
-        Some("completed" | "skipped") => None,
-        _ => Some(result["error"]["code"].as_str().unwrap_or("failed")),
+struct Stop {
+    status: Value,
+    error: Value,
+    command_id: Option<Value>,
+    item: Option<usize>,
+}
+
+impl Stop {
+    /// A boundary may already have taken effect. No continueOn code can
+    /// authorize another iteration or a later step in an enclosing workflow.
+    fn classify(result: &Value, allowed: &[String], item: Option<usize>) -> Option<Self> {
+        let status = result["status"].as_str().unwrap_or("failed");
+        let code = result["error"]["code"].as_str().unwrap_or("failed");
+        if matches!(status, "completed" | "skipped")
+            || (status != "needsReconciliation" && allowed.iter().any(|name| name == code))
+        {
+            return None;
+        }
+        Some(Self {
+            status: json!(status),
+            error: result["error"].clone(),
+            command_id: result.get("commandId").cloned(),
+            item: item.or_else(|| result["stoppedItem"].as_u64().map(|index| index as usize)),
+        })
     }
 }
 
@@ -49,7 +68,7 @@ struct Run {
     steps: Vec<Value>,
     screenshots: Vec<Value>,
     /// The step name, status and error the run stopped at.
-    failure: Option<(String, Value, Value)>,
+    failure: Option<(String, Stop)>,
 }
 
 impl Run {
@@ -69,11 +88,25 @@ impl Run {
 
     /// The outcome a step's response carries; a refused call reads as a
     /// failed outcome with the refusal's message.
-    fn outcome(response: &Value) -> Value {
-        if let Some(result) = response.pointer("/result/structuredContent") {
-            return result.clone();
+    fn outcome(mut response: Value) -> Value {
+        if let Some(result) = response.pointer_mut("/result/structuredContent") {
+            return result.take();
         }
-        let refusal = response.get("error").cloned().unwrap_or(Value::Null);
+        let refusal = &response["error"];
+        let data = &refusal["data"];
+        let cause = data.get("interfaceError").unwrap_or(data);
+        if cause["reconciliationRequired"] == true {
+            return json!({
+                "status":"needsReconciliation",
+                "error":{
+                    "code":cause["code"],
+                    "message":refusal["message"],
+                    "data":data,
+                    "reconciliationRequired":true,
+                    "repair":crate::repair::unresolved_outcome_repair()
+                }
+            });
+        }
         json!({
             "status":"failed",
             "error":{
@@ -102,12 +135,8 @@ impl Run {
 
     /// Records a built-in step, stopping the run when it did not complete.
     fn record(&mut self, tool: &str, result: Value) {
-        if failure_code(&result).is_some() {
-            self.failure = Some((
-                tool.to_owned(),
-                result["status"].clone(),
-                result["error"].clone(),
-            ));
+        if let Some(stop) = Stop::classify(&result, &[], None) {
+            self.failure = Some((tool.to_owned(), stop));
         }
         self.hoist_screenshots(&result);
         self.steps.push(json!({"tool":tool,"result":result}));
@@ -121,11 +150,17 @@ impl Run {
             "steps":self.steps,
             "evidence":self.screenshots
         });
-        if let Some((step, status, error)) = self.failure {
-            value["status"] = status;
+        if let Some((step, stop)) = self.failure {
+            value["status"] = stop.status;
             value["stoppedAt"] = json!(step);
-            if !error.is_null() {
-                value["error"] = error;
+            if let Some(item) = stop.item {
+                value["stoppedItem"] = json!(item);
+            }
+            if let Some(command_id) = stop.command_id {
+                value["commandId"] = command_id;
+            }
+            if !stop.error.is_null() {
+                value["error"] = stop.error;
             }
         }
         value
@@ -236,7 +271,7 @@ impl Server {
             merged[key] = value.clone();
         }
         let params = json!({"name":tool,"arguments":merged});
-        Run::outcome(&self.call_step(frame.id.clone(), params).await)
+        Run::outcome(self.call_step(frame.id.clone(), params).await)
     }
 
     /// A named return type keeps the recursion through `call_tool` from
@@ -343,7 +378,9 @@ impl Server {
                             .run_tool(frame, "intent_follow", Value::Object(follow))
                             .await;
                         // No next control: the list ended.
-                        if followed["error"]["code"] == "targetNotFound" {
+                        if followed["status"] != "needsReconciliation"
+                            && followed["error"]["code"] == "targetNotFound"
+                        {
                             run.steps
                                 .push(json!({"tool":"intent_follow","result":followed}));
                             break;
@@ -454,12 +491,12 @@ impl Server {
                                 workflows::MAX_FOR_EACH_ITEMS
                             ),
                         );
-                        let stop = Some((result["status"].clone(), result["error"].clone()));
+                        let stop = Stop::classify(&result, &[], None);
                         (result, stop)
                     } else {
                         let mut each = Vec::new();
                         let mut stop = None;
-                        for item in &items {
+                        for (index, item) in items.iter().enumerate() {
                             let args = workflows::resolve(
                                 &Value::Object(step.args.clone()),
                                 &inputs,
@@ -467,14 +504,9 @@ impl Server {
                                 Some(item),
                             );
                             let result = self.run_unit(frame, step, args).await;
-                            let halt = failure_code(&result).is_some_and(|code| {
-                                !step.continue_on.iter().any(|allowed| allowed == code)
-                            });
-                            if halt {
-                                stop = Some((json!("failed"), result["error"].clone()));
-                            }
+                            stop = Stop::classify(&result, &step.continue_on, Some(index));
                             each.push(result);
-                            if halt {
+                            if stop.is_some() {
                                 break;
                             }
                         }
@@ -488,9 +520,7 @@ impl Server {
                         None,
                     );
                     let result = self.run_unit(frame, step, args).await;
-                    let stop = failure_code(&result)
-                        .filter(|code| !step.continue_on.iter().any(|allowed| allowed == code))
-                        .map(|_| (result["status"].clone(), result["error"].clone()));
+                    let stop = Stop::classify(&result, &step.continue_on, None);
                     (result, stop)
                 };
                 run.hoist_screenshots(&result);
@@ -498,8 +528,8 @@ impl Server {
                 run.steps.push(entry.clone());
                 entries.push(entry);
                 results.insert(step.id.clone(), result);
-                if let Some((status, error)) = stop {
-                    run.failure = Some((step.id.clone(), status, error));
+                if let Some(stop) = stop {
+                    run.failure = Some((step.id.clone(), stop));
                     stopped_at = Some(index);
                     break;
                 }
@@ -645,4 +675,37 @@ fn workflow_error(id: Value, reason: &'static str, detail: impl Into<String>) ->
     let mut response = invalid_params_reason(id, reason);
     response["error"]["data"]["detail"] = json!(detail.into());
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reconciliation_refusal_wins_over_a_listed_code_at_every_level() {
+        let refused = Run::outcome(json!({"error":{"message":"unresolved","data":{
+            "interfaceError":{"code":"idempotencyConflict","reconciliationRequired":true}
+        }}}));
+        let allowed = ["idempotencyConflict".to_string()];
+        let mut nested = Run::new("child", types::WorkflowId::new());
+        nested.record("intent_submit_and_verify", refused);
+        let result = nested.into_value();
+        let item = Stop::classify(&result, &allowed, Some(1)).unwrap();
+        let mut parent = Run::new("batch", types::WorkflowId::new());
+        parent.failure = Some(("send".to_owned(), item));
+        let receipt = parent.into_value();
+        let stop = Stop::classify(&receipt, &allowed, None).unwrap();
+        assert_eq!(stop.status, "needsReconciliation");
+        assert_eq!(stop.item, Some(1));
+        assert_eq!(
+            stop.error["repair"],
+            crate::repair::unresolved_outcome_repair()
+        );
+        assert!(Stop::classify(
+            &failed("targetNotFound", "missing"),
+            &["targetNotFound".to_owned()],
+            None
+        )
+        .is_none());
+    }
 }

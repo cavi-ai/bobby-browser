@@ -1340,7 +1340,11 @@ impl Server {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .is_some_and(|message| message.starts_with("target resolves to a file input;"));
-        let repair = if status == Some("needsReconciliation") {
+        let repair = if status == Some("needsReconciliation")
+            && value["error"]["reconciliationRequired"] == true
+        {
+            Some(crate::repair::unresolved_outcome_repair())
+        } else if status == Some("needsReconciliation") {
             Some(crate::repair::reconciliation_repair())
         } else if candidate_limit {
             Some(crate::repair::candidate_limit_repair())
@@ -1670,16 +1674,18 @@ impl Server {
         Ok(value)
     }
 
-    async fn submit_envelope(
-        &self,
+    // A file workflow enters the dispatcher again for every step. Keep the
+    // submission future off the dispatcher stack, including in debug builds
+    // where each intent arm reserves its own submission slot.
+    fn submit_envelope<'a>(
+        &'a self,
         context: types::RequestContext,
         envelope: types::CommandEnvelope,
-        handle: Option<&str>,
+        handle: Option<&'a str>,
         tool: &str,
-    ) -> interface_core::InterfaceResult<Value> {
+    ) -> Pin<Box<impl Future<Output = interface_core::InterfaceResult<Value>> + Send + 'a>> {
         let retry_on_opener = descriptor(tool).is_some_and(|tool| tool.read_only);
-        self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener)
-            .await
+        Box::pin(self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener))
     }
 
     /// The closed-page rule: when `handle` names a workflow binding and this

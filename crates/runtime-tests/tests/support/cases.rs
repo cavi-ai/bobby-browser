@@ -9150,6 +9150,81 @@ pub async fn a_workflow_file_fills_a_form_from_its_inputs(rig: &Rig, dir: &std::
     live.close().await;
 }
 
+/// The server accepts the submission, then holds the reply past the command
+/// deadline. An allowed error must not permit a second write or the next step.
+pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &std::path::Path) {
+    let site = FixtureSite::spawn(vec![
+        (
+            "/form",
+            Route::Html(page(
+                "Form",
+                r#"<form><button>Send</button></form>
+            <script>document.querySelector('form').onsubmit = event => {
+                event.preventDefault();
+                const request = new XMLHttpRequest();
+                request.open('POST', '/sent', false);
+                request.send('contact');
+            };</script>"#,
+            )),
+        ),
+        (
+            "/sent",
+            Route::Delayed {
+                delay: std::time::Duration::from_secs(70),
+                content_type: "text/plain",
+                body: "Saved".to_owned(),
+            },
+        ),
+        ("/after", Route::Html(page("After", "Done"))),
+    ])
+    .await;
+    write_workflow(
+        dir,
+        "send",
+        json!({"name":"send","inputs":{"button":{"type":"string"}},
+        "steps":[{"id":"submit","tool":"intent_submit_and_verify",
+          "args":{"purpose":"send the form","hints":{"role":"button","accessibleName":{"$input":"button"}}},
+          "continueOn":["deadlineExceeded","workerFailed"]}]}),
+    );
+    write_workflow(
+        dir,
+        "batch",
+        json!({"name":"batch","inputs":{"buttons":{"type":"array"}},
+        "steps":[{"id":"each","workflow":"send","forEach":{"$input":"buttons"},
+            "args":{"button":{"$item":""}},
+            "continueOn":["targetNotFound","deadlineExceeded","workerFailed"]},
+          {"id":"after","tool":"navigate","args":{"url":site.url("/after")}}]}),
+    );
+    let live = Live::open(rig, &site.url("/form")).await;
+    let result = live
+        .call(
+            "workflow_run",
+            json!({"workflow":"batch","inputs":{"buttons":["Missing","Send","Send"]}}),
+        )
+        .await;
+    assert_eq!(site.hits("/sent"), 1, "{result}");
+    assert_eq!(site.bodies("/sent"), [b"contact".to_vec()]);
+    assert_eq!(site.hits("/after"), 0, "{result}");
+    assert_eq!(result["status"], "needsReconciliation", "{result}");
+    assert_eq!(result["stoppedAt"], "each");
+    assert_eq!(result["stoppedItem"], 1);
+    let items = result["steps"][0]["result"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["error"]["code"], "targetNotFound");
+    assert_eq!(items[1]["status"], "needsReconciliation");
+    assert_eq!(items[1]["error"]["code"], "deadlineExceeded");
+    assert!(result["commandId"].is_string());
+    assert_eq!(
+        items[1]["steps"][0]["result"]["commandId"],
+        result["commandId"]
+    );
+    assert!(result["error"]["repair"]["action"]
+        .as_str()
+        .unwrap()
+        .starts_with("Do not retry"));
+    live.close().await;
+}
+
 /// A rerun with `runId` and `from` starts at the named step: the steps
 /// before it keep their recorded results for refs and outputs and do not run
 /// again, so the form is neither reopened nor sent twice.
