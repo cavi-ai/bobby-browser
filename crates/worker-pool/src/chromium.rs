@@ -3339,8 +3339,8 @@ impl crate::InputEngine for ChromiumWorker {
             // Chromium drops the file and the outcome carries no evidence.
             // Route through the armed capture path so the file lands in the
             // session's downloads with Download evidence.
-            match resolved.is_download_link(&page).await {
-                Ok(true) => {
+            let text = match resolved.click_metadata(&page).await {
+                Ok((true, _)) => {
                     ensure_automatic_download_modifier_support(&command.modifiers)?;
                     return crate::EventsEngine::click_and_wait_for_download(
                         self,
@@ -3353,7 +3353,7 @@ impl crate::InputEngine for ChromiumWorker {
                     )
                     .await;
                 }
-                Ok(false) => {}
+                Ok((false, text)) => text,
                 Err(error)
                     if should_retry_plain_click_target_drift(command.boundary, attempt, &error) =>
                 {
@@ -3366,8 +3366,7 @@ impl crate::InputEngine for ChromiumWorker {
                     continue;
                 }
                 Err(error) => return Err(error),
-            }
-            let text = resolved.inner_text(&page).await.ok().flatten();
+            };
             let _front = self.bring_page_to_front(&page).await;
             let humanized = crate::SessionSettings::humanization_enabled(self);
             // A coordinate-based dispatch, humanized or not, needs the target
@@ -5795,45 +5794,66 @@ async fn name_fields_by_placeholder(
             .and_then(|value| value.as_str())
             .map(str::to_owned)
     };
-    for node in nodes.iter_mut() {
-        let unnamed_field = !node.ignored
-            && text(&node.role)
-                .is_some_and(|role| matches!(role.as_str(), "textbox" | "searchbox" | "combobox"))
-            && text(&node.name).is_none_or(|name| name.trim().is_empty());
-        let Some(backend_node_id) = node.backend_dom_node_id.filter(|_| unnamed_field) else {
-            continue;
-        };
-        let Ok(described) = page
-            .execute(
-                chromiumoxide::cdp::browser_protocol::dom::DescribeNodeParams::builder()
-                    .backend_node_id(backend_node_id)
-                    .depth(0)
-                    .build(),
-            )
-            .await
-        else {
-            continue;
-        };
-        let element = described.result.node;
-        if !matches!(element.local_name.as_str(), "input" | "textarea") {
-            continue;
-        }
-        let placeholder = element
-            .attributes
-            .as_deref()
-            .and_then(|attributes| {
-                attributes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .find(|[name, _]| name == "placeholder")
-                    .map(|[_, value]| value.trim().to_owned())
-            })
-            .filter(|placeholder| !placeholder.is_empty());
-        if let Some(placeholder) = placeholder {
-            let mut name = AxValue::new(AxValueType::ComputedString);
-            name.value = Some(serde_json::Value::String(placeholder));
-            node.name = Some(name);
+    let targets: Vec<(
+        usize,
+        chromiumoxide::cdp::browser_protocol::dom::BackendNodeId,
+    )> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let unnamed_field = !node.ignored
+                && text(&node.role).is_some_and(|role| {
+                    matches!(role.as_str(), "textbox" | "searchbox" | "combobox")
+                })
+                && text(&node.name).is_none_or(|name| name.trim().is_empty());
+            node.backend_dom_node_id
+                .filter(|_| unnamed_field)
+                .map(|backend_node_id| (index, backend_node_id))
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    const BATCH_SIZE: usize = 16;
+    for chunk in targets.chunks(BATCH_SIZE) {
+        let described =
+            futures::future::join_all(chunk.iter().map(|&(index, backend_node_id)| async move {
+                let result = page
+                    .execute(
+                        chromiumoxide::cdp::browser_protocol::dom::DescribeNodeParams::builder()
+                            .backend_node_id(backend_node_id)
+                            .depth(0)
+                            .build(),
+                    )
+                    .await;
+                (index, result)
+            }))
+            .await;
+        for (index, result) in described {
+            let Ok(described) = result else {
+                continue;
+            };
+            let element = described.result.node;
+            if !matches!(element.local_name.as_str(), "input" | "textarea") {
+                continue;
+            }
+            let placeholder = element
+                .attributes
+                .as_deref()
+                .and_then(|attributes| {
+                    attributes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .find(|[name, _]| name == "placeholder")
+                        .map(|[_, value]| value.trim().to_owned())
+                })
+                .filter(|placeholder| !placeholder.is_empty());
+            if let Some(placeholder) = placeholder {
+                let mut name = AxValue::new(AxValueType::ComputedString);
+                name.value = Some(serde_json::Value::String(placeholder));
+                nodes[index].name = Some(name);
+            }
         }
     }
 }
