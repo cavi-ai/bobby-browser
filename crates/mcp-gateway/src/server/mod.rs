@@ -23,8 +23,8 @@ use tokio::{
 };
 
 use crate::catalog::{
-    descriptor, required_capabilities, required_operation, tool_annotations, tool_description,
-    tool_title,
+    descriptor, legacy_observation_grant, required_capabilities, required_operation,
+    tool_annotations, tool_description, tool_title,
 };
 use crate::notify::{tools_list_changed_frame, NotificationSink};
 use crate::protocol::{
@@ -842,6 +842,7 @@ impl Server {
             if required
                 .iter()
                 .all(|capability| capabilities.contains(*capability))
+                || legacy_observation_grant(name, &capabilities)
             {
                 let mut input_schema = advertised_tool_schema_for_capabilities(name, &capabilities);
                 apply_runtime_tool_limits(
@@ -1099,7 +1100,11 @@ impl Server {
         let context = self
             .handle
             .context(types::WireTimestamp::now() + Duration::from_mins(1), None);
-        let operation = required_operation(&call.name).expect("availability checked above");
+        let operation = if legacy_observation_grant(&call.name, &context.capabilities) {
+            types::InterfaceOperation::SubmitCommand
+        } else {
+            required_operation(&call.name).expect("availability checked above")
+        };
         if let Err(interface_error) = self.authorization.authorize(&context, operation) {
             return interface_error_response(id, interface_error);
         }
@@ -1761,6 +1766,7 @@ impl Server {
             required
                 .iter()
                 .all(|capability| capabilities.contains(*capability))
+                || legacy_observation_grant(name, &capabilities)
         })
     }
 

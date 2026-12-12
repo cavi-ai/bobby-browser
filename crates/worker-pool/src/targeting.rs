@@ -658,15 +658,16 @@ impl ResolvedTarget {
     ) -> Result<bool, CommandError> {
         // Keys go to the focused control: a native target is clicked into, any
         // other is focused through its locator.
-        match &self.native {
+        let mut replaced = match &self.native {
             Some(element) => {
                 element.click().await.map_err(cdp_error)?;
+                self.settle_focus(page).await?
             }
             None => {
-                self.eval::<bool>(page, "el.focus(); return true").await?;
+                self.eval(page, crate::typed_focus::FOCUS_AND_SETTLE_SCRIPT)
+                    .await?
             }
-        }
-        let mut replaced = self.settle_focus(page).await?;
+        };
         // A frame from another origin that took focus with the field, such as
         // an inline menu, gets Escape; the field is then focused again.
         if self
@@ -679,8 +680,9 @@ impl ResolvedTarget {
                 .await
                 .map_err(cdp_error)?;
             tokio::time::sleep(FRAME_OVERLAY_CLOSE_WAIT).await;
-            self.eval::<bool>(page, "el.focus(); return true").await?;
-            replaced = self.settle_focus(page).await?;
+            replaced = self
+                .eval(page, crate::typed_focus::FOCUS_AND_SETTLE_SCRIPT)
+                .await?;
         }
         if clear_first && replaced {
             self.clear_focused(page).await?;
@@ -727,26 +729,24 @@ impl ResolvedTarget {
         Ok(replaced)
     }
 
-    pub async fn is_select(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(page, "return el instanceof HTMLSelectElement")
-            .await
-    }
-
-    pub async fn click_metadata(
+    pub async fn prepare_click(
         &self,
         page: &Page,
-    ) -> Result<(bool, Option<String>), CommandError> {
+    ) -> Result<(bool, Option<String>, bool), CommandError> {
+        let scroll = if self.native.is_some() {
+            "el.scrollIntoViewIfNeeded();"
+        } else {
+            "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+        };
         self.eval(
             page,
-            "const dl=el instanceof HTMLAnchorElement&&el.hasAttribute('download');return [dl,dl?null:(el.innerText||'')]",
-        )
-        .await
-    }
-
-    pub async fn is_checkable(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(
-            page,
-            "return el instanceof HTMLInputElement && (el.type==='checkbox'||el.type==='radio')",
+            &format!(
+                "const download = el instanceof HTMLAnchorElement && el.hasAttribute('download');
+                 if (download) return [true, null, false];
+                 const text = el.innerText || '';
+                 try {{ {scroll} }} catch {{ return [false, text, false]; }}
+                 return [false, text, true];"
+            ),
         )
         .await
     }
@@ -1227,9 +1227,10 @@ impl ResolvedTarget {
         chosen
     }
 
-    /// Whether the target takes typed text; see [`ACCEPTS_TEXT_SCRIPT`].
-    pub async fn accepts_text(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(page, ACCEPTS_TEXT_SCRIPT).await
+    pub(crate) async fn typing_target(&self, page: &Page) -> Result<TypingTarget, CommandError> {
+        let script = crate::typed_focus::TYPING_TARGET_SCRIPT;
+        self.eval(page, &format!("{script}\nreturn typingTargetKind(el);"))
+            .await
     }
 
     async fn eval<T: DeserializeOwned>(
@@ -1551,9 +1552,14 @@ const ELEMENT_SHOT_SCRIPT: &str = "const tiny=n=>{const r=n.getBoundingClientRec
 /// input inside it or inside the nearest of four ancestors holding just one.
 const FILE_INPUT_OF_SCRIPT: &str = "const isFile=n=>n instanceof HTMLInputElement&&n.type==='file'; if(isFile(el)) return el; if(isFile(el.control)) return el.control; const inside=n=>[...n.querySelectorAll('input[type=\"file\"]')]; const own=inside(el); if(own.length===1) return own[0]; for(let node=el.parentElement,hop=0; node&&hop<4; node=node.parentElement,hop++){ const found=inside(node); if(found.length===1) return found[0]; if(found.length>1) break; } return el;";
 
-/// Function body with `el` bound: whether `el` takes typed text. Checked
-/// before any key is dispatched.
-pub(crate) const ACCEPTS_TEXT_SCRIPT: &str = "return !el.disabled && !el.closest('fieldset[disabled]') && ((el instanceof HTMLInputElement && !el.readOnly && !['hidden','button','submit','reset','image','file'].includes((el.type||'text').toLowerCase())) || (el instanceof HTMLTextAreaElement && !el.readOnly) || el instanceof HTMLSelectElement || el.isContentEditable);";
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TypingTarget {
+    Uneditable,
+    Checkable,
+    Select,
+    Text,
+}
 
 /// The DOM backend node id for a gathered candidate, for correlating it with
 /// a CDP frame owner (`DOM.getFrameOwner`'s `backend_node_id`) or an AX tree
