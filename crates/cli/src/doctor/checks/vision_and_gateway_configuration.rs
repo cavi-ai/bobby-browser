@@ -728,9 +728,11 @@ mod model_server_doctor_tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut vision = VisionConfig::default();
-        vision.provider = Some("mlx".into());
-        vision.model_server = Some(format!("http://127.0.0.1:{closed_port}"));
+        let mut vision = VisionConfig {
+            provider: Some("mlx".into()),
+            model_server: Some(format!("http://127.0.0.1:{closed_port}")),
+            ..Default::default()
+        };
         vision.providers.insert(
             "mlx".into(),
             config::VisionProviderConfig {
@@ -747,8 +749,10 @@ mod model_server_doctor_tests {
     #[test]
     fn vision_tier_image_reports_local_model_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let mut vision = VisionConfig::default();
-        vision.provider = Some("mlx".into());
+        let mut vision = VisionConfig {
+            provider: Some("mlx".into()),
+            ..Default::default()
+        };
         vision.providers.insert(
             "mlx".into(),
             config::VisionProviderConfig {

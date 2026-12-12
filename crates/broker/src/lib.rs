@@ -844,7 +844,7 @@ pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Res
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
-    let idle_session_ttl_secs = config.browser.idle_session_ttl_secs;
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
     let (app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, runtime, recorder) =
         bootstrap_listener_with(
@@ -1508,7 +1508,7 @@ where
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
-    let idle_session_ttl_secs = config.browser.idle_session_ttl_secs;
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
     let (mut app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, impact_runtime, recorder) =
         bootstrap_listener_with(
