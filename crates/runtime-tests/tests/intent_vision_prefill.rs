@@ -433,11 +433,11 @@ async fn mixed_prefill_with_a_full_cache_only_requests_live_fallbacks() {
 
 #[tokio::test]
 #[ignore = "requires installed Chrome or Chromium"]
-async fn mixed_prefill_retains_a_repeated_cached_purpose_once() {
+async fn mixed_prefill_does_not_reuse_a_purpose_only_proposal_for_distinct_fields() {
     let (paths, calls) = run_cached_form_prefill(2, 0..1, true).await;
     assert_eq!(
-        calls, 1,
-        "retaining a repeated key must not manufacture ambiguity"
+        calls, 3,
+        "a purpose-only proposal does not identify either repeated field"
     );
     assert_eq!(paths, vec![IntentResolutionPath::VisionPrefill; 3]);
 }

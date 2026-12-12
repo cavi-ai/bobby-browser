@@ -2391,6 +2391,70 @@ async fn complete_form_prefills_ambiguous_fields_before_the_first_action() {
     assert_eq!(actions[0].target.accessible_name, "Accept terms");
 }
 
+#[tokio::test]
+async fn prefill_keeps_distinct_fields_that_share_a_purpose() {
+    let proposes = Arc::new(AtomicUsize::new(0));
+    let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let browser = FakeBrowser {
+        candidates: vec![
+            form_candidate("enabled", "checkbox", "Enable notifications"),
+            form_candidate("cadence", "combobox", "Notification cadence"),
+        ],
+        control_action_calls: actions.clone(),
+        screenshot_png: b"png".to_vec(),
+        ..FakeBrowser::default()
+    };
+    let intent = IntentCommand::CompleteForm(types::CompleteFormIntent {
+        purpose: "Configure notifications".into(),
+        fields: vec![
+            checked_field("enabled", "Configure notices", Some("Old toggle")),
+            types::CompleteFormField {
+                name: "cadence".into(),
+                purpose: "configure notices".into(),
+                hints: IntentHints {
+                    role: Some("combobox".into()),
+                    accessible_name: Some("Old cadence".into()),
+                    ..Default::default()
+                },
+                value: ControlAction::SelectOne {
+                    value: "Weekly".into(),
+                },
+                revealed_by: None,
+            },
+        ],
+    });
+    let outcome = IntentEngine::execute(
+        &intent,
+        &PageId::new(),
+        &browser,
+        &VisionContext {
+            session_ok: true,
+            capability_ok: true,
+            assist: Some(Arc::new(CountingVision {
+                propose_calls: proposes.clone(),
+                confidence: 0.95,
+                metrics: OperationalMetrics::default(),
+            })),
+            proposals: Some(Arc::new(RecordingProposals::default())),
+            ..VisionContext::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, IntentOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        resolution_paths(&outcome),
+        [IntentResolutionPath::VisionPrefill; 2],
+        "{outcome:?}"
+    );
+    assert_eq!(proposes.load(Ordering::SeqCst), 2);
+    let actions = actions.lock().unwrap();
+    assert_eq!(actions[0].target.accessible_name, "Enable notifications");
+    assert_eq!(actions[1].target.accessible_name, "Notification cadence");
+}
+
 struct ConcurrentVision {
     active: Arc<AtomicUsize>,
     max_active: Arc<AtomicUsize>,
