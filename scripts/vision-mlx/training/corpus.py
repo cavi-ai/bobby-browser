@@ -16,6 +16,8 @@ ACTIONABLE_ROLES = frozenset(
         "combobox",
         "checkbox",
         "radio",
+        "option",
+        "spinbutton",
         "tab",
         "menuitem",
         "searchbox",
@@ -195,6 +197,8 @@ def label_exclusion(row: dict, schema: str = "v1") -> str | None:
         return "empty_window"
     if not isinstance(row.get("purpose"), str) or not row["purpose"].strip():
         return "missing_purpose"
+    if "[redacted]" in row["purpose"].casefold():
+        return "redacted_purpose"
     kind = row.get("intent_kind")
     if not isinstance(kind, str) or kind not in CANDIDATE_ACTION_BY_INTENT:
         return "off_route"
@@ -207,8 +211,10 @@ def label_exclusion(row: dict, schema: str = "v1") -> str | None:
         if (not isinstance(c, dict) or not isinstance(c.get("role"), str)
                 or not isinstance(c.get("name"), str) or c["role"] not in ACTIONABLE_ROLES):
             return "invalid_control"
+        if "[redacted]" in c["name"].casefold():
+            return "redacted_control"
         keys.append((c["role"], " ".join(c["name"].casefold().split())))
-    if row.get("outcome_stage") == "scriptedAmbiguous":
+    if row.get("outcome_stage") in ("scriptedAmbiguous", "visionPointAmbiguous"):
         return "ambiguous"
     target = row.get("target_index")
     evidence = row.get("label_evidence")

@@ -85,6 +85,24 @@ class MixedActionEvaluationTests(unittest.TestCase):
         self.assertEqual(sum(reasons.values()), len(excluded))
         self.assertEqual(reasons["ambiguous"], 2)
 
+    def test_structural_labels_require_visible_controls_purpose_and_independent_evidence(self):
+        row = {
+            "corpusSchema": "selector/1", "privacyVersion": 1,
+            "purpose": "Click Continue", "intentKind": "locate", "success": True, "targetIndex": 0,
+            "contextCandidates": [{"role": "button", "name": "Continue"}],
+        }
+        good = dict(row, labelEvidence="verifiedTarget")
+        excluded = [
+            row, dict(row, labelEvidence="unknown"),
+            dict(good, purpose="Click [redacted]"),
+            dict(good, contextCandidates=[{"role": "button", "name": "[redacted]"}]),
+        ]
+        self.assertEqual(supervised_examples(excluded, "v1"), [])
+        self.assertEqual(build_completion(good, "v1"), "0")
+        for example in excluded:
+            with self.assertRaises(ValueError):
+                build_completion(example, "v1")
+
     def test_v1_keeps_confirmed_negatives_as_supervised(self):
         negative = {
             "privacyVersion": 1,
