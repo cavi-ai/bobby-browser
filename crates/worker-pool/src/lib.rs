@@ -53,10 +53,11 @@ pub use accessibility_targets::{
 };
 pub use fingerprint_host::ChromiumPageHost;
 pub use form_snapshot::{
-    control_action_evidence, decode_form_control, decode_form_snapshot, form_control_script,
-    form_snapshot_expression, form_snapshot_expression_with_limit, other_files_shown,
-    password_manager_filled, presses_options, target_specs_equivalent, validate_control_action,
-    PASSWORD_MANAGER_FILL_POLL, PASSWORD_MANAGER_FILL_WAIT,
+    control_action_evidence, decode_form_control, decode_form_snapshot, decode_form_structure,
+    form_control_script, form_snapshot_expression, form_snapshot_expression_with_limit,
+    form_structure_expression, other_files_shown, password_manager_filled, presses_options,
+    target_specs_equivalent, validate_control_action, PASSWORD_MANAGER_FILL_POLL,
+    PASSWORD_MANAGER_FILL_WAIT,
 };
 pub use har::{har_document, HarEntry, HarRecorder};
 pub use network_quiet::{
