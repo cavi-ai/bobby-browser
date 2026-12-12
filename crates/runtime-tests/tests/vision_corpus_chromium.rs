@@ -15,14 +15,14 @@ async fn coordinate_corpus_uses_the_control_before_replacement() {
         config.vision.corpus_dir = Some(dir.path().to_owned());
     })
     .await;
-    for (index, other) in ["Cancel", "Save"].iter().enumerate() {
+    for (index, sibling) in ["", "<button disabled>Save</button>"].iter().enumerate() {
         // Higher lexical overlap must not let text inputs crowd both
         // clickable controls out of the ten-slot follow window.
         let fields = r#"<input aria-label="Continue">"#.repeat(12);
         let html = format!(
-            r#"<!doctype html><title>Step</title>{fields}
+            r#"<!doctype html><title>Step</title>{fields}{sibling}
             <button id="go" style="position:fixed;left:100px;top:90px;width:160px;height:60px;background:#ff00aa">Save</button>
-            <button>{other}</button>
+            <button>Cancel</button>
             <p role="status" aria-label="Result" id="result">idle</p>
             <script>
               document.getElementById("go").onclick = event => {{
@@ -67,15 +67,12 @@ async fn coordinate_corpus_uses_the_control_before_replacement() {
             .iter()
             .map(|candidate| candidate["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 2, "{row}");
-        assert_eq!(
-            names.iter().filter(|&&name| name == "Save").count(),
-            index + 1
-        );
         if index == 0 {
+            assert_eq!(names, ["Save", "Cancel"]);
             let i = row["targetIndex"].as_u64().unwrap() as usize;
             assert_eq!(row["contextCandidates"][i]["name"], "Save");
         } else {
+            assert_eq!(names, ["Cancel"]);
             assert!(row.get("targetIndex").is_none(), "{row}");
         }
     }
