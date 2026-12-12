@@ -192,6 +192,88 @@ async fn stdio_is_one_bounded_object_per_line_and_eof_is_clean() {
     }
 }
 
+#[tokio::test]
+async fn compact_tool_text_is_a_stdio_default_with_per_request_overrides() {
+    const EXTENSION: &str = "cavi-ai.xyz/compactToolText";
+    let server = fixture_server(vec![Capability::SessionRead]).await;
+    let initialize = |id, capabilities| {
+        request(
+            json!(id),
+            "initialize",
+            json!({
+                "protocolVersion":"2025-11-25","capabilities":capabilities,
+                "clientInfo":{"name":"compact","version":"1"}
+            }),
+        )
+    };
+    let call = |id, meta| {
+        request(
+            json!(id),
+            "tools/call",
+            json!({"name":"session_list","_meta":meta}),
+        )
+    };
+    let opt_in = json!({"experimental":{(EXTENSION):{}}});
+    let input = [
+        initialize(1, opt_in.clone()),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+        call(2, json!({})),
+        call(3, json!({(EXTENSION):false})),
+        call(4, json!({"cavi-ai.xyz/structuredOnly":true})),
+        initialize(5, json!({})),
+        call(6, json!({})),
+    ]
+    .into_iter()
+    .map(|frame| format!("{frame}\n"))
+    .collect::<String>();
+    let mut output = Vec::new();
+    server.serve(input.as_bytes(), &mut output).await.unwrap();
+    let frames: Vec<Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = |id| &frames.iter().find(|frame| frame["id"] == id).unwrap()["result"];
+    assert_eq!(
+        result(1)["capabilities"]["experimental"][EXTENSION],
+        json!({})
+    );
+    assert_eq!(
+        result(2)["structuredContent"],
+        result(3)["structuredContent"]
+    );
+    assert_eq!(
+        result(2)["content"][0]["text"],
+        "Result in structuredContent."
+    );
+    assert_eq!(result(4)["content"], json!([]));
+    for id in [3, 6] {
+        assert_eq!(
+            result(id)["content"][0]["text"],
+            result(id)["structuredContent"].to_string()
+        );
+    }
+
+    let shared = fixture_server(vec![Capability::SessionRead]).await;
+    shared.handle_message(initialize(10, opt_in)).await;
+    shared
+        .handle_message(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
+        .await;
+    let default = shared.handle_message(call(11, json!({}))).await.unwrap();
+    let compact = shared
+        .handle_message(call(12, json!({(EXTENSION):true})))
+        .await
+        .unwrap();
+    assert_eq!(
+        default["result"]["content"][0]["text"],
+        default["result"]["structuredContent"].to_string()
+    );
+    assert_eq!(
+        compact["result"]["content"][0]["text"],
+        "Result in structuredContent."
+    );
+}
+
 /// Clients often write `notifications/initialized` and the next request without
 /// waiting. Those frames must not be handled concurrently, or the request
 /// observes `AwaitingInitializedNotification` and returns -32002.

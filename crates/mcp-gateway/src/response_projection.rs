@@ -9,8 +9,26 @@ pub(crate) fn compact_tool_response(response: &mut Value) {
 }
 
 pub(crate) fn prepend_json_text(response: &mut Value) {
+    prepend_tool_text(response, Value::to_string);
+}
+
+pub(crate) fn prepend_compact_text(response: &mut Value) {
+    prepend_tool_text(response, |outcome| {
+        match outcome.get("status").and_then(Value::as_str) {
+            Some("completed") => "Completed. Evidence in structuredContent.",
+            Some("needsReconciliation") => "Outcome uncertain. See structuredContent for recovery.",
+            Some("failed" | "retryableFailure" | "policyDenied" | "resourceExhausted") => {
+                "Failed. See structuredContent for the error and repair."
+            }
+            _ => "Result in structuredContent.",
+        }
+        .into()
+    });
+}
+
+fn prepend_tool_text(response: &mut Value, project: impl FnOnce(&Value) -> String) {
     if let Some(result) = response.get_mut("result") {
-        if let Some(text) = result.get("structuredContent").map(Value::to_string) {
+        if let Some(text) = result.get("structuredContent").map(project) {
             if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
                 content.insert(0, json!({"type":"text","text":text}));
             }
