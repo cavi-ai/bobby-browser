@@ -1,6 +1,9 @@
 mod code_entry;
 mod compiler;
 mod corpus;
+mod corpus_line;
+#[doc(hidden)]
+pub use corpus_line::CorpusLine;
 mod engine;
 pub mod frame;
 mod http_vision;
