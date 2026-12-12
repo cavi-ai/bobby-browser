@@ -872,7 +872,7 @@ pub fn control_action_evidence(
     if !matched {
         return Err(snapshot_error(
             ErrorCode::VerificationFailed,
-            "control action immediate postcondition was not observed",
+            postcondition_mismatch_message(action, &control.state),
         ));
     }
     let target = control.target.clone().ok_or_else(|| {
@@ -889,6 +889,40 @@ pub fn control_action_evidence(
         node_replaced,
         revealed_controls: Vec::new(),
     })
+}
+
+fn postcondition_mismatch_message(action: &ControlAction, state: &FormControlState) -> String {
+    let base = "control action immediate postcondition was not observed";
+    let detail = match (action, state) {
+        (ControlAction::SetText { value, .. }, FormControlState::Text { value: actual }) => {
+            format!(
+                "expected {} chars, observed {} chars",
+                value.chars().count(),
+                actual.chars().count()
+            )
+        }
+        (ControlAction::SetText { value, .. }, FormControlState::Empty) => {
+            format!("expected {} chars, observed empty", value.chars().count())
+        }
+        (ControlAction::SetChecked { checked }, FormControlState::Checked { checked: actual }) => {
+            format!("expected checked={checked}, observed checked={actual}")
+        }
+        (ControlAction::SelectOne { .. }, FormControlState::Selection { values }) => {
+            format!("expected 1 selected value, observed {}", values.len())
+        }
+        (ControlAction::SelectMany { values }, FormControlState::Selection { values: actual }) => {
+            format!(
+                "expected {} selected values, observed {}",
+                values.len(),
+                actual.len()
+            )
+        }
+        (ControlAction::SetFiles { paths }, FormControlState::Files { count, .. }) => {
+            format!("expected {} files, observed {count}", paths.len())
+        }
+        _ => return base.into(),
+    };
+    format!("{base} ({detail})")
 }
 
 fn snapshot_error(code: ErrorCode, message: impl Into<String>) -> CommandError {
@@ -1021,7 +1055,7 @@ const containerText=e=>{
     }
     return null;
 };
-const rawControl=(e,framePath,shadowPath,index,formKeys,groupKeys)=>{const owner=e.form&&formKeys.get(e.form)||null;const fieldset=e.closest('fieldset');const groupKey=fieldset&&groupKeys.get(fieldset)||null;const tag=e.tagName.toLowerCase();const type=text(e.getAttribute('type'))||('type'in e?text(e.type):null);const isPassword=type==='password';const describedBy=resolveRefs(e,'aria-describedby');const description=text(describedBy.join(' '))||text(e.getAttribute('aria-description'));const validity=e.validity||{};const validityFlags=['valueMissing','typeMismatch','patternMismatch','tooLong','tooShort','rangeUnderflow','rangeOverflow','stepMismatch','badInput','customError'].filter(name=>validity[name]);const own='value'in e?clip(e.value,4096):clip(e.textContent||'',4096);const current=own||(e.getAttribute('role')==='combobox'&&(tag==='input'||tag==='textarea')?shownValue(e):'');const groupMet=type==='checkbox'&&!e.checked&&validityFlags.length===1&&validityFlags[0]==='valueMissing'&&checkedPeer(e);const options=[];if(e.options)for(const option of [...e.options].slice(0,512)){const group=option.parentElement?.tagName==='OPTGROUP'?option.parentElement:null;options.push({value:clip(option.value,4096),label:clip(option.label||option.textContent||'',2048),disabled:Boolean(option.disabled||group?.disabled),selected:Boolean(option.selected),groupLabel:text(group?.label)})}return{key:`raw-control-${index+1}`,formKey:owner,groupKey,tag,inputType:type,contentEditable:Boolean(e.isContentEditable),explicitRole:text(e.getAttribute('role')),accessibleName:label(e),label:text(controlLabel(e)),description,containerDescription:description?null:containerText(e),placeholder:text(e.getAttribute('placeholder')),autocomplete:text(e.getAttribute('autocomplete')),value:isPassword?null:current,valuePresent:Boolean(isPassword?e.value:current),checked:Boolean(e.checked||e.getAttribute('aria-checked')==='true'||pressed(e)),fileCount:type==='file'?Math.min(e.files?.length||0,512):0,fileNames:type==='file'?fileNames(e):[],hasPopup:text(e.getAttribute('aria-haspopup')),required:Boolean(e.required||e.getAttribute('aria-required')==='true'),readOnly:Boolean(e.readOnly||e.getAttribute('aria-readonly')==='true'),disabled:Boolean(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true'||e.closest('[inert]')),pattern:text(e.getAttribute('pattern')),minLength:Number.isInteger(e.minLength)&&e.minLength>=0?e.minLength:null,maxLength:Number.isInteger(e.maxLength)&&e.maxLength>=0?e.maxLength:null,min:text(e.getAttribute('min')),max:text(e.getAttribute('max')),step:text(e.getAttribute('step')),multiple:Boolean(e.multiple||e.getAttribute('aria-multiselectable')==='true'),accept:(e.getAttribute('accept')||'').split(',').map(value=>text(value)).filter(Boolean).slice(0,128),willValidate:Boolean(e.willValidate),valid:validity.valid!==false||groupMet,validityFlags:groupMet?[]:validityFlags,validationMessage:isPassword||groupMet?null:text(e.validationMessage,1024),describedBy,options,selectedValues:e.selectedOptions?[...e.selectedOptions].slice(0,512).map(option=>clip(option.value,4096)):null,framePath,shadowPath}};
+const rawControl=(e,framePath,shadowPath,index,formKeys,groupKeys)=>{const owner=e.form&&formKeys.get(e.form)||null;const fieldset=e.closest('fieldset');const groupKey=fieldset&&groupKeys.get(fieldset)||null;const tag=e.tagName.toLowerCase();const type=text(e.getAttribute('type'))||('type'in e?text(e.type):null);const isPassword=type==='password';const describedBy=resolveRefs(e,'aria-describedby');const description=text(describedBy.join(' '))||text(e.getAttribute('aria-description'));const validity=e.validity||{};const validityFlags=['valueMissing','typeMismatch','patternMismatch','tooLong','tooShort','rangeUnderflow','rangeOverflow','stepMismatch','badInput','customError'].filter(name=>validity[name]);const own='value'in e?clip(e.value,4096):clip((e.isContentEditable?e.innerText:e.textContent)||e.textContent||'',4096);const current=own||(e.getAttribute('role')==='combobox'&&(tag==='input'||tag==='textarea')?shownValue(e):'');const groupMet=type==='checkbox'&&!e.checked&&validityFlags.length===1&&validityFlags[0]==='valueMissing'&&checkedPeer(e);const options=[];if(e.options)for(const option of [...e.options].slice(0,512)){const group=option.parentElement?.tagName==='OPTGROUP'?option.parentElement:null;options.push({value:clip(option.value,4096),label:clip(option.label||option.textContent||'',2048),disabled:Boolean(option.disabled||group?.disabled),selected:Boolean(option.selected),groupLabel:text(group?.label)})}return{key:`raw-control-${index+1}`,formKey:owner,groupKey,tag,inputType:type,contentEditable:Boolean(e.isContentEditable),explicitRole:text(e.getAttribute('role')),accessibleName:label(e),label:text(controlLabel(e)),description,containerDescription:description?null:containerText(e),placeholder:text(e.getAttribute('placeholder')),autocomplete:text(e.getAttribute('autocomplete')),value:isPassword?null:current,valuePresent:Boolean(isPassword?e.value:current),checked:Boolean(e.checked||e.getAttribute('aria-checked')==='true'||pressed(e)),fileCount:type==='file'?Math.min(e.files?.length||0,512):0,fileNames:type==='file'?fileNames(e):[],hasPopup:text(e.getAttribute('aria-haspopup')),required:Boolean(e.required||e.getAttribute('aria-required')==='true'),readOnly:Boolean(e.readOnly||e.getAttribute('aria-readonly')==='true'),disabled:Boolean(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true'||e.closest('[inert]')),pattern:text(e.getAttribute('pattern')),minLength:Number.isInteger(e.minLength)&&e.minLength>=0?e.minLength:null,maxLength:Number.isInteger(e.maxLength)&&e.maxLength>=0?e.maxLength:null,min:text(e.getAttribute('min')),max:text(e.getAttribute('max')),step:text(e.getAttribute('step')),multiple:Boolean(e.multiple||e.getAttribute('aria-multiselectable')==='true'),accept:(e.getAttribute('accept')||'').split(',').map(value=>text(value)).filter(Boolean).slice(0,128),willValidate:Boolean(e.willValidate),valid:validity.valid!==false||groupMet,validityFlags:groupMet?[]:validityFlags,validationMessage:isPassword||groupMet?null:text(e.validationMessage,1024),describedBy,options,selectedValues:e.selectedOptions?[...e.selectedOptions].slice(0,512).map(option=>clip(option.value,4096)):null,framePath,shadowPath}};
 "#;
 
 const RAW_FORM_SNAPSHOT_SCRIPT: &str = r#"JSON.stringify((()=>{
@@ -1600,6 +1634,44 @@ mod tests {
         let mut cased = base.clone();
         cased.role = "ComboBox".into();
         assert!(target_specs_equivalent(&base, &cased));
+    }
+
+    #[test]
+    fn form_snapshot_reads_inner_text_for_contenteditable_and_hides_values_in_mismatch_errors() {
+        let script = form_snapshot_expression(&PageId::new());
+        assert!(script.contains("e.isContentEditable?e.innerText:e.textContent"));
+
+        let mut field = raw_control("bio", "Bio");
+        field.tag = "div".into();
+        field.input_type = None;
+        field.content_editable = true;
+        field.value = Some("partial".into());
+        field.value_present = true;
+        let snapshot = normalize_form_snapshot(
+            PageId::new(),
+            RawFormSnapshot {
+                forms: Vec::new(),
+                groups: Vec::new(),
+                controls: vec![field],
+                truncated: false,
+            },
+            512,
+        )
+        .unwrap();
+        let err = control_action_evidence(
+            &snapshot.unowned_controls[0],
+            &ControlAction::SetText {
+                value: "secret-canary-value".into(),
+                clear_first: true,
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::VerificationFailed);
+        assert!(err.message.contains("expected 19 chars, observed 7 chars"));
+        assert!(!err.message.contains("secret-canary-value"));
+        assert!(!err.message.contains("partial"));
     }
 }
 
