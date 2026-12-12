@@ -1,12 +1,13 @@
 use std::{
     io::Read,
     net::{SocketAddr, TcpStream},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use config::VisionProviderConfig;
 
@@ -584,6 +585,100 @@ pub(crate) const VISION_PROBE_PNG: &[u8] = &[
     0xae, 0x42, 0x60, 0x82,
 ];
 
+pub(crate) const WORKBENCH_MODEL_SERVER: &str = "mlx-workbench";
+
+#[derive(serde::Deserialize)]
+struct WorkbenchFleet {
+    slots: Vec<WorkbenchSlot>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkbenchSlot {
+    role: Option<String>,
+    enabled: bool,
+    port: NonZeroU16,
+    model_path: String,
+    #[serde(rename = "apiKeySHA256")]
+    api_key_digest: Option<serde::de::IgnoredAny>,
+}
+
+pub(crate) fn resolve_model_server_url(
+    provider: &str,
+    model: &str,
+    configured: Option<&str>,
+) -> Result<Option<String>> {
+    if !provider.eq_ignore_ascii_case("mlx") {
+        return Ok(None);
+    }
+    if configured != Some(WORKBENCH_MODEL_SERVER) {
+        return Ok(configured.map(str::to_owned));
+    }
+    let path = dirs::data_dir()
+        .context("user application data directory is unavailable")?
+        .join("mlx-workbench/endpoint-fleet.json");
+    workbench_model_server_url(&path, model).map(Some)
+}
+
+fn workbench_model_server_url(path: &Path, model: &str) -> Result<String> {
+    const MAX_FLEET_BYTES: u64 = 256 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_FLEET_BYTES + 1).read_to_end(&mut bytes))
+        .context("could not read the saved MLX Workbench endpoint fleet")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FLEET_BYTES,
+        "saved MLX Workbench endpoint fleet is too large"
+    );
+    let [fleet]: [WorkbenchFleet; 1] =
+        serde_json::from_slice(&bytes).context("invalid saved MLX Workbench endpoint fleet")?;
+    let mut slots = fleet
+        .slots
+        .iter()
+        .filter(|slot| slot.role.as_deref() == Some("vision"));
+    let slot = slots.next().context("MLX Workbench has no Vision slot")?;
+    ensure!(
+        slots.next().is_none(),
+        "MLX Workbench has multiple Vision slots"
+    );
+    ensure!(slot.enabled, "the MLX Workbench Vision slot is disabled");
+    ensure!(
+        !model.is_empty() && slot.model_path == model,
+        "[vision.providers.mlx].model must match the MLX Workbench Vision slot's model path"
+    );
+    ensure!(
+        slot.api_key_digest.is_none(),
+        "the MLX Workbench Vision slot requires an unsupported API key"
+    );
+    ensure!(
+        fleet
+            .slots
+            .iter()
+            .filter(|entry| entry.port == slot.port)
+            .count()
+            == 1,
+        "the MLX Workbench Vision slot shares its port with another slot"
+    );
+    Ok(format!("http://127.0.0.1:{}", slot.port))
+}
+
+pub(crate) fn check_provider_or_model_server_readiness(
+    provider: &str,
+    profile: &VisionProviderConfig,
+    model_server: Option<&str>,
+    model_server_timeout: Duration,
+    options: &ReadinessOptions,
+) -> Result<ReadinessOutcome> {
+    match resolve_model_server_url(provider, &profile.model, model_server)? {
+        Some(url) => Ok(check_model_server_readiness(
+            &url,
+            &profile.model,
+            model_server_timeout,
+        )),
+        None => check_provider_readiness(provider, profile, options),
+    }
+}
+
 pub(crate) fn check_model_server_readiness(
     url: &str,
     model: &str,
@@ -733,6 +828,36 @@ mod tests {
     use super::*;
     use config::VisionProviderConfig;
     use std::time::Duration;
+
+    #[test]
+    fn workbench_model_server_rejects_invalid_vision_slots() {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("endpoint-fleet.json");
+        let model = "/models/vision";
+        let vision = json!({"role": "vision", "enabled": true, "port": 20001, "modelPath": model});
+        let save_slots = |slots| {
+            std::fs::write(&path, json!([{"slots": slots}]).to_string()).unwrap();
+        };
+        assert!(workbench_model_server_url(&path, model).is_err());
+        save_slots(vec![vision.clone()]);
+        assert!(workbench_model_server_url(&path, "/other/vision").is_err());
+        save_slots(vec![vision.clone(), vision.clone()]);
+        assert!(workbench_model_server_url(&path, model).is_err());
+        for (field, value) in [
+            ("role", json!("general")),
+            ("enabled", json!(false)),
+            ("port", json!(0)),
+            ("port", json!(65536)),
+            ("apiKeySHA256", json!("digest")),
+        ] {
+            let mut slot = vision.clone();
+            slot[field] = value;
+            save_slots(vec![slot]);
+            assert!(workbench_model_server_url(&path, model).is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn vision_readiness_cache_requires_model_and_preprocessor_configs() {
