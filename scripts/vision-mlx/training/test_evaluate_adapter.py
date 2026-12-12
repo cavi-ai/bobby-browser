@@ -237,6 +237,7 @@ class MixedActionEvaluationTests(unittest.TestCase):
 
     def test_production_camel_case_record_scores_calibration_and_v1_positive(self):
         record = {
+            "purpose": "Select B", "intentKind": "locate", "labelEvidence": "verifiedTarget",
             "success": True,
             "targetIndex": 1,
             "contextCandidates": [
@@ -363,36 +364,22 @@ class MixedActionEvaluationTests(unittest.TestCase):
     def test_v1_parser_accepts_explicit_abstention(self):
         self.assertEqual(parse_v1_response("-1", 3), -1)
 
-    def test_v1_parse_failure_does_not_count_as_a_correct_abstention(self):
+    def test_v1_parse_failure_and_ambiguous_diagnostics_get_no_credit(self):
+        absent = {
+            "purpose": "Select B", "intentKind": "locate", "success": False,
+            "labelEvidence": "confirmedAbsent", "contextCandidates": [{"role": "button", "name": "A"}],
+        }
         result = v1_metrics(
-            [{"prediction": None}],
-            [{"negative": True, "target_index": None}],
+            [{"prediction": None}, {"prediction": {"action": {"index": -1}}},
+             {"prediction": {"action": {"index": 0}}}],
+            [absent, dict(absent, outcomeStage="scriptedAmbiguous"), dict(absent, outcomeStage="realSiteAbsent")],
         )
-
         self.assertEqual(result["abstain_recall"], 0.0)
-
-    def test_v1_excludes_camel_case_scripted_ambiguous_from_production_recall(self):
-        result = v1_metrics(
-            [
-                {"prediction": {"action": {"kind": "v1", "index": 0}}},
-                {"prediction": {"action": {"kind": "v1", "index": -1}}},
-            ],
-            [
-                {
-                    "success": False,
-                    "outcomeStage": "scriptedAmbiguous",
-                    "targetIndex": None,
-                },
-                {
-                    "success": False,
-                    "outcomeStage": "visionRejectionFloor",
-                    "targetIndex": None,
-                },
-            ],
-        )
-
-        self.assertEqual(result["abstain_recall"], 0.5)
-        self.assertEqual(result["abstain_recall_production"], 1.0)
+        self.assertEqual(result["invalid_outputs"], 1)
+        self.assertEqual(result["false_selections"], 1)
+        self.assertEqual(result["excluded"], {"ambiguous": 1})
+        self.assertEqual(result["negative_examples"], 2)
+        self.assertTrue(result["insufficient_evidence"])
 
 
 if __name__ == "__main__":

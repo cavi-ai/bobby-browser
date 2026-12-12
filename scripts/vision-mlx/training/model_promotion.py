@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from corpus_lint import lint
+from selector_metrics import validate_metrics
 from mlx_finetune import load_snapshot, training_manifest
 from corpus_split import split_manifest
 
@@ -32,8 +33,11 @@ PROMOTION_FLOORS = {
         "abstain_recall": 0.66,
         "abstain_precision": 1.0,
     },
-    # Held-out abstention is reported, not gated.
-    "heldout": {"element_accuracy": 0.98},
+    # Proposed coverage and rejection limits reuse the existing operating point.
+    "heldout": {
+        "element_accuracy": 0.98, "correct_positive_rate": 0.98,
+        "answer_coverage": 0.98, "abstain_recall": 1.0, "abstain_precision": 0.95,
+    },
 }
 
 
@@ -135,7 +139,7 @@ def _load_heldout(heldout_path: Path, corpus_rows: list[dict]):
     }
 
 
-def _validated_suites(suites: dict) -> dict:
+def _validated_suites(suites: dict, heldout_rows=None) -> dict:
     if not isinstance(suites, dict) or not suites:
         raise PromotionError("at least one evaluation suite is required")
     missing = REQUIRED_SUITES.difference(suites)
@@ -158,13 +162,24 @@ def _validated_suites(suites: dict) -> dict:
         for metric_name, floor in floors.items():
             if floor is None:
                 continue
+            if type(floor) not in (int, float) or not 0 <= floor <= 1:
+                raise PromotionError(f"invalid floor for {metric_name}")
             value = metrics.get(metric_name)
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
+            if type(value) not in (int, float) or not 0 <= value <= 1:
                 failures.append(f"{suite_name}.{metric_name} is missing")
             elif value < floor:
                 failures.append(
                     f"{suite_name}.{metric_name}={value} below floor {floor}"
                 )
+        try:
+            validate_metrics(metrics, heldout_rows if suite_name == "heldout" else None)
+            if suite_name == "heldout" and heldout_rows is not None:
+                for site in metrics["sites"]:
+                    for key, floor in canonical_floors.items():
+                        if site.get(key) is None or site[key] < floor:
+                            failures.append(f"heldout.{key} below floor for site")
+        except ValueError as error:
+            failures.append(f"{suite_name}: {error}")
         normalized[suite_name] = {"metrics": metrics, "floors": floors}
     if failures:
         raise PromotionError("evaluation failed: " + "; ".join(failures))
@@ -215,7 +230,7 @@ def build_assessment(adapter_dir, corpus_path, base_model, schema, suites, heldo
             "records": len(rows),
         },
         "heldout": heldout,
-        "suites": _validated_suites(suites),
+        "suites": _validated_suites(suites, heldout_rows),
     }
 
 
@@ -295,6 +310,7 @@ def promote_adapter(
     heldout_claim = assessment["heldout"]
     if heldout_claim["sha256"] != heldout["sha256"]:
         raise PromotionError("held-out digest does not match assessment")
+    _validated_suites(assessment["suites"], heldout_rows)
     if heldout_claim != heldout:
         raise PromotionError("held-out split does not match assessment")
 

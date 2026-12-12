@@ -105,7 +105,8 @@ class WindowSuiteTests(unittest.TestCase):
 
         self.assertEqual(rows[0]["pick"], -1)
         self.assertEqual(results["window"]["errors"], 1)
-        self.assertEqual(results["window"]["abstain_recall_production"], 1.0)
+        self.assertEqual(results["window"]["abstain_recall_production"], 0.0)
+        self.assertEqual(results["window"]["invalid_outputs"], 1)
 
     def test_a_click_point_is_reported_not_scored(self):
         point = ProposeResponse(confidence=0.9, action={"kind": "click", "x": 10.0, "y": 20.0})
