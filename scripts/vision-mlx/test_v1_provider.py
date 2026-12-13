@@ -26,6 +26,35 @@ def request(intent_kind: str) -> ProposeRequest:
 
 
 class MlxV1ProviderTests(unittest.TestCase):
+    def test_exact_action_conflict_preserves_order_and_declines_the_other_action(self):
+        sys.path.insert(0, str(pathlib.Path(__file__).parent / "training"))
+        from mlx_finetune import build_v1_prompt
+        provider = MlxV1Provider()
+        req = request("follow")
+        req.purpose = "save"
+        for labels in (["Save as draft", "Save"], ["Save", "Save as draft"]):
+            with self.subTest(labels=labels):
+                controls = [dict(role="button", name=name) for name in labels]
+                req.context = VisionContext.from_dict({"candidates": controls})
+                prompt = provider._build_v1_prompt(req)
+                self.assertEqual(prompt, build_v1_prompt(dict(purpose="save", contextCandidates=controls)))
+                self.assertIn(f"0|button|{labels[0]}\n1|button|{labels[1]}", prompt)
+                self.assertIn('exact name "Save"', prompt)
+                correct = labels.index("Save")
+                self.assertEqual(provider._response_for_index(req, correct).confidence, 0.95)
+                declined = provider._response_for_index(req, 1 - correct)
+                declined.validate()
+                self.assertEqual(declined.confidence, 0.0)
+                self.assertEqual(provider._response_for_index(req, -1).confidence, 0.0)
+
+    def test_partial_task_or_duplicate_name_does_not_claim_a_unique_match(self):
+        provider = MlxV1Provider()
+        req = request("follow")
+        req.purpose = "Save"
+        for names in (["Save as draft", "Cancel"], ["Save", "Saved"], ["Save", "Save", "Save as draft"]):
+            req.context = VisionContext(candidates=[VisionContextCandidate(role="button", name=n) for n in names])
+            self.assertNotIn("Which index", provider._build_v1_prompt(req))
+
     def test_valid_index_maps_to_the_action_owned_by_the_intent(self):
         for spec in ACTION_SPECS:
             for intent_kind in spec["intents"]:
