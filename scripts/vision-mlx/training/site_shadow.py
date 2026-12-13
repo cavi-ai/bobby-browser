@@ -65,8 +65,9 @@ def evaluate(model, tokenizer, cases, layouts):
         current = layout(row)
         if current in layouts and len(set(current)) == len(current):
             eligible += 1
-            if index is None or index < 0:
+            if selector_contract.should_abstain(index, row["purpose"], [c["name"] for c in candidates]):
                 fallbacks += 1
+        # Preserve the raw model prediction even if serving would decline it.
         observations.append({"prediction": {"action": {"index": index}}})
     times.sort()
     return {
