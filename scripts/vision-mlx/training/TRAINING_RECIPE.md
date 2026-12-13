@@ -63,6 +63,11 @@ visit is reserved for validation.
 The test checks training inputs and discards the files without fitting or
 activating an adapter. These checks cover the collection process only.
 
+The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
+name when one exact label also starts a longer action. A conflicting
+selection triggers a fallback. Offline scoring retains the raw answer.
+Use matching prompt versions for training and shadow comparisons.
+
 ## Review and reserve examples
 
 Run the remaining commands from `scripts/vision-mlx`. Freeze one private

@@ -68,18 +68,15 @@ class MlxV1Provider(VisionProvider):
     def _response_for_index(
         self, request: ProposeRequest, index: Optional[int]
     ) -> ProposeResponse:
-        n_candidates = len(request.context.candidates) if request.context else 0
+        names = [c.name for c in request.context.candidates] if request.context else []
 
         action_kind = CANDIDATE_ACTION_BY_INTENT.get(request.intent_kind)
         if action_kind is None:
             return self._abstention(request.intent_kind)
 
-        if index is None or index < 0 or index >= n_candidates:
-            # Abstain (or out-of-range noise treated as abstention, per the
-            # wire contract): zero confidence fails the runtime floor, which
-            # is the fallback path. The action KIND must stay intent-mapped:
-            # the proxy validator rejects a clickCandidate on a fill/extract
-            # intent as incompatible, turning a clean abstain into a 502.
+        if selector_contract.should_abstain(index, request.purpose, names):
+            # Never substitute an index on a conflict. Zero confidence stops
+            # dispatch while the action kind stays compatible with the intent.
             return self._abstention(request.intent_kind)
 
         return ProposeResponse(

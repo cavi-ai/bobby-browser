@@ -249,7 +249,11 @@ impl Visit {
             .expect("selector call");
         let target = self.expected(&window);
         let arrivals = site.hits("/done") - before;
-        assert_eq!(site.hits("/wrong"), 0, "distractor activated");
+        assert_eq!(
+            site.hits("/wrong"),
+            0,
+            "distractor activated with selector={answer} expected={target:?} window={window:?}"
+        );
         assert_eq!(arrivals, usize::from(target.is_some()));
         assert_eq!(answer, target.map_or(-1, |index| index as i64));
         if target.is_some() {
