@@ -247,9 +247,9 @@ impl Visit {
         let live = Live::started(&rig, started);
         self.inspect(&live).await;
         let start = Instant::now();
-        // A link hint against buttons forces the normal unresolved-control path.
+        // A stale link hint exercises best-effort follow on a buttons-only page.
         let result = live.call("intent_follow", json!({
-            "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL},
+            "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL, "allowBestMatch": true},
             "expectedState": {
                 "condition": {"kind": "url", "matcher": {"kind": "contains", "value": "/done"}},
                 "timeoutMs": 5000
