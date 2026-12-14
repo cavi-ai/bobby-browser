@@ -386,6 +386,7 @@ pub(crate) fn intent_follow_schema() -> (Value, Vec<&'static str>) {
         json!({
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
             "boundary":{"type":"boolean"},
+            "targetWaitMs": crate::argument_contracts::follow_target_wait_property(),
             "autoCheckpoint":{"type":"boolean"}
         }),
     );
@@ -779,7 +780,7 @@ fn build_advertised_tool_schema(name: &str) -> Value {
         schema["not"] = json!({"properties":absent});
     }
     if name == "intent_follow" {
-        schema["not"] = crate::argument_contracts::follow_exactly_one_not();
+        schema["not"] = crate::argument_contracts::invalid_follow_combinations();
     }
     let seed = json!({"properties": schema["properties"], "required": schema["required"]});
     let defs = reachable_definitions_from(&seed, patched);
@@ -847,6 +848,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("type_text", "value") => "Text.",
         ("control_action", "action") => "Native control action, including its kind and value fields.",
         ("intent_follow", "purpose") => "Control label; hints.accessibleName is exact.",
+        ("intent_follow", "targetWaitMs") => "Non-boundary target wait. Zero scans once. Omit for late controls.",
         ("intent_follow", "expectedState" | "expectedDestination") => {
             crate::argument_contracts::FOLLOW_WAIT_DESCRIPTION
         },
@@ -3438,6 +3440,29 @@ mod tests {
     }
 
     #[test]
+    fn follow_target_wait_is_optional_bounded_and_excludes_boundary_actions() {
+        let schema = advertised_tool_schema("intent_follow");
+        let mut follow = json!({
+            "workflowHandle":"wf_0123456789abcdef0123456789abcdef",
+            "purpose":"Details",
+            "expectedState":{"condition":{"kind":"url","matcher":{"kind":"contains","value":"/details"}},"timeoutMs":10000}
+        });
+        for value in [0, 250, 5000] {
+            follow["targetWaitMs"] = json!(value);
+            assert!(accepts(&schema, &follow), "{follow}");
+        }
+        for value in [json!(-1), json!(0.5), json!(5001), json!(false)] {
+            follow["targetWaitMs"] = value;
+            assert!(!accepts(&schema, &follow), "{follow}");
+        }
+        follow["targetWaitMs"] = json!(0);
+        follow["boundary"] = json!(true);
+        assert!(!accepts(&schema, &follow));
+        follow.as_object_mut().unwrap().remove("targetWaitMs");
+        assert!(accepts(&schema, &follow));
+    }
+
+    #[test]
     fn advertised_action_guidance_names_required_nested_fields() {
         let handle = json!({"workflowHandle":"wf_0123456789abcdef0123456789abcdef"});
         let mut action = handle.clone();
@@ -3460,7 +3485,7 @@ mod tests {
         let schema = advertised_tool_schema("intent_follow");
         assert_eq!(
             schema["not"],
-            crate::argument_contracts::follow_exactly_one_not()
+            crate::argument_contracts::invalid_follow_combinations()
         );
         assert_eq!(
             schema["properties"]["expectedState"]["description"],

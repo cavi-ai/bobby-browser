@@ -941,6 +941,7 @@ async fn navigating_intent_promotes_under_pre_url_not_post_navigation_url() {
             page_id: Some(page.id.clone()),
             deadline: types::WireTimestamp::now() + Duration::from_secs(30),
             command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+                target_wait_ms: None,
                 purpose: "open dashboard".into(),
                 hints: IntentHints {
                     accessible_name: Some("Open dashboard".into()),
@@ -1228,6 +1229,7 @@ async fn failed_navigating_intent_records_failure_under_source_url() {
         page_id: Some(page.id.clone()),
         deadline: types::WireTimestamp::now() + Duration::from_secs(30),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: None,
             purpose: "open dashboard".into(),
             hints: IntentHints {
                 accessible_name: Some("Open dashboard".into()),

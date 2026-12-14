@@ -1506,6 +1506,7 @@ async fn submit_and_verify_requires_matching_checkpoint_before_boundary_act() {
 
 fn follow(purpose: &str, boundary: bool) -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: purpose.into(),
         hints: IntentHints {
             role: Some("link".into()),

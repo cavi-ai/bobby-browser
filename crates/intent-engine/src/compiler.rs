@@ -101,6 +101,8 @@ pub enum CompileError {
     InvalidCode,
     #[error("hints set accessibleName and a nearText other than the same exact name")]
     ConflictingNameHints,
+    #[error("{0}")]
+    InvalidTargetWait(&'static str),
 }
 
 pub fn compile_intent(command: &IntentCommand) -> Result<IntentPlan, CompileError> {
@@ -186,6 +188,9 @@ pub fn compile_intent(command: &IntentCommand) -> Result<IntentPlan, CompileErro
         }),
         IntentCommand::Follow(intent) => {
             let purpose = validate_purpose(&intent.purpose)?;
+            intent
+                .validate_target_wait()
+                .map_err(CompileError::InvalidTargetWait)?;
             Ok(IntentPlan::Follow {
                 target: compile_target(purpose, &intent.hints)?,
                 expected_destination: intent.expected_destination.clone(),

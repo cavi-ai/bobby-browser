@@ -142,6 +142,7 @@ fn follow(
     boundary: bool,
 ) -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: purpose.into(),
         hints: IntentHints {
             role: role.map(str::to_owned),
@@ -236,6 +237,7 @@ async fn follow_keeps_the_ordinal_for_a_candidate_without_a_css_identity() {
         wait_error: None,
     };
     let command = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Open the second Widget Pro".into(),
         hints: IntentHints {
             role: Some("link".into()),
