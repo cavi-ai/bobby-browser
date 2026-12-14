@@ -69,8 +69,9 @@ scores the selector's original answers separately from the receipts. A correct
 answer on the validation layout counts toward accuracy on the return visit,
 but that layout remains ineligible for routing. The fixture also runs the
 training preflight with the local snapshot. Expect one target and one absence
-in training and one target in validation. The test discards the files without
-fitting or activating an adapter.
+in training and one target in validation. Changing the iteration count while
+reusing that preflight digest must stop the training command before MLX loads.
+The test discards the files without fitting or activating an adapter.
 
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
@@ -160,22 +161,36 @@ python training/mlx_finetune.py --preflight --schema v1 --model "$MODEL" --snaps
 
 Check `train` and `validation` for the selected counts, `duplicates` for
 removed repeats and `max_batch_size` for the smaller partition size.
+Review the requested `iters`, `batch_size` and split `seed`.
 The command hashes the input and local snapshot without importing MLX,
 loading the model or writing an adapter. A successful check confirms input
 support only. It cannot establish model compatibility or a quality gain.
 If training lacks either class, collect and review more independent examples.
 
+Save the reviewed `preflight_sha256` as `PREFLIGHT_SHA`. It covers the profile
+and origin, exact corpus bytes, ordered split, prompt version, model identifier,
+local snapshot contents and training settings. Moving the corpus or snapshot
+with the same contents and model identifier preserves the digest. The output
+directory is independent.
+
+To recheck without training, repeat the command above with both `--preflight`
+and `--preflight-sha256 "$PREFLIGHT_SHA"`. If the digest differs, review the
+changed inputs before accepting a new digest.
+
 ## Train and compare offline
 
 Proceed only if the runtime still needs assistance and the approved compute
-budget permits training. Training repeats the checks on its own inputs.
-Store the adapter digest separately for the comparison.
+budget permits training. Passing the reviewed digest makes training reject
+changes before loading MLX or writing an adapter. Omitting it keeps the input
+checks but skips comparison with the earlier run. Site training records the
+computed digest in `metadata.json`. Store the adapter digest separately for
+the comparison.
 
 ```sh
 python training/mlx_finetune.py --schema v1 --model "$MODEL" --snapshot "$SNAPSHOT" \
   --profile-id "$PROFILE_ID" --site-id "$SITE_ID" \
   --input "$PRIVATE/layout/oos_train.jsonl" --output "$PRIVATE/models" \
-  --batch-size 1 --iters "$ITERS"
+  --batch-size 1 --iters "$ITERS" --preflight-sha256 "$PREFLIGHT_SHA"
 ADAPTER="$PRIVATE/models/mlx-lora-bobby-v1"
 python -c 'import sys; sys.path.insert(0,"training"); from model_promotion import adapter_digest; print(adapter_digest(sys.argv[1]))' "$ADAPTER"
 ```
