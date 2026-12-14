@@ -40,6 +40,8 @@ impl VisionAssist for FakeVision {
 struct FakeBrowser {
     candidates: Vec<dom_engine::Candidate>,
     gather_error: Option<CommandError>,
+    click_xy_error: Option<CommandError>,
+    wait_error: Option<CommandError>,
     click_xy_calls: Arc<AtomicUsize>,
     click_targets: Arc<std::sync::Mutex<Vec<Option<types::TargetSpec>>>>,
     type_text_calls: Arc<std::sync::Mutex<Vec<TypeTextCommand>>>,
@@ -87,6 +89,9 @@ impl IntentBrowser for FakeBrowser {
         _y: f64,
     ) -> Result<Vec<Evidence>, CommandError> {
         self.click_xy_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &self.click_xy_error {
+            return Err(error.clone());
+        }
         Ok(vec![Evidence::Configuration {
             name: "visionClick".into(),
             value: "ok".into(),
@@ -211,7 +216,10 @@ impl IntentBrowser for FakeBrowser {
         _page_id: &PageId,
         _command: &WaitForCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        Err(unsupported("wait_for"))
+        Err(self
+            .wait_error
+            .clone()
+            .unwrap_or_else(|| unsupported("wait_for")))
     }
 
     async fn capture_screenshot(
@@ -1654,6 +1662,95 @@ async fn cache_hit_never_calls_the_provider() {
     let record = record.expect("IntentExecution evidence");
     assert_eq!(record.resolution_path, IntentResolutionPath::VisionPrefill);
     assert_eq!(record.verification, "visionPrefill");
+}
+
+#[tokio::test]
+async fn reused_follow_does_not_escalate_after_activation_or_an_interrupted_click() {
+    let temp = tempfile::tempdir().unwrap();
+    for (path, code) in [
+        (
+            IntentResolutionPath::VisionPrefill,
+            ErrorCode::WaitConditionTimedOut,
+        ),
+        (
+            IntentResolutionPath::VisionPrefill,
+            ErrorCode::BrowserCommandFailed,
+        ),
+        (
+            IntentResolutionPath::Context,
+            ErrorCode::WaitConditionTimedOut,
+        ),
+    ] {
+        let called = Arc::new(AtomicBool::new(false));
+        let store = labelled_store(temp.path(), label("link", "Write", Some(0), 0)).await;
+        let mut vision = labelled_context(
+            Arc::new(FakeVision {
+                called: called.clone(),
+                proposal: click_proposal(0.91),
+            }),
+            store,
+            true,
+        );
+        if path == IntentResolutionPath::VisionPrefill {
+            vision.proposals = Some(Arc::new(FakeProposals {
+                hits: [("contact email".into(), cached_click(0.92))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }));
+        }
+        let browser = FakeBrowser {
+            click_xy_error: (code == ErrorCode::BrowserCommandFailed).then(|| CommandError {
+                code,
+                message: "interrupted".into(),
+                layer: types::ErrorLayer::Driver,
+                retryable: false,
+            }),
+            wait_error: (code == ErrorCode::WaitConditionTimedOut).then(|| CommandError {
+                code,
+                message: "destination missing".into(),
+                layer: types::ErrorLayer::Driver,
+                retryable: false,
+            }),
+            ..Default::default()
+        };
+        let outcome = IntentEngine::execute(
+            &IntentCommand::Follow(types::FollowIntent {
+                purpose: "Contact email".into(),
+                hints: IntentHints::default(),
+                expected_destination: WaitForCommand {
+                    condition: types::WaitCondition::Url {
+                        matcher: types::TextMatch::Contains("/contact".into()),
+                    },
+                    timeout_ms: 100,
+                },
+                boundary: true,
+            }),
+            &PageId::new(),
+            &browser,
+            &vision,
+        )
+        .await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(
+            browser.click_targets.lock().unwrap().len()
+                + browser.click_xy_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(resolution_paths(&outcome), vec![path]);
+        let IntentOutcome::Failed { error, .. } = outcome else {
+            panic!("unverified follow succeeded");
+        };
+        assert_eq!(
+            error.code,
+            if code == ErrorCode::WaitConditionTimedOut {
+                ErrorCode::VerificationFailed
+            } else {
+                code
+            }
+        );
+        assert!(!error.retryable);
+    }
 }
 
 #[tokio::test]

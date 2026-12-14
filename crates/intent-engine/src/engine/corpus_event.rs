@@ -15,6 +15,7 @@ use crate::{
 pub(super) enum DecisionOutcome {
     Completed(Option<(String, String)>),
     Failed,
+    Unverified,
     Rejected,
     Ambiguous,
 }
@@ -90,6 +91,7 @@ impl CorpusEvent {
         };
         let (success, stage, resolved) = match outcome {
             DecisionOutcome::Completed(hit) => (true, "visionFallback", hit),
+            DecisionOutcome::Unverified => (false, "visionVerifyFailed", None),
             DecisionOutcome::Failed => (false, "visionActFailed", None),
             DecisionOutcome::Rejected => (false, "visionRejectionFloor", None),
             DecisionOutcome::Ambiguous => (false, "visionPointAmbiguous", None),

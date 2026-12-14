@@ -41,8 +41,8 @@ pub struct CorpusRecord {
     pub success: bool,
     pub journey: String,
     pub step: String,
-    /// Terminal engine stage: `visionFallback`, `visionActFailed:<verify>`,
-    /// `visionRejectionFloor`, `visionProposeFailed`, `visionScreenshotFailed`.
+    /// Terminal stage. A dispatched action with an unmet follow destination
+    /// is `visionVerifyFailed` and carries no target label.
     pub outcome_stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -294,7 +294,7 @@ impl SelectorScope {
             "success": record.success,
             "journey": "production",
             "step": intent,
-            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionRejectionFloor", "visionPointAmbiguous"]),
+            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionVerifyFailed", "visionRejectionFloor", "visionPointAmbiguous"]),
         });
         if let Some(index) = target {
             value["targetIndex"] = Value::from(index);

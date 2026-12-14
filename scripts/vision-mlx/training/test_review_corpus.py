@@ -136,6 +136,8 @@ class ReviewTests(unittest.TestCase):
             (4, dict(siteId="0"*64)), (3, dict(profileId="1"*64)), (0, dict(success=1)),
             (0, dict(targetIndex=True)), (0, dict(privacyVersion=True)),
             (0, dict(purpose="private-value")), (0, dict(labelEvidence="verifiedTarget")),
+            (0, dict(outcomeStage="visionVerifyFailed")),
+            (1, dict(outcomeStage="visionVerifyFailed")),
             (1, dict(outcomeStage="visionPointAmbiguous")), (1, dict(targetIndex=None)),
             (1, dict(contextCandidates=self.rows[0]["contextCandidates"])),
             (2, dict(contextCandidates=[dict(role="button", name="Continue")]*2)),
