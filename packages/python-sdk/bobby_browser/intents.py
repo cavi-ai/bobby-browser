@@ -126,17 +126,23 @@ def follow_runtime_command(
     expected_destination: Mapping[str, Any],
     hints: Optional[Mapping[str, Any]] = None,
     boundary: bool = False,
+    target_wait_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Cap the pre-click wait on non-boundary follows. Zero checks once."""
     assert_intent_purpose(purpose)
-    return _intent(
-        "follow",
-        {
-            "purpose": purpose,
-            "hints": _with_hints(hints),
-            "expectedDestination": dict(expected_destination),
-            "boundary": boundary,
-        },
-    )
+    body: Dict[str, Any] = {
+        "purpose": purpose,
+        "hints": _with_hints(hints),
+        "expectedDestination": dict(expected_destination),
+        "boundary": boundary,
+    }
+    if target_wait_ms is not None:
+        if boundary:
+            raise ValueError("target_wait_ms is unavailable for boundary actions")
+        if type(target_wait_ms) is not int or not 0 <= target_wait_ms <= 5000:
+            raise ValueError("target_wait_ms must be an integer from 0 to 5000")
+        body["targetWaitMs"] = target_wait_ms
+    return _intent("follow", body)
 
 
 def enter_code_runtime_command(

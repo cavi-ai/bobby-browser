@@ -51,16 +51,21 @@ pub fn follow_wait_properties() -> Value {
     Value::Object(properties)
 }
 
-/// Advertised `not`: both spellings set, or neither set.
-pub fn follow_exactly_one_not() -> Value {
+pub fn follow_target_wait_property() -> Value {
+    json!({"type":"integer","minimum":0,"maximum":types::MAX_TARGET_WAIT_MS})
+}
+
+/// Exclude both or neither wait spelling, and shorter waits on boundary actions.
+pub fn invalid_follow_combinations() -> Value {
     let mut absent = Map::new();
     for field in FOLLOW_WAIT_FIELDS {
         absent.insert((*field).to_owned(), Value::Bool(false));
     }
     json!({
-        "oneOf": [
+        "anyOf": [
             {"required": FOLLOW_EXCLUSION_ORDER.to_vec()},
-            {"properties": Value::Object(absent)}
+            {"properties": Value::Object(absent)},
+            {"required":["boundary","targetWaitMs"],"properties":{"boundary":{"const":true}}}
         ]
     })
 }
@@ -72,6 +77,7 @@ pub fn follow_wire_properties(purpose: Value, hints: Value, boundary: Value) -> 
     properties.insert("hints".to_owned(), hints);
     properties.insert(EXPECTED_DESTINATION.to_owned(), follow_wait_property());
     properties.insert("boundary".to_owned(), boundary);
+    properties.insert("targetWaitMs".to_owned(), follow_target_wait_property());
     Value::Object(properties)
 }
 

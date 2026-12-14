@@ -369,6 +369,7 @@ intent_args!(IntentFollowArgs {
     purpose: String,
     hints: Option<types::IntentHints>,
     expected_destination: Option<types::WaitForCommand>,
+    target_wait_ms: Option<u64>,
     expected_state: Option<types::WaitForCommand>,
     evidence_detail: Option<EvidenceDetail>,
     boundary: Option<bool>,

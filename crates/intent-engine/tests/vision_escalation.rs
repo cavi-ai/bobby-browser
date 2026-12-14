@@ -1716,6 +1716,7 @@ async fn reused_follow_does_not_escalate_after_activation_or_an_interrupted_clic
         };
         let outcome = IntentEngine::execute(
             &IntentCommand::Follow(types::FollowIntent {
+                target_wait_ms: None,
                 purpose: "Contact email".into(),
                 hints: IntentHints::default(),
                 expected_destination: WaitForCommand {
