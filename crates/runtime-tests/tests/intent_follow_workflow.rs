@@ -75,6 +75,7 @@ async fn completed_primitive(
 
 fn follow_intent(purpose: &str, boundary: bool) -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: purpose.into(),
         hints: IntentHints {
             role: Some("link".into()),
@@ -364,6 +365,7 @@ async fn follow_text_expected_state_narrows_tied_paragraphs_by_matcher() {
             AttemptId::new(),
             CommandId::new(),
             IntentCommand::Follow(FollowIntent {
+                target_wait_ms: None,
                 purpose: "Advance to step 2 of onboarding form".into(),
                 hints: IntentHints {
                     role: Some("button".into()),

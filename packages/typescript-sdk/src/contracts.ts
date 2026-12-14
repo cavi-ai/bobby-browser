@@ -345,10 +345,12 @@ export interface WaitForStateIntent { condition: WaitCondition; timeoutMs: numbe
  * Follow a control and wait for the destination.
  * MCP `intent_follow` accepts exactly one of `expectedState` or `expectedDestination` (both spellings are accepted; both or neither is rejected).
  * This wire command records that wait as `expectedDestination`.
+ * For non-boundary follows, `targetWaitMs` caps the wait for the control
+ * (0–5000 ms). Zero checks once. Destination verification keeps its own timeout.
  * Set `boundary` when activation may mutate state or trigger a side effect
  * (same meaning as {@link ClickCommand.boundary}).
  */
-export interface FollowIntent { purpose: string; hints?: IntentHints; expectedDestination: WaitForCommand; boundary?: boolean; }
+export interface FollowIntent { purpose: string; hints?: IntentHints; expectedDestination: WaitForCommand; boundary?: boolean; targetWaitMs?: number; }
 /**
  * Dismiss an obstruction (overlay, cookie banner, etc.).
  * Always treated as reconciliable; verification (target detached or hidden)

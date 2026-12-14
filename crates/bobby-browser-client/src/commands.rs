@@ -230,6 +230,9 @@ pub struct WaitForStateIntent {
     pub timeout_ms: u64,
 }
 
+/// Maximum polling time for a missing action target.
+pub const MAX_TARGET_WAIT_MS: u64 = 5_000;
+
 /// Follow a control and wait for the expected destination.
 ///
 /// Set `boundary` when activation may mutate state or trigger a side effect
@@ -242,8 +245,23 @@ pub struct FollowIntent {
     #[serde(default)]
     pub hints: IntentHints,
     pub expected_destination: WaitForCommand,
+    /// Cap polling for a missing control before a non-boundary click. Zero
+    /// takes one sample. Omission keeps the normal wait for late controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(max = MAX_TARGET_WAIT_MS)))]
+    pub target_wait_ms: Option<u64>,
     #[serde(default)]
     pub boundary: bool,
+}
+
+impl FollowIntent {
+    pub fn validate_target_wait(&self) -> Result<(), &'static str> {
+        match self.target_wait_ms {
+            Some(_) if self.boundary => Err("omit targetWaitMs for boundary actions"),
+            Some(ms) if ms > MAX_TARGET_WAIT_MS => Err("targetWaitMs must be between 0 and 5000"),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A one-time code. Serializes as a plain string and never prints: `Debug`

@@ -146,12 +146,10 @@ pub fn wait_for_state_runtime_command(input: WaitForStateIntent) -> RuntimeComma
 /// Build a `follow` intent command.
 pub fn follow_runtime_command(input: FollowIntent) -> RuntimeCommand {
     assert_intent_purpose(&input.purpose);
-    RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
-        purpose: input.purpose,
-        hints: input.hints,
-        expected_destination: input.expected_destination,
-        boundary: input.boundary,
-    }))
+    input
+        .validate_target_wait()
+        .expect("invalid follow target wait");
+    RuntimeCommand::Intent(IntentCommand::Follow(input))
 }
 
 /// Build a `dismissObstruction` intent command.
@@ -284,6 +282,7 @@ pub fn follow_envelope(
         follow_runtime_command(FollowIntent {
             purpose: purpose.into(),
             expected_destination,
+            target_wait_ms: None,
             hints: hints.unwrap_or_default(),
             boundary,
         }),
