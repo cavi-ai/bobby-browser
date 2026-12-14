@@ -47,26 +47,28 @@ BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
   cargo test --locked -p runtime-tests --test selector_capture -- --ignored --nocapture
 ```
 
-The fixture runs 14 visits with disposable Chromium profiles. The first two
+The fixture runs 15 visits with disposable Chromium profiles. The first two
 check destination verification. One reaches a different URL from the one
 requested. It must fail after one click and record `visionVerifyFailed`
 without a target index. The reviewer rejects that stage for both target
 and absence labels. The other visit must wait through an intermediate page
 for the requested URL. Both checks stay outside the timing and receipt sets.
 
-The remaining 12 visits cover five cases with recording off and on, plus
-two recorded absences. Each visit checks the full accessibility snapshot
-against the fixture buttons and compares the prompt window to those buttons.
+The remaining 13 visits cover five cases with recording off and on, two
+recorded absences and a return to the validation layout. Each visit checks
+the full accessibility snapshot against the fixture buttons and compares
+the prompt window to those buttons.
 Every distractor goes to a separate destination whose request count must
 stay zero. For an absent control the selector must answer `-1` explicitly.
 
 The verifier writes independent receipts and passes the frozen capture
-through `review_corpus.py`. Expect seven reviewed records with four verified
-targets and three confirmed absences. Training, unseen layouts and returning
-visits each include one absence and one target ranked behind a competing
-control. The remaining visit is reserved for validation.
-The test checks training inputs and discards the files without fitting or
-activating an adapter. These checks cover the collection process only.
+through `review_corpus.py`. Expect eight reviewed records with five verified
+targets and three confirmed absences. Two records go to training, one to
+validation, two to unseen layouts and three to returning visits. The fixture
+scores the selector's original answers separately from the receipts. A correct
+answer on the validation layout counts toward accuracy on the return visit,
+but that layout remains ineligible for routing. The test discards the files
+without fitting or activating an adapter.
 
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
@@ -169,8 +171,16 @@ python training/site_shadow.py --model "$MODEL" --snapshot "$SNAPSHOT" \
   --later "$PRIVATE/time/later_test.jsonl" > "$PRIVATE/shadow.json"
 ```
 
-Budget two calls per test row. Inspect correct positives, wrong selections,
-coverage, rejection, support, p95 latency and fallback counts. New layouts
-are scored offline and excluded from routable decisions. The comparison
-cannot click, submit, install weights or change the serving model. A
-successful comparison alone does not authorize a rollout.
+Budget two calls per test row. Compare correct positives, wrong selections,
+coverage, rejection, support and p95 latency. The report scores every raw
+prediction. Only layouts selected for fitting can count toward
+`eligible_actions`, and the controls must be unambiguous. This count includes
+cases where the selector abstained on an eligible layout.
+
+`fallback_reasons` counts the first reason for each fallback. A new or
+validation-only layout counts as `untrained_layout`. On a trained layout,
+the reasons are `ambiguous_layout`, `invalid_output`, `abstention` or
+`conflicting_choice`. The counts sum to `fallbacks`. Both the training and
+validation partitions still participate in checks for shared runs, timing
+and unseen layouts. Shadow evaluation cannot click, submit, install weights
+or change the serving model. A rollout requires separate approval.

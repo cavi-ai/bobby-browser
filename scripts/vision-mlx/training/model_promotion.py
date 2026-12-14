@@ -95,6 +95,7 @@ def _load_corpus(corpus_path: Path, label: str = "corpus"):
 
 
 def check_training(metadata, rows, digest):
+    """Verify the entire split and return only the examples selected for fitting."""
     claim = metadata.get("training_corpus")
     if not isinstance(claim, dict) or not isinstance(claim.get("split"), dict):
         raise PromotionError("missing training corpus manifest")
@@ -111,6 +112,7 @@ def check_training(metadata, rows, digest):
             or metadata.get("train_examples") != len(train)
             or metadata.get("valid_examples") != len(valid)):
         raise PromotionError("training selection does not match adapter metadata")
+    return train
 
 
 def _load_heldout(heldout_path: Path, corpus_rows: list[dict]):

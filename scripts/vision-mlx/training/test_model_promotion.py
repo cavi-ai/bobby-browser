@@ -107,7 +107,8 @@ class ModelPromotionTests(unittest.TestCase):
             check_identity(metadata, "local/base", snapshot_digest(base))
 
     def test_shadow_rejects_a_foreign_profile_origin_and_reused_run_before_loading(self):
-        from site_shadow import prepare, snapshot_digest
+        from corpus_split import layout
+        from site_shadow import prepare, score_indices, snapshot_digest
         from types import SimpleNamespace
 
         def capture(step, visit=1, journey="primary"):
@@ -147,28 +148,63 @@ class ModelPromotionTests(unittest.TestCase):
         (snapshot / "config.json").write_text("{}")
         (snapshot / "model.safetensors").write_bytes(b"weights")
         rows, sha = load_snapshot(self.corpus)
-        _, _, manifest = training_manifest(rows, sha, "v1", .5, 42)
+        selected, reserved, manifest = training_manifest(rows, sha, "v1", .5, 42)
         config = MLXFineTuneConfig(model_name="local/base", schema="v1")
         meta = dict(build_training_metadata(config, manifest), snapshot_sha256=snapshot_digest(snapshot))
         (self.adapter / "metadata.json").write_text(json.dumps(meta))
         args = SimpleNamespace(corpus=self.corpus, later=self.root / "later.jsonl",
             unseen=self.heldout, snapshot=snapshot, adapter=self.adapter, profile_id="b"*64,
             site_id="a"*64, model="local/base", adapter_sha256=adapter_digest(self.adapter), max_calls=4)
-        write(args.later, capture("a", 2))
+        validation_step = reserved[0]["step"]
+        training_step = selected[0]["step"]
+        write(args.later, capture(validation_step, 2))
         write(args.unseen, capture("c", 3, "unseen"))
         suites, known, hashes = prepare(args)
-        self.assertEqual(len(known), 2)
+        self.assertEqual(known, {layout(row) for row in selected})
+        self.assertNotIn(layout(reserved[0]), known)
         self.assertEqual(set(suites), {"later", "unseen"})
         self.assertEqual(hashes["adapter"], args.adapter_sha256)
+        result = score_indices(suites["later"], [0], known)
+        self.assertEqual(result["metrics"]["correct"], 1)
+        self.assertEqual(result["eligible_actions"], 0)
+        self.assertEqual(result["fallbacks"], 1)
+        self.assertEqual(result["fallback_reasons"], {"untrained_layout": 1})
         with self.assertRaisesRegex(ValueError, "call budget"):
             prepare(SimpleNamespace(**{**vars(args), "max_calls": 3}))
-        write(args.later, capture("a", 1))
+        write(args.later, capture(validation_step, 1))
         with self.assertRaisesRegex(ValueError, "shared run"):
             prepare(args)
-        write(args.later, capture("a", 2))
+        write(args.later, capture(training_step, 2))
+        write(args.unseen, capture(validation_step, 3, "unseen"))
+        with self.assertRaisesRegex(ValueError, "shared layout"):
+            prepare(args)
+        write(args.unseen, capture("c", 3, "unseen"))
+        suites, known, _ = prepare(args)
+        result = score_indices(suites["later"], [0], known)
+        self.assertEqual(result["eligible_actions"], 1)
+        self.assertEqual(result["fallbacks"], 0)
         (self.adapter / "adapters.safetensors").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "adapter bytes"):
             prepare(args)
+
+    def test_shadow_fallback_reasons_preserve_raw_metrics(self):
+        from corpus_split import layout
+        from site_shadow import score_indices
+
+        choice = record(purpose="Search")
+        choice["context_candidates"][1]["name"] = "Search results"
+        duplicate = copy.deepcopy(choice)
+        duplicate["context_candidates"].append({"role": "link", "name": "Search results"})
+        cases = [choice, choice, choice, duplicate, record(step="unseen")]
+        result = score_indices(cases, [-1, None, 1, 0, 0], {layout(choice), layout(duplicate)})
+        self.assertEqual(result["metrics"]["correct"], 2)
+        self.assertEqual(result["metrics"]["false_selections"], 1)
+        self.assertEqual(result["eligible_actions"], 3)
+        self.assertEqual(result["fallbacks"], len(cases))
+        self.assertEqual(result["fallback_reasons"], {
+            "untrained_layout": 1, "ambiguous_layout": 1, "abstention": 1,
+            "invalid_output": 1, "conflicting_choice": 1,
+        })
 
     def tearDown(self):
         self.temp.cleanup()

@@ -422,6 +422,12 @@ async fn capture() {
             journey: "return",
             paired: false,
         },
+        // This layout is reserved for validation by the training split.
+        Visit {
+            controls: &[GOAL, "Back", "Help"],
+            journey: "return",
+            paired: false,
+        },
     ];
     let paths: Vec<_> = (0..visits.len()).map(|i| format!("/visit-{i}")).collect();
     let mut routes: Vec<_> = paths
@@ -468,7 +474,7 @@ async fn capture() {
     assert_eq!(site.hits("/pending"), 1);
 
     let directory = tempfile::tempdir().unwrap();
-    let mut receipts = Vec::new();
+    let mut decisions = Vec::new();
     let mut times = [Vec::new(), Vec::new()];
     let file = directory.path().join("vision-corpus.jsonl");
     let mut frozen = Vec::new();
@@ -507,7 +513,10 @@ async fn capture() {
                 assert!(appended.is_empty());
                 continue;
             }
-            receipts.push(outcome.receipt(i + 1, visit.journey, appended));
+            decisions.push((
+                outcome.receipt(i + 1, visit.journey, appended),
+                outcome.answer,
+            ));
             frozen = data;
         }
     }
@@ -521,14 +530,18 @@ async fn capture() {
             durations[n - 1]
         );
     }
-    review(directory.path(), &site.url(""), receipts, &frozen).await;
+    review(directory.path(), &site.url(""), decisions, &frozen).await;
 }
 
-async fn review(dir: &Path, site: &str, receipts: Vec<Value>, frozen: &[u8]) {
+async fn review(dir: &Path, site: &str, decisions: Vec<(Value, i64)>, frozen: &[u8]) {
     let file = dir.join("vision-corpus.jsonl");
     let digest = sha(frozen);
     let mut lines = Vec::new();
-    for mut receipt in receipts {
+    // Keep the provider's actual index (including -1) separate from review.
+    let mut answers = std::collections::BTreeMap::new();
+    for (mut receipt, answer) in decisions {
+        let run_id = receipt["runId"].as_str().unwrap().to_owned();
+        assert!(answers.insert(run_id, answer).is_none());
         receipt["captureSha256"] = json!(digest);
         serde_json::to_writer(&mut lines, &receipt).unwrap();
         lines.push(b'\n');
@@ -560,44 +573,28 @@ async fn review(dir: &Path, site: &str, receipts: Vec<Value>, frozen: &[u8]) {
     assert_eq!(fs::read(&file).unwrap(), frozen);
     let report: Value = serde_json::from_slice(&review.stdout).unwrap();
     assert_eq!(report["captureSha256"], digest);
-    assert_eq!(report["verifiedTarget"], 4);
+    assert_eq!(report["verifiedTarget"], 5);
     assert_eq!(report["confirmedAbsent"], 3);
     assert_eq!(report["unresolved"], 0);
-    assert_eq!(report["runs"], 7);
+    assert_eq!(report["runs"], 8);
     assert_eq!(report["tasks"], 5);
+    fs::write(
+        dir.join("answers.json"),
+        serde_json::to_vec(&answers).unwrap(),
+    )
+    .unwrap();
     let check = tokio::process::Command::new(python)
         .current_dir(training)
-        .args(["-c", r#"
-import os, sys
-from pathlib import Path
-from mlx_finetune import MLXFineTuneConfig, prepare_training, read_scope
-from subprocess import run
-root, profile, site, expected = sys.argv[1:]
-root = Path(root)
-source = root / "reviewed.jsonl"
-rows, digest = read_scope(source, profile, site)
-assert digest == expected
-def split(path, flag, value):
-    run([sys.executable, "oos_split.py", "--input", path, flag, value, "--out-dir", root], check=True)
-split(source, "--later-since", next(r["timestamp"] for r in rows if r["journey"] == "return"))
-split(root / "later_train.jsonl", "--holdout", "unseen")
-train, valid, _ = prepare_training(MLXFineTuneConfig(
-    input_path=root / "oos_train.jsonl", schema="v1", profile_id=profile, site_id=site,
-    snapshot=Path(os.environ["BOBBY_SELECTOR_MODEL"])))
-assert (len(train), len(valid)) == (2, 1)
-def check_pair(pair):
-    assert len(pair) == 2
-    assert {r["label_evidence"] for r in pair} == {"verifiedTarget", "confirmedAbsent"}
-    target = next(r for r in pair if r["label_evidence"] == "verifiedTarget")
-    assert target["target_index"] > 0, "fixture no longer challenges first-candidate selection"
-check_pair(train)
-for suite in ("oos", "later"):
-    held, _ = read_scope(root / f"{suite}_test.jsonl", profile, site)
-    check_pair(held)
-print(f"eligible=7 targets=4 absent=3 train={len(train)} validation={len(valid)} unseen=2 later=2")
-"#])
+        .args(["-c", include_str!("support/selector_capture.py")])
         .arg(dir)
-        .args([&profile, &origin, report["reviewedSha256"].as_str().unwrap()])
-        .kill_on_drop(true).status().await.unwrap();
+        .args([
+            &profile,
+            &origin,
+            report["reviewedSha256"].as_str().unwrap(),
+        ])
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
     assert!(check.success());
 }
