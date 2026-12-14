@@ -25,21 +25,30 @@ def check_pair(pair):
 
 def check_preflight(config, sha):
     # Run the public command without site packages, even in an MLX environment.
-    result = run([
-        sys.executable, "-S", "mlx_finetune.py", "--preflight", "--schema", "v1",
+    command = [
+        sys.executable, "-S", "mlx_finetune.py", "--schema", "v1",
         "--profile-id", config.profile_id, "--site-id", config.site_id,
         "--snapshot", config.snapshot, "--input", config.input_path,
         "--output", config.output_dir, "--batch-size", "1",
-    ], check=True, stdout=PIPE, text=True)
+    ]
+    result = run([*command, "--preflight"], check=True, stdout=PIPE, text=True)
     report = json.loads(result.stdout)
     assert report["corpus_sha256"] == sha
     assert len(bytes.fromhex(report["snapshot_sha256"])) == 32
+    pin = report["preflight_sha256"]
+    assert len(bytes.fromhex(pin)) == 32
     assert report["records"] == 3 and report["duplicates"] == 0
     assert report["train"] == {"targets": 1, "absent": 1}
     assert report["validation"] == {"targets": 1, "absent": 0}
     assert report["max_batch_size"] == 1
+    # Change only the compute budget. The training entry point must stop before MLX.
+    stale = run([*command, "--preflight-sha256", pin, "--iters", str(report["iters"] + 1)],
+                capture_output=True, text=True)
+    assert stale.returncode == 2 and not stale.stdout
+    assert stale.stderr.strip() == "site training inputs differ from preflight"
     assert not config.output_dir.exists()
     print("preflight:", report["train"], "validation:", report["validation"])
+    print("training rejected changed iteration count before loading MLX")
 
 
 def verify(root, profile, site, expected):
