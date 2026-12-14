@@ -91,6 +91,10 @@ pub(super) fn decide_file_candidates(
 
 pub(super) enum LocateMode<'a> {
     Standard,
+    Follow {
+        expected: &'a WaitForCommand,
+        boundary: bool,
+    },
     Purpose,
     SubmitPurpose,
     Fill {
@@ -374,11 +378,15 @@ pub(super) async fn locate(
             },
         ),
     };
-    let fill_payload = action
-        .filter(|action| !matches!(action, ControlAction::Activate))
-        .map(|action| VisionFillPayload {
-            action: action.clone(),
-        });
+    let follow = match request.mode {
+        LocateMode::Follow { expected, boundary } => Some(FollowCheck {
+            target: request.target,
+            expected,
+            boundary,
+            open_dialogs: open_dialogs(&census),
+        }),
+        _ => None,
+    };
     Err(stuck_outcome(
         StuckReport {
             intent_kind: request.intent_kind,
@@ -387,7 +395,10 @@ pub(super) async fn locate(
             plan_summary: request.plan_summary.to_owned(),
             candidates,
             verification,
-            fill_payload,
+            action_context: ActionContext {
+                fill: action.filter(|action| !matches!(action, ControlAction::Activate)),
+                follow,
+            },
             prefill_key,
         },
         page_id,
