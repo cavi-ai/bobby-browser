@@ -127,6 +127,44 @@ impl VisionAssist for LocalSelector {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn follow_wait_budget_applies_before_activation_only() {
+    let site = FixtureSite::spawn(vec![
+        (
+            "/late",
+            Route::Html(
+                r#"<main>Loading</main><script>
+            setTimeout(() => document.querySelector("main").innerHTML =
+                '<a href="/arrived">Details</a>', 2500);
+        </script>"#
+                    .into(),
+            ),
+        ),
+        ("/arrived", Route::Html("<h1>Details</h1>".into())),
+    ])
+    .await;
+    let rig = Rig::chromium().await;
+    let live = Live::open(&rig, &site.url("/late")).await;
+    let follow = |ms| {
+        json!({
+            "purpose":"Details", "hints":{"role":"link","accessibleName":"Details"},
+            "targetWaitMs":ms,
+            "expectedState":{
+                "condition":{"kind":"url","matcher":{"kind":"contains","value":"/arrived"}},
+                "timeoutMs":5000
+            }
+        })
+    };
+    let missing = live.call("intent_follow", follow(0)).await;
+    assert_eq!(missing["error"]["code"], "targetNotFound", "{missing}");
+    assert_eq!(site.hits("/arrived"), 0);
+    let found = live.call("intent_follow", follow(4000)).await;
+    assert_eq!(found["status"], "completed", "{found}");
+    assert_eq!(site.hits("/arrived"), 1);
+    live.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium, MLX Python and cached V1 base model"]
 async fn verified_selector_capture() {
     tokio::time::timeout(std::time::Duration::from_secs(360), Box::pin(capture()))
@@ -248,8 +286,10 @@ impl Visit {
         let live = Live::started(&rig, started);
         self.inspect(&live).await;
         let start = Instant::now();
-        // A stale link hint exercises best-effort follow on a buttons-only page.
+        // The complete inventory was checked above. Skip polling for the stale
+        // link hint, including when the named button is absent.
         let result = live.call("intent_follow", json!({
+            "targetWaitMs": 0,
             "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL, "allowBestMatch": true},
             "expectedState": {
                 "condition": {"kind": "url", "matcher": {"kind": "contains", "value": expected_path}},

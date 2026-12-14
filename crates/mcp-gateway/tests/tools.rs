@@ -1872,6 +1872,7 @@ async fn command_execute_schema_accepts_follow_intent_envelope() {
         page_id: Some(page_id),
         deadline: types::WireTimestamp::now() + Duration::from_secs(30),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: Some(0),
             purpose: "Details".to_owned(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {
@@ -1913,6 +1914,7 @@ async fn command_execute_schema_rejects_follow_missing_expected_destination() {
         page_id: None,
         deadline: types::WireTimestamp::now() + Duration::from_secs(30),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: None,
             purpose: "Details".to_owned(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {

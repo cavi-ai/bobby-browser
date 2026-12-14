@@ -215,6 +215,20 @@ test("followRuntimeCommand matches Rust golden nested wire shape", () => {
   });
 });
 
+test("followEnvelope caps only the target wait on non-boundary actions", () => {
+  const wait = { condition: { kind: "url", matcher: { kind: "contains", value: "/next" } }, timeoutMs: 8000 } as const;
+  for (const targetWaitMs of [0, 5000]) {
+    const { command } = followEnvelope(META, "Next", wait, { targetWaitMs });
+    assert(command.kind === "intent" && command.input.kind === "follow");
+    assert.equal(command.input.input.targetWaitMs, targetWaitMs);
+    assert.deepEqual(command.input.input.expectedDestination, wait);
+  }
+  for (const targetWaitMs of [-1, 0.5, 5001]) {
+    assert.throws(() => followEnvelope(META, "Next", wait, { targetWaitMs }), /targetWaitMs/);
+  }
+  assert.throws(() => followEnvelope(META, "Next", wait, { boundary: true, targetWaitMs: 0 }), /boundary/);
+});
+
 test("followEnvelope forwards boundary:true verbatim", () => {
   const envelope = followEnvelope(
     META,

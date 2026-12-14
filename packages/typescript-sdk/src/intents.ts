@@ -175,6 +175,13 @@ export function waitForStateRuntimeCommand(input: WaitForStateIntent): RuntimeCo
 /** Build a `follow` intent command. */
 export function followRuntimeCommand(input: FollowIntent): RuntimeCommand {
   assertIntentPurpose(input.purpose);
+  const { targetWaitMs } = input;
+  if (targetWaitMs !== undefined) {
+    if (input.boundary) throw new Error("targetWaitMs is unavailable for boundary actions");
+    if (!Number.isInteger(targetWaitMs) || targetWaitMs < 0 || targetWaitMs > 5000) {
+      throw new RangeError("targetWaitMs must be an integer from 0 to 5000");
+    }
+  }
   return {
     kind: "intent",
     input: {
@@ -183,6 +190,7 @@ export function followRuntimeCommand(input: FollowIntent): RuntimeCommand {
         purpose: input.purpose,
         hints: withHints(input.hints),
         expectedDestination: input.expectedDestination,
+        ...(targetWaitMs === undefined ? {} : { targetWaitMs }),
         boundary: input.boundary ?? false,
       },
     },
@@ -311,13 +319,14 @@ export function followEnvelope(
   meta: IntentEnvelopeMeta,
   purpose: string,
   expectedDestination: FollowIntent["expectedDestination"],
-  options?: { hints?: IntentHints; boundary?: boolean },
+  options?: Pick<FollowIntent, "hints" | "boundary" | "targetWaitMs">,
 ): CommandEnvelope {
   return intentEnvelope(
     meta,
     followRuntimeCommand({
       purpose,
       expectedDestination,
+      targetWaitMs: options?.targetWaitMs,
       hints: options?.hints,
       boundary: options?.boundary,
     }),

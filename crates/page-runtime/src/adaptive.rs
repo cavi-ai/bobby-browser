@@ -123,10 +123,8 @@ struct WorkerIntentBrowser<'a> {
     lease: &'a WorkerLease,
     /// The command's deadline; bounds the waits the intent runs.
     deadline: types::WireTimestamp,
-    /// Time this intent has spent waiting for absent targets. All its target
-    /// waits (each field of a form) share one [`TARGET_APPEAR_CAP`], so a form
-    /// waits for late fields once, not once per field.
-    target_waited: std::sync::Mutex<StdDuration>,
+    /// Remaining polling time for absent targets, shared across form fields.
+    target_wait_remaining: std::sync::Mutex<StdDuration>,
     /// Only a best-effort follow with an authorized provider can escalate early.
     assisted_follow: Option<&'a str>,
     /// Finds on-screen controls for vision windows; `None` finds none.
@@ -137,7 +135,7 @@ struct WorkerIntentBrowser<'a> {
 
 /// Longest an action waits for its target to appear.
 /// It is the only wait for a late target: the resolvers fail at once.
-const TARGET_APPEAR_CAP: StdDuration = StdDuration::from_secs(5);
+const TARGET_APPEAR_CAP: StdDuration = StdDuration::from_millis(types::MAX_TARGET_WAIT_MS);
 
 /// How often an intent re-gathers while its target is absent.
 const TARGET_REGATHER_INTERVAL: StdDuration = StdDuration::from_millis(250);
@@ -565,12 +563,16 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
         page_id: &PageId,
         target: &TargetSpec,
     ) -> Result<Vec<dom_engine::Candidate>, CommandError> {
-        let waited = || {
-            self.target_waited
+        let remaining = || {
+            self.target_wait_remaining
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let left = TARGET_APPEAR_CAP.saturating_sub(*waited());
+        let left = *remaining();
+        // With no polling, let the intent resolve this single census itself.
+        if left.is_zero() {
+            return self.collect_candidates(page_id, target).await;
+        }
         let (elapsed, census) = await_gathered_target(
             target,
             wait_budget(self.deadline, left),
@@ -578,7 +580,10 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
             || self.collect_candidates(page_id, target),
         )
         .await;
-        *waited() += elapsed;
+        {
+            let mut left = remaining();
+            *left = left.saturating_sub(elapsed);
+        }
         match census {
             Some(census) => Ok(census),
             None => self.collect_candidates(page_id, target).await,
@@ -1789,7 +1794,13 @@ async fn execute_intent(
     let browser = WorkerIntentBrowser {
         lease,
         deadline: envelope.deadline,
-        target_waited: std::sync::Mutex::new(StdDuration::ZERO),
+        target_wait_remaining: std::sync::Mutex::new(match intent {
+            types::IntentCommand::Follow(follow) => follow
+                .target_wait_ms
+                .map(StdDuration::from_millis)
+                .unwrap_or(TARGET_APPEAR_CAP),
+            _ => TARGET_APPEAR_CAP,
+        }),
         assisted_follow: assisted_follow_name(intent, vision_gate, assist.is_some()),
         control_detector,
         context_graph: context_graph.clone(),
@@ -2411,8 +2422,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_authorized_best_effort_follow_can_shorten_its_wait() {
+    fn only_authorized_best_effort_follows_probe_for_a_changed_role() {
         let follow = types::FollowIntent {
+            target_wait_ms: None,
             purpose: "Close".into(),
             hints: types::IntentHints {
                 role: Some("link".into()),

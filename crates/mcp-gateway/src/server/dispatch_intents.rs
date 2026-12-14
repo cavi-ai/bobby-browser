@@ -379,12 +379,19 @@ impl Server {
                     }
                 };
                 let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
-                let intent = types::IntentCommand::Follow(types::FollowIntent {
+                let follow = types::FollowIntent {
                     purpose: input.purpose,
                     hints: input.hints.unwrap_or_default(),
                     expected_destination,
+                    target_wait_ms: input.target_wait_ms,
                     boundary: input.boundary.unwrap_or(false),
-                });
+                };
+                if let Err(message) = follow.validate_target_wait() {
+                    let mut response = invalid_params_reason(id, "malformedArguments");
+                    response["error"]["message"] = json!(message);
+                    return response;
+                }
+                let intent = types::IntentCommand::Follow(follow);
                 match apply_idempotency_key(&mut context, input.idempotency_key) {
                     Ok(()) => {}
                     Err(()) => return invalid_params_reason(id, "invalidIdempotencyKey"),
@@ -828,7 +835,7 @@ mod tests {
             }),
             "autoCheckpoint" | "boundary" | "reSubmit" | "screenshot" => json!(true),
             "condition" => json!({"kind": "document", "ready": "commit"}),
-            "timeoutMs" => json!(1000),
+            "timeoutMs" | "targetWaitMs" => json!(1000),
             other => panic!(
                 "intent_property_dummy: no dummy registered for property {other:?}; \
                  add one so the parity guard can cover it"
@@ -891,6 +898,7 @@ mod tests {
                     "both spellings are not exactly one"
                 );
                 arguments.remove(crate::argument_contracts::EXPECTED_STATE);
+                arguments.insert("boundary".into(), json!(false));
             }
             let arguments = Value::Object(arguments);
 
