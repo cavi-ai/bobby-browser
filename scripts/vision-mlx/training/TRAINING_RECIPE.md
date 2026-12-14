@@ -47,19 +47,24 @@ BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
   cargo test --locked -p runtime-tests --test selector_capture -- --ignored --nocapture
 ```
 
-The fixture runs twelve visits with a disposable profile. Five visits run
-twice with recording off and on. Two additional visits record
-absences for evaluation. Each visit checks the full accessibility snapshot
+The fixture runs 14 visits with disposable Chromium profiles. The first two
+check destination verification. One reaches a different URL from the one
+requested. It must fail after one click and record `visionVerifyFailed`
+without a target index. The reviewer rejects that stage for both target
+and absence labels. The other visit must wait through an intermediate page
+for the requested URL. Both checks stay outside the timing and receipt sets.
+
+The remaining 12 visits cover five cases with recording off and on, plus
+two recorded absences. Each visit checks the full accessibility snapshot
 against the fixture buttons and compares the prompt window to those buttons.
-Only the intended control can reach the expected destination. Every other
-button goes to a separate destination whose request count must stay zero.
-For an absent control the selector must answer `-1` explicitly.
+Every distractor goes to a separate destination whose request count must
+stay zero. For an absent control the selector must answer `-1` explicitly.
 
 The verifier writes independent receipts and passes the frozen capture
-through `review_corpus.py`. Expect four verified targets and three confirmed
-absences. Training, unseen layouts and returning visits each include one
-absence and one target ranked behind a competing control. The remaining
-visit is reserved for validation.
+through `review_corpus.py`. Expect seven reviewed records with four verified
+targets and three confirmed absences. Training, unseen layouts and returning
+visits each include one absence and one target ranked behind a competing
+control. The remaining visit is reserved for validation.
 The test checks training inputs and discards the files without fitting or
 activating an adapter. These checks cover the collection process only.
 
