@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from subprocess import run
+from subprocess import PIPE, run
 
 from corpus_split import layout
 from mlx_finetune import MLXFineTuneConfig, build_training_metadata, prepare_training, read_scope
@@ -23,6 +23,25 @@ def check_pair(pair):
     assert target["target_index"] > 0, "fixture no longer challenges first-candidate selection"
 
 
+def check_preflight(config, sha):
+    # Run the public command without site packages, even in an MLX environment.
+    result = run([
+        sys.executable, "-S", "mlx_finetune.py", "--preflight", "--schema", "v1",
+        "--profile-id", config.profile_id, "--site-id", config.site_id,
+        "--snapshot", config.snapshot, "--input", config.input_path,
+        "--output", config.output_dir, "--batch-size", "1",
+    ], check=True, stdout=PIPE, text=True)
+    report = json.loads(result.stdout)
+    assert report["corpus_sha256"] == sha
+    assert len(bytes.fromhex(report["snapshot_sha256"])) == 32
+    assert report["records"] == 3 and report["duplicates"] == 0
+    assert report["train"] == {"targets": 1, "absent": 1}
+    assert report["validation"] == {"targets": 1, "absent": 0}
+    assert report["max_batch_size"] == 1
+    assert not config.output_dir.exists()
+    print("preflight:", report["train"], "validation:", report["validation"])
+
+
 def verify(root, profile, site, expected):
     source = root / "reviewed.jsonl"
     rows, digest = read_scope(source, profile, site)
@@ -33,13 +52,14 @@ def verify(root, profile, site, expected):
 
     config = MLXFineTuneConfig(
         input_path=root / "oos_train.jsonl", schema="v1", profile_id=profile, site_id=site,
-        batch_size=1, snapshot=Path(os.environ["BOBBY_SELECTOR_MODEL"]),
+        batch_size=1, snapshot=Path(os.environ["BOBBY_SELECTOR_MODEL"]), output_dir=root / "models",
     )
     train, valid, manifest = prepare_training(config)
     check_pair(train)
     assert len(valid) == 1
     # Reconstruct the same split from the input file as shadow evaluation does.
     corpus, sha = read_scope(config.input_path, profile, site)
+    check_preflight(config, sha)
     known = trained_layouts(build_training_metadata(config, manifest), corpus, sha)
     assert known == {layout(row) for row in train}
     assert layout(valid[0]) not in known
@@ -69,7 +89,7 @@ def verify(root, profile, site, expected):
     assert returning["fallback_reasons"] == {"abstention": 1, "untrained_layout": 1}
     assert returning["metrics"]["correct"] == 2
     assert returning["metrics"]["negative_abstentions"] == 1
-    print("eligible=8 targets=5 absent=3 train=2 validation=1 unseen=2 later=3")
+    print("reviewed=8 targets=5 absent=3 train=2 validation=1 unseen=2 later=3")
     print("validation revisit:", result["metrics"]["correct"], "correct,",
           result["eligible_actions"], "eligible, fallbacks:", result["fallback_reasons"])
 
