@@ -2975,7 +2975,10 @@ async fn execute_follow(
             purpose: purpose.as_deref(),
             plan_summary: &plan_summary,
             target: &target,
-            mode: LocateMode::Standard,
+            mode: LocateMode::Follow {
+                expected: &expected_destination,
+                boundary,
+            },
         },
     )
     .await
@@ -3021,110 +3024,118 @@ async fn execute_follow(
         }
     };
 
-    let mut wait_evidence = match browser.wait_for(page_id, &expected_destination).await {
-        Ok(evidence) => evidence,
-        Err(error) => {
-            // The click already landed; a wait error that only reflects the
-            // matcher's own targeting trouble or timeout is not a fresh
-            // failure to retry — it means the
-            // post-state could not be verified. Reporting it verbatim reads
-            // as a retryable ambiguity and invites re-clicking a control that
-            // already fired.
-            let opened = dialogs_opened(page_id, browser, &target, &open_dialogs).await;
-            let reading = read_outcome(
-                page_id,
-                browser,
-                vision,
-                purpose.as_deref(),
-                command_deadline,
-            )
-            .await;
-            let shown = reading
-                .as_ref()
-                .map(|reading| format!("; {}", describe_outcome_reading(reading)))
-                .unwrap_or_default();
-            let (error, verification) = if opened.is_empty() {
-                (
+    let mut evidence = vec![resolution];
+    evidence.append(&mut click_evidence);
+    let record = execution_record(
+        "follow",
+        purpose,
+        plan_summary,
+        vec![candidate_evidence],
+        None,
+        "followed",
+    );
+    FollowCheck {
+        target: &target,
+        expected: &expected_destination,
+        boundary,
+        open_dialogs,
+    }
+    .finish(
+        page_id,
+        browser,
+        evidence,
+        record,
+        Some((vision, command_deadline)),
+    )
+    .await
+}
+
+struct FollowCheck<'a> {
+    target: &'a TargetSpec,
+    expected: &'a WaitForCommand,
+    boundary: bool,
+    open_dialogs: Vec<types::CandidateEvidence>,
+}
+
+impl FollowCheck<'_> {
+    /// The activation already landed. A failed postcondition must never send
+    /// the same action through another resolution path.
+    async fn finish(
+        &self,
+        page_id: &PageId,
+        browser: &dyn IntentBrowser,
+        mut evidence: Vec<Evidence>,
+        mut record: ExecutionRecord,
+        reading: Option<(&VisionContext, Option<tokio::time::Instant>)>,
+    ) -> IntentOutcome {
+        let wait = browser.wait_for(page_id, self.expected).await;
+        let opened = if wait.is_err() {
+            dialogs_opened(page_id, browser, self.target, &self.open_dialogs).await
+        } else {
+            // A pushed URL can match before the document is built.
+            browser
+                .settle_page(page_id, expected_url_from_wait(self.expected).as_deref())
+                .await;
+            Vec::new()
+        };
+        // A selector already spent its proposal. Only the deterministic path
+        // may request an additional frame for a diagnostic outcome reading.
+        let reading = match reading {
+            Some((vision, deadline)) => {
+                read_outcome(
+                    page_id,
+                    browser,
+                    vision,
+                    record.purpose.as_deref(),
+                    deadline,
+                )
+                .await
+            }
+            None => None,
+        };
+        let wait_evidence = match wait {
+            Ok(items) => items,
+            Err(error) => {
+                let shown = reading
+                    .as_ref()
+                    .map(|reading| format!("; {}", describe_outcome_reading(reading)))
+                    .unwrap_or_default();
+                let error = if opened.is_empty() {
+                    record.verification = "verifyFailed".into();
                     recode_postclick_verification_error(
                         CommandError {
                             message: format!("{}{shown}", error.message),
                             ..error
                         },
                         "activation landed; expectedState could not be verified",
-                    ),
-                    "verifyFailed",
-                )
-            } else {
-                (
+                    )
+                } else {
+                    record.candidates.extend(opened);
+                    record.verification = "dialogOpened".into();
                     CommandError {
                         code: ErrorCode::ObstructionSuspected,
-                        message: format!(
-                            "activation landed; a dialog opened over the page instead of the \
-                             expectedState{shown}"
-                        ),
+                        message: format!("activation landed; a dialog opened over the page instead of the expectedState{shown}"),
                         layer: ErrorLayer::Page,
                         retryable: false,
-                    },
-                    "dialogOpened",
-                )
-            };
-            if reading.is_some() {
-                click_evidence.extend(viewport_screenshot(page_id, browser).await);
+                    }
+                };
+                if reading.is_some() {
+                    evidence.extend(viewport_screenshot(page_id, browser).await);
+                }
+                evidence.extend(reading);
+                evidence.push(intent_evidence(record));
+                return IntentOutcome::Failed { error, evidence };
             }
-            click_evidence.extend(reading);
-            let mut candidates = vec![candidate_evidence];
-            candidates.extend(opened);
-            return IntentOutcome::Failed {
-                error,
-                evidence: {
-                    let mut evidence = vec![resolution];
-                    evidence.append(&mut click_evidence);
-                    evidence.push(intent_evidence(execution_record(
-                        "follow",
-                        purpose,
-                        plan_summary,
-                        candidates,
-                        None,
-                        verification,
-                    )));
-                    evidence
-                },
-            };
-        }
-    };
-
-    let wait_elapsed_ms = wait_evidence.iter().find_map(|item| match item {
-        Evidence::Wait { elapsed_ms, .. } => Some(*elapsed_ms),
-        _ => None,
-    });
-    // The destination can match (a pushed URL) long before the page behind
-    // it is built; the follow is done once the document stops changing.
-    browser
-        .settle_page(page_id, click.expected_url.as_deref())
-        .await;
-
-    let mut evidence = vec![resolution];
-    evidence.append(&mut click_evidence);
-    evidence.append(&mut wait_evidence);
-    evidence.extend(
-        read_outcome(
-            page_id,
-            browser,
-            vision,
-            purpose.as_deref(),
-            command_deadline,
-        )
-        .await,
-    );
-    evidence.push(intent_evidence(execution_record(
-        "follow",
-        purpose,
-        plan_summary,
-        vec![candidate_evidence],
-        wait_elapsed_ms,
-        "followed",
-    )));
-    IntentOutcome::Completed { evidence }
+        };
+        record.wait_elapsed_ms = wait_evidence.iter().find_map(|item| match item {
+            Evidence::Wait { elapsed_ms, .. } => Some(*elapsed_ms),
+            _ => None,
+        });
+        evidence.extend(wait_evidence);
+        evidence.extend(reading);
+        evidence.push(intent_evidence(record));
+        IntentOutcome::Completed { evidence }
+    }
 }
 
 /// Re-resolution poll interval while waiting for a dismissed obstruction to leave the DOM
@@ -3494,7 +3505,7 @@ async fn dismiss_target(
                 plan_summary,
                 candidates: vec![candidate_evidence],
                 verification: "obstructionPersisted",
-                fill_payload: None,
+                action_context: ActionContext::default(),
                 prefill_key: None,
             },
             page_id,
@@ -4330,7 +4341,7 @@ async fn execute_solve_challenge(
                     &action,
                     &[],
                     &[],
-                    None,
+                    &ActionContext::default(),
                 )
                 .await
                 {
@@ -4580,13 +4591,31 @@ async fn execute_detect_challenge(
     }
 }
 
-/// The deterministic-path facts a stuck report carries into failure evidence and
-/// into any vision escalation.
-#[derive(Debug, Clone)]
-struct VisionFillPayload {
-    action: ControlAction,
+#[derive(Default)]
+struct ActionContext<'a> {
+    fill: Option<&'a ControlAction>,
+    follow: Option<FollowCheck<'a>>,
 }
 
+impl ActionContext<'_> {
+    async fn finish(
+        &self,
+        page_id: &PageId,
+        browser: &dyn IntentBrowser,
+        mut evidence: Vec<Evidence>,
+        record: ExecutionRecord,
+    ) -> IntentOutcome {
+        if let Some(follow) = &self.follow {
+            return follow
+                .finish(page_id, browser, evidence, record, None)
+                .await;
+        }
+        evidence.push(intent_evidence(record));
+        IntentOutcome::Completed { evidence }
+    }
+}
+
+/// The deterministic-path facts carried into failure evidence and escalation.
 struct StuckReport<'a> {
     intent_kind: &'a str,
     kind: StuckKind,
@@ -4594,8 +4623,66 @@ struct StuckReport<'a> {
     plan_summary: String,
     candidates: Vec<types::CandidateEvidence>,
     verification: &'a str,
-    fill_payload: Option<VisionFillPayload>,
+    action_context: ActionContext<'a>,
     prefill_key: Option<&'a str>,
+}
+
+impl StuckReport<'_> {
+    // A stale cached identity can be resolved again. Once a follow may have
+    // dispatched input, preserve the driver error for boundary reconciliation.
+    fn can_escalate_after(&self, error: &CommandError) -> bool {
+        self.action_context.follow.is_none()
+            || matches!(
+                error.code,
+                ErrorCode::TargetNotFound
+                    | ErrorCode::TargetAmbiguous
+                    | ErrorCode::FrameNotFound
+                    | ErrorCode::ShadowRootUnavailable
+                    | ErrorCode::VisionAssistFailed
+            )
+    }
+
+    async fn finish_reused_action(
+        self,
+        page_id: &PageId,
+        browser: &dyn IntentBrowser,
+        mut evidence: Vec<Evidence>,
+        result: Result<Vec<Evidence>, CommandError>,
+        path: IntentResolutionPath,
+        verification: &str,
+    ) -> IntentOutcome {
+        let error = match result {
+            Ok(items) => {
+                evidence.extend(items);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let record = execution_record_with_path(
+            self.intent_kind,
+            self.purpose,
+            self.plan_summary,
+            self.candidates,
+            None,
+            if error.is_some() {
+                "actFailed"
+            } else {
+                verification
+            },
+            ResolutionDetails {
+                path,
+                vision_proposal_sha256: None,
+                artifact_ids: artifact_ids_from(&evidence),
+            },
+        );
+        if let Some(error) = error {
+            evidence.push(intent_evidence(record));
+            return IntentOutcome::Failed { error, evidence };
+        }
+        self.action_context
+            .finish(page_id, browser, evidence, record)
+            .await
+    }
 }
 
 async fn stuck_outcome(
@@ -4691,7 +4778,9 @@ async fn stuck_outcome_with_prior_evidence(
             .unwrap_or_default();
         if let Some(cached) = proposals.proposal_for(page_id, key) {
             let (action, prompt_candidates) = match cached.action {
-                crate::CachedProposalAction::Click { x, y } if report.fill_payload.is_none() => {
+                crate::CachedProposalAction::Click { x, y }
+                    if report.action_context.fill.is_none() =>
+                {
                     (VisionAction::Click { x, y }, Vec::new())
                 }
                 crate::CachedProposalAction::Click { .. } => {
@@ -4726,42 +4815,34 @@ async fn stuck_outcome_with_prior_evidence(
                 &action,
                 &prompt_candidates,
                 &[],
-                report.fill_payload.as_ref(),
+                &report.action_context,
             )
             .await
             {
-                Ok(mut act_evidence) => {
-                    tracing::info!(intent = intent_kind, "vision.prefill_hit");
-                    if let Some((metrics, _)) = assist.operational_metrics() {
-                        metrics.record_prefill(observability::PrefillOutcome::Hit);
-                        metrics.record_verification(VerificationMetricResult::Accepted);
-                    }
-                    let mut evidence = prior_evidence;
-                    evidence.append(&mut act_evidence);
-                    let artifact_ids = artifact_ids_from(&evidence);
-                    evidence.push(intent_evidence(execution_record_with_path(
-                        report.intent_kind,
-                        report.purpose.clone(),
-                        report.plan_summary.clone(),
-                        report.candidates.clone(),
-                        None,
-                        "visionPrefill",
-                        ResolutionDetails {
-                            path: IntentResolutionPath::VisionPrefill,
-                            vision_proposal_sha256: None,
-                            artifact_ids,
-                        },
-                    )));
-                    return IntentOutcome::Completed { evidence };
-                }
-                Err(_) => {
-                    // A cached proposal that cannot be executed is dropped,
-                    // never retried; live escalation proceeds unchanged.
+                Err(error) if report.can_escalate_after(&error) => {
                     tracing::info!(intent = intent_kind, "vision.prefill_entry_dropped");
                     if let Some((metrics, _)) = assist.operational_metrics() {
                         metrics.record_prefill(observability::PrefillOutcome::DroppedEntry);
                     }
                     proposals.drop_proposal(page_id, key);
+                }
+                result => {
+                    tracing::info!(intent = intent_kind, "vision.prefill_hit");
+                    let outcome = report
+                        .finish_reused_action(
+                            page_id,
+                            browser,
+                            prior_evidence,
+                            result,
+                            IntentResolutionPath::VisionPrefill,
+                            "visionPrefill",
+                        )
+                        .await;
+                    if let Some((metrics, _)) = assist.operational_metrics() {
+                        metrics.record_prefill(observability::PrefillOutcome::Hit);
+                        metrics.record_verification(verification_metric(&outcome));
+                    }
+                    return outcome;
                 }
             }
         } else if let Some((metrics, _)) = assist.operational_metrics() {
@@ -4771,8 +4852,8 @@ async fn stuck_outcome_with_prior_evidence(
 
     // Label consult, before any screenshot: a purpose a verified vision
     // answer resolved on an earlier visit acts without a provider call. A
-    // failed act falls through to live escalation.
-    let (action, action_kind) = if report.fill_payload.is_some() {
+    // stale label falls through to live escalation.
+    let (action, action_kind) = if report.action_context.fill.is_some() {
         (
             VisionAction::TypeIntoCandidate { index: 0 },
             "typeIntoCandidate",
@@ -4798,31 +4879,26 @@ async fn stuck_outcome_with_prior_evidence(
                 &action,
                 &candidates,
                 &[],
-                report.fill_payload.as_ref(),
+                &report.action_context,
             )
             .await
             {
-                Ok(mut act_evidence) => {
-                    tracing::info!(intent = intent_kind, "context.label_hit");
-                    let mut evidence = prior_evidence;
-                    evidence.append(&mut act_evidence);
-                    let artifact_ids = artifact_ids_from(&evidence);
-                    evidence.push(intent_evidence(execution_record_with_path(
-                        report.intent_kind,
-                        report.purpose.clone(),
-                        report.plan_summary.clone(),
-                        report.candidates.clone(),
-                        None,
-                        "context",
-                        ResolutionDetails {
-                            path: IntentResolutionPath::Context,
-                            vision_proposal_sha256: None,
-                            artifact_ids,
-                        },
-                    )));
-                    return IntentOutcome::Completed { evidence };
+                Err(error) if report.can_escalate_after(&error) => {
+                    tracing::info!(intent = intent_kind, "context.label_failed");
                 }
-                Err(_) => tracing::info!(intent = intent_kind, "context.label_failed"),
+                result => {
+                    tracing::info!(intent = intent_kind, "context.label_hit");
+                    return report
+                        .finish_reused_action(
+                            page_id,
+                            browser,
+                            prior_evidence,
+                            result,
+                            IntentResolutionPath::Context,
+                            "context",
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -5069,7 +5145,7 @@ async fn escalate_with_vision(
         plan_summary,
         candidates,
         verification,
-        fill_payload,
+        action_context,
         ..
     } = report;
     let ranking_started = std::time::Instant::now();
@@ -5341,7 +5417,7 @@ async fn escalate_with_vision(
         &action,
         &prompt_candidates,
         &screen,
-        fill_payload.as_ref(),
+        &action_context,
     )
     .await
     {
@@ -5395,26 +5471,9 @@ async fn escalate_with_vision(
     evidence.append(&mut screenshot_evidence);
     evidence.append(&mut act_evidence);
     let artifact_ids = artifact_ids_from(&evidence);
-    event
-        .record(
-            purpose.as_deref().unwrap_or_default(),
-            intent_kind,
-            kind,
-            &proposal,
-            DecisionOutcome::Completed(resolved),
-        )
-        .await;
-    record_context_ranked_vision_metric(
-        metric_context.as_ref(),
-        context_ranked,
-        provider_latency_ms,
-        Some(proposal.confidence),
-        VisionProposalOutcome::Accepted,
-        Some(VerificationMetricResult::Accepted),
-    );
-    evidence.push(intent_evidence(execution_record_with_path(
+    let record = execution_record_with_path(
         intent_kind,
-        purpose,
+        purpose.clone(),
         plan_summary,
         candidates,
         None,
@@ -5424,8 +5483,44 @@ async fn escalate_with_vision(
             vision_proposal_sha256: Some(proposal_hash),
             artifact_ids,
         },
-    )));
-    IntentOutcome::Completed { evidence }
+    );
+    let outcome = action_context
+        .finish(page_id, browser, evidence, record)
+        .await;
+    let (decision, proposal_outcome) = match &outcome {
+        IntentOutcome::Completed { .. } => (
+            DecisionOutcome::Completed(resolved),
+            VisionProposalOutcome::Accepted,
+        ),
+        IntentOutcome::Failed { .. } => {
+            (DecisionOutcome::Unverified, VisionProposalOutcome::Rejected)
+        }
+    };
+    event
+        .record(
+            purpose.as_deref().unwrap_or_default(),
+            intent_kind,
+            kind,
+            &proposal,
+            decision,
+        )
+        .await;
+    record_context_ranked_vision_metric(
+        metric_context.as_ref(),
+        context_ranked,
+        provider_latency_ms,
+        Some(proposal.confidence),
+        proposal_outcome,
+        Some(verification_metric(&outcome)),
+    );
+    outcome
+}
+
+fn verification_metric(outcome: &IntentOutcome) -> VerificationMetricResult {
+    match outcome {
+        IntentOutcome::Completed { .. } => VerificationMetricResult::Accepted,
+        IntentOutcome::Failed { .. } => VerificationMetricResult::OtherRejected,
+    }
 }
 
 /// Intents whose vision answer clicks the picked candidate; `locate` only
@@ -5532,7 +5627,7 @@ async fn execute_vision_action(
     action: &VisionAction,
     prompt_candidates: &[types::CandidateEvidence],
     screen: &[crate::ScreenControl],
-    fill_payload: Option<&VisionFillPayload>,
+    context: &ActionContext<'_>,
 ) -> Result<Vec<Evidence>, CommandError> {
     match action {
         VisionAction::Click { x, y } => browser.click_xy(page_id, *x, *y).await,
@@ -5560,15 +5655,18 @@ async fn execute_vision_action(
                     &ClickCommand {
                         selector: String::new(),
                         target: Some(target),
-                        boundary: false,
-                        expected_url: None,
+                        boundary: context.follow.as_ref().is_some_and(|check| check.boundary),
+                        expected_url: context
+                            .follow
+                            .as_ref()
+                            .and_then(|check| expected_url_from_wait(check.expected)),
                         modifiers: Vec::new(),
                     },
                 )
                 .await
         }
         VisionAction::TypeIntoCandidate { index } => {
-            let payload = fill_payload.ok_or_else(|| CommandError {
+            let fill = context.fill.ok_or_else(|| CommandError {
                 code: ErrorCode::VisionAssistFailed,
                 message: "typeIntoCandidate requires a runtime fill action".into(),
                 layer: ErrorLayer::Page,
@@ -5576,22 +5674,22 @@ async fn execute_vision_action(
             })?;
             let target = prompt_candidate_target("typeIntoCandidate", *index, prompt_candidates)?;
             let role = target.role.as_deref().unwrap_or_default();
-            let compatible = match &payload.action {
+            let compatible = match fill {
                 ControlAction::SetFiles { .. } => role == "button",
-                _ => compatible_role(&payload.action, role, false),
+                _ => compatible_role(fill, role, false),
             };
             if !compatible {
                 return Err(CommandError {
                     code: ErrorCode::IntentActionMismatch,
                     message: format!(
                         "typeIntoCandidate fill {} is incompatible with candidate role={role:?}",
-                        fill_kind(&payload.action)
+                        fill_kind(fill)
                     ),
                     layer: ErrorLayer::Page,
                     retryable: false,
                 });
             }
-            let evidence = match &payload.action {
+            let evidence = match fill {
                 ControlAction::SetText { value, clear_first } => {
                     browser
                         .type_text(
@@ -5624,7 +5722,7 @@ async fn execute_vision_action(
                             page_id,
                             &ControlActionCommand {
                                 target: control_target,
-                                action: payload.action.clone(),
+                                action: fill.clone(),
                             },
                         )
                         .await?
@@ -5648,14 +5746,14 @@ async fn execute_vision_action(
                         code: ErrorCode::IntentActionMismatch,
                         message: format!(
                             "typeIntoCandidate does not support fill {}",
-                            fill_kind(&payload.action)
+                            fill_kind(fill)
                         ),
                         layer: ErrorLayer::Page,
                         retryable: false,
                     });
                 }
             };
-            verify_fill(&payload.action, &evidence).map_err(|_| CommandError {
+            verify_fill(fill, &evidence).map_err(|_| CommandError {
                 code: ErrorCode::VerificationFailed,
                 message: "typeIntoCandidate verification failed".into(),
                 layer: ErrorLayer::Page,

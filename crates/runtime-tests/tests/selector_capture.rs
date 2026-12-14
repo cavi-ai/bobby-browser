@@ -146,10 +146,10 @@ struct Visit {
 }
 
 impl Visit {
-    fn page(&self) -> Route {
+    fn page(&self, success: &str) -> Route {
         let mut html = String::new();
         for name in self.controls {
-            let destination = if *name == GOAL { "/done" } else { "/wrong" };
+            let destination = if *name == GOAL { success } else { "/wrong" };
             html.push_str(&format!(
                 r#"<button onclick="location='{destination}'">{name}</button>"#
             ));
@@ -233,6 +233,7 @@ impl Visit {
         path: &str,
         provider: &Arc<LocalSelector>,
         capture_dir: Option<&Path>,
+        expected_path: &str,
     ) -> Observation {
         let before = site.hits("/done");
         let rig = launch(provider, capture_dir).await;
@@ -251,8 +252,8 @@ impl Visit {
         let result = live.call("intent_follow", json!({
             "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL, "allowBestMatch": true},
             "expectedState": {
-                "condition": {"kind": "url", "matcher": {"kind": "contains", "value": "/done"}},
-                "timeoutMs": 5000
+                "condition": {"kind": "url", "matcher": {"kind": "contains", "value": expected_path}},
+                "timeoutMs": if expected_path == "/done" { 5000 } else { 500 }
             }
         })).await;
         let micros = start.elapsed().as_micros();
@@ -277,7 +278,12 @@ impl Visit {
         );
         assert_eq!(arrivals, usize::from(target.is_some()));
         assert_eq!(answer, target.map_or(-1, |index| index as i64));
-        if target.is_some() {
+        if expected_path != "/done" {
+            assert_eq!(arrivals, 1);
+            assert_eq!(result["status"], "failed", "{result}");
+            assert_eq!(result["error"]["code"], "verificationFailed", "{result}");
+            assert_eq!(result["error"]["retryable"], false, "{result}");
+        } else if target.is_some() {
             assert_eq!(result["status"], "completed", "{result}");
         } else {
             assert_eq!(result["error"]["code"], "visionAssistFailed", "{result}");
@@ -381,12 +387,46 @@ async fn capture() {
     let mut routes: Vec<_> = paths
         .iter()
         .zip(&visits)
-        .map(|(path, visit)| (path.as_str(), visit.page()))
+        .map(|(path, visit)| (path.as_str(), visit.page("/done")))
         .collect();
+    routes.push(("/delayed", visits[0].page("/pending")));
+    routes.push((
+        "/pending",
+        Route::Html(
+            r#"<h1>Working</h1><script>setTimeout(() => location.replace('/done'), 500)</script>"#
+                .into(),
+        ),
+    ));
     routes.push(("/done", Route::Html("<h1>Finished</h1>".into())));
     routes.push(("/wrong", Route::Html("<h1>Wrong destination</h1>".into())));
     let site = FixtureSite::spawn(routes).await;
     let provider = Arc::new(LocalSelector::start().await);
+
+    // The right button navigates once, but the requested destination never
+    // appears. Keep this diagnostic out of the timed runs and receipt set.
+    let mismatch = tempfile::tempdir().unwrap();
+    visits[0]
+        .run(
+            &site,
+            &paths[0],
+            &provider,
+            Some(mismatch.path()),
+            "/unreachable",
+        )
+        .await;
+    let data = fs::read(mismatch.path().join("vision-corpus.jsonl")).unwrap();
+    let row: Value = serde_json::from_slice(&data).expect("one diagnostic record");
+    assert_eq!(row["success"], false);
+    assert_eq!(row["outcomeStage"], "visionVerifyFailed");
+    assert!(row.get("targetIndex").is_none());
+    assert!(row.get("imageB64").is_none());
+
+    // A successful follow waits through the intermediate document.
+    visits[0]
+        .run(&site, "/delayed", &provider, None, "/done")
+        .await;
+    assert_eq!(site.hits("/pending"), 1);
+
     let directory = tempfile::tempdir().unwrap();
     let mut receipts = Vec::new();
     let mut times = [Vec::new(), Vec::new()];
@@ -403,6 +443,7 @@ async fn capture() {
                     &paths[i],
                     &provider,
                     enabled.then(|| directory.path()),
+                    "/done",
                 )
                 .await;
             if visit.paired {
