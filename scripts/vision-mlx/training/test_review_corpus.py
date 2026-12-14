@@ -10,7 +10,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from mlx_finetune import MLXFineTuneConfig, build_v1_completion, prepare_training
+from mlx_finetune import MLXFineTuneConfig, build_v1_completion, prepare_training, run_mlx_finetune
 
 PROFILE, SITE = "a" * 64, "b" * 64
 
@@ -60,7 +60,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2 if fails else 0, result.stderr)
         for private in ("Traceback", "Continue", "private-value", PROFILE, SITE):
             self.assertNotIn(private, result.stderr + result.stdout)
-        if not fails and script == "review_corpus.py":
+        if fails:
+            return result.stderr
+        if script in ("review_corpus.py", "mlx_finetune.py"):
             return json.loads(result.stdout)
 
     def outcomes(self):
@@ -112,6 +114,55 @@ class ReviewTests(unittest.TestCase):
         reviewed = self.output.read_bytes()
         self.command(*self.join, fails=True)
         self.assertEqual(self.output.read_bytes(), reviewed)
+
+    def test_preflight_counts_selected_rows_and_checks_the_actual_batch_limit(self):
+        write(self.receipts, self.outcomes())
+        review = self.command(*self.join)
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+        weights = snapshot / "model.safetensors"
+        output = self.root / "models"
+
+        def check(*args, fails=False):
+            return self.command("--preflight", "--input", self.output, "--schema", "v1",
+                                "--snapshot", snapshot, "--output", output, *args,
+                                script="mlx_finetune.py", fails=fails)
+
+        scope = ["--profile-id", PROFILE, "--site-id", SITE]
+        self.assertIn("--profile-id", check(fails=True))
+        self.assertIn("iterations", check(*scope, "--iters", "0", fails=True))
+        weights.touch()
+        self.assertIn("snapshot", check(*scope, "--batch-size", "1", fails=True))
+        weights.write_bytes(b"weights")
+        report = check(*scope, "--batch-size", "1")
+        self.assertEqual(report["corpus_sha256"], review["reviewedSha256"])
+        self.assertEqual((report["records"], report["duplicates"]), (4, 1))
+        self.assertEqual(report["train"], {"targets": 1, "absent": 1})
+        self.assertEqual(report["validation"], {"targets": 1, "absent": 0})
+        self.assertEqual(report["max_batch_size"], 1)
+        # Seed 1 reserves both visits to the same validation task.
+        self.assertIn("1 to 1", check(*scope, "--seed", "1", "--batch-size", "2", fails=True))
+        self.assertFalse(output.exists())
+
+    def test_preflight_and_training_reject_missing_scope_and_validation_only_absences(self):
+        write(self.receipts, self.outcomes())
+        self.command(*self.join)
+        config = MLXFineTuneConfig(
+            input_path=self.output, schema="v1", batch_size=1, seed=0,
+            snapshot=self.root / "snapshot", output_dir=self.root / "models",
+        )
+        with self.assertRaisesRegex(ValueError, "--profile-id"):
+            run_mlx_finetune(config)
+        config.profile_id, config.site_id = PROFILE, SITE
+        # The only absence lands in validation, leaving two distinct fitting targets.
+        error = self.command("--preflight", "--schema", "v1", "--input", self.output,
+                             "--snapshot", config.snapshot, "--profile-id", PROFILE, "--site-id", SITE,
+                             "--batch-size", "1", "--seed", "0", script="mlx_finetune.py", fails=True)
+        self.assertIn("targets=2, absent=0", error)
+        with self.assertRaisesRegex(ValueError, "targets=2, absent=0"):
+            run_mlx_finetune(config)
+        self.assertFalse(config.output_dir.exists())
 
     def test_receipts_cannot_guess_a_target_or_reuse_an_outcome(self):
         outcomes = self.outcomes()

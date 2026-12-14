@@ -67,8 +67,10 @@ targets and three confirmed absences. Two records go to training, one to
 validation, two to unseen layouts and three to returning visits. The fixture
 scores the selector's original answers separately from the receipts. A correct
 answer on the validation layout counts toward accuracy on the return visit,
-but that layout remains ineligible for routing. The test discards the files
-without fitting or activating an adapter.
+but that layout remains ineligible for routing. The fixture also runs the
+training preflight with the local snapshot. Expect one target and one absence
+in training and one target in validation. The test discards the files without
+fitting or activating an adapter.
 
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
@@ -134,25 +136,42 @@ python training/oos_split.py --input "$PRIVATE/time/later_train.jsonl" \
 python training/corpus_lint.py --input "$PRIVATE/layout/oos_train.jsonl"
 ```
 
-## Train and compare offline
+## Check the training split
 
-Proceed only when positive and absent controls have support, the existing
-runtime still needs assistance and the approved compute budget permits it.
-The training partition needs at least two independent run and layout groups.
-Choose a batch size that fits both internal partitions. Use a model identifier
-and its exact local snapshot. The snapshot digest covers weights, configuration
-and tokenizer. Store the adapter digest separately for the comparison.
+The input needs at least two independent run and layout groups. After the
+split and deduplication, training must still contain a verified target and
+a confirmed absence. Validation can contain just one class. A batch must fit
+both partitions. Keep reserved visits and unseen layouts out of this input.
 
 Supply the trusted profile and origin
 digests from the authorized runtime scope, never a page or model response.
 Each digest is lowercase SHA-256 over the domain (`profile` or `origin`),
 one zero byte and the UTF-8 identity. Use the durable profile ID and the
 canonical origin including any non-default port.
-Pass both digests to training and comparison. The site training path checks
-each row before loading MLX or creating the model directory.
+All `selector/1` training requires both digests, `--schema v1` and a local
+snapshot. Use the same model identifier and snapshot for comparison.
 
 ```sh
 export HF_HUB_OFFLINE=1
+python training/mlx_finetune.py --preflight --schema v1 --model "$MODEL" --snapshot "$SNAPSHOT" \
+  --profile-id "$PROFILE_ID" --site-id "$SITE_ID" \
+  --input "$PRIVATE/layout/oos_train.jsonl" --batch-size 1 --iters "$ITERS"
+```
+
+Check `train` and `validation` for the selected counts, `duplicates` for
+removed repeats and `max_batch_size` for the smaller partition size.
+The command hashes the input and local snapshot without importing MLX,
+loading the model or writing an adapter. A successful check confirms input
+support only. It cannot establish model compatibility or a quality gain.
+If training lacks either class, collect and review more independent examples.
+
+## Train and compare offline
+
+Proceed only if the runtime still needs assistance and the approved compute
+budget permits training. Training repeats the checks on its own inputs.
+Store the adapter digest separately for the comparison.
+
+```sh
 python training/mlx_finetune.py --schema v1 --model "$MODEL" --snapshot "$SNAPSHOT" \
   --profile-id "$PROFILE_ID" --site-id "$SITE_ID" \
   --input "$PRIVATE/layout/oos_train.jsonl" --output "$PRIVATE/models" \
