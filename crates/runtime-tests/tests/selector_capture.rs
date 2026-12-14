@@ -22,7 +22,14 @@ struct LocalSelector(Mutex<SelectorPipe>);
 struct SelectorPipe {
     child: Child,
     reader: BufReader<ChildStdout>,
-    decision: Option<(Vec<VisionPromptCandidate>, i64)>,
+    decision: Option<Decision>,
+}
+
+struct Decision {
+    window: Vec<VisionPromptCandidate>,
+    index: i64,
+    started: Instant,
+    finished: Instant,
 }
 
 impl LocalSelector {
@@ -74,6 +81,7 @@ impl VisionAssist for LocalSelector {
         &self,
         request: VisionProposeRequest,
     ) -> Result<VisionProposal, types::CommandError> {
+        let started = Instant::now();
         assert!(request.screenshot_png.is_none() && request.corpus_screenshot_png.is_none());
         assert_eq!(request.stuck, intent_engine::StuckKind::TargetMissing);
         let window = request.context.as_ref().unwrap().candidates.clone();
@@ -93,8 +101,14 @@ impl VisionAssist for LocalSelector {
         // Invalid tokens and -1 have the same wire fallback. Only count an
         // explicit -1 as an abstention, without changing the actual proposal.
         let index = reply["index"].as_i64().expect("invalid selector output");
+        let decision = Decision {
+            window,
+            index,
+            started,
+            finished: Instant::now(),
+        };
         assert!(
-            provider.decision.replace((window, index)).is_none(),
+            provider.decision.replace(decision).is_none(),
             "second proposal"
         );
         let result = &reply["wire"];
@@ -208,6 +222,8 @@ struct Observation {
     answer: i64,
     evidence: String,
     micros: u128,
+    before_provider_us: u128,
+    provider_us: u128,
 }
 
 impl Visit {
@@ -231,16 +247,21 @@ impl Visit {
         let live = Live::started(&rig, started);
         self.inspect(&live).await;
         let start = Instant::now();
-        // A link hint against buttons forces the normal unresolved-control path.
+        // A stale link hint exercises best-effort follow on a buttons-only page.
         let result = live.call("intent_follow", json!({
-            "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL},
+            "purpose": GOAL, "hints": {"role": "link", "accessibleName": GOAL, "allowBestMatch": true},
             "expectedState": {
                 "condition": {"kind": "url", "matcher": {"kind": "contains", "value": "/done"}},
                 "timeoutMs": 5000
             }
         })).await;
         let micros = start.elapsed().as_micros();
-        let (window, answer) = provider
+        let Decision {
+            window,
+            index: answer,
+            started,
+            finished,
+        } = provider
             .0
             .lock()
             .await
@@ -274,6 +295,8 @@ impl Visit {
             answer,
             evidence,
             micros,
+            before_provider_us: (started - start).as_micros(),
+            provider_us: (finished - started).as_micros(),
         }
     }
 }
@@ -393,7 +416,12 @@ async fn capture() {
             let appended = data
                 .strip_prefix(frozen.as_slice())
                 .expect("capture changed");
-            eprintln!("capture visit={i} enabled={enabled} invocation_us={} destination_writes={} selector={} image_bytes=0 stored_bytes={}", outcome.micros, outcome.arrivals, outcome.answer, appended.len());
+            eprintln!(
+                "capture visit={i} enabled={enabled} invocation_us={} before_provider_us={} provider_us={} after_provider_us={} destination_writes={} selector={} image_bytes=0 stored_bytes={}",
+                outcome.micros, outcome.before_provider_us, outcome.provider_us,
+                outcome.micros - outcome.before_provider_us - outcome.provider_us,
+                outcome.arrivals, outcome.answer, appended.len()
+            );
             if !enabled {
                 assert!(appended.is_empty());
                 continue;

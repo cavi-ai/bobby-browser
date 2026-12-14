@@ -127,6 +127,8 @@ struct WorkerIntentBrowser<'a> {
     /// waits (each field of a form) share one [`TARGET_APPEAR_CAP`], so a form
     /// waits for late fields once, not once per field.
     target_waited: std::sync::Mutex<StdDuration>,
+    /// Only a best-effort follow with an authorized provider can escalate early.
+    assisted_follow: Option<&'a str>,
     /// Finds on-screen controls for vision windows; `None` finds none.
     control_detector: Option<Arc<crate::perception::ControlDetector>>,
     /// Keeps each screenshot's controls and text until the page changes.
@@ -140,6 +142,59 @@ const TARGET_APPEAR_CAP: StdDuration = StdDuration::from_secs(5);
 /// How often an intent re-gathers while its target is absent.
 const TARGET_REGATHER_INTERVAL: StdDuration = StdDuration::from_millis(250);
 
+fn assisted_follow_name(
+    intent: &types::IntentCommand,
+    gate: VisionGate,
+    has_provider: bool,
+) -> Option<&str> {
+    let types::IntentCommand::Follow(follow) = intent else {
+        return None;
+    };
+    let hints = &follow.hints;
+    let name = hints.accessible_name.as_deref()?;
+    (gate.session_ok
+        && gate.capability_ok
+        && has_provider
+        && !follow.boundary
+        && hints.allow_best_match
+        && matches!(hints.role.as_deref(), Some("button" | "link"))
+        && hints.near_text.is_none()
+        && hints.ordinal.is_none()
+        && hints.attributes.is_empty()
+        && hints.frame_path.is_empty()
+        && hints.shadow_path.is_empty()
+        && name == follow.purpose.trim()
+        && !name.is_empty())
+    .then_some(name)
+}
+
+/// A role mismatch can be a stale hint. Only shorten the wait when exactly one
+/// actionable navigation control has the requested name across the whole page.
+/// The original target and census still go through normal resolution and vision.
+fn alternate_control<'a>(
+    name_only: &TargetSpec,
+    census: &'a [dom_engine::Candidate],
+) -> Option<&'a dom_engine::Candidate> {
+    // Avoid ranking and normalizing every name on a genuinely absent target.
+    if !census.iter().any(|c| c.name == name_only.accessible_name) {
+        return None;
+    }
+    let policy = dom_engine::ResolutionPolicy {
+        require_visible: false,
+        ..Default::default()
+    };
+    let matches = dom_engine::rank_candidates(name_only, census, &policy).ok()?;
+    let [(control, _)] = matches.as_slice() else {
+        return None;
+    };
+    (control.frame_path.is_empty()
+        && control.state.visible
+        && control.state.enabled
+        && control.name == name_only.accessible_name
+        && matches!(control.role.as_deref(), Some("button" | "link")))
+    .then_some(*control)
+}
+
 /// Waits until `target` resolves among the candidates `gather` returns, the
 /// census the intent's own locate reads (frames included), for at most
 /// `budget`. Only absence waits: a match, an ambiguous or invalid target, or a
@@ -147,6 +202,7 @@ const TARGET_REGATHER_INTERVAL: StdDuration = StdDuration::from_millis(250);
 async fn await_gathered_target<F, Fut>(
     target: &TargetSpec,
     budget: StdDuration,
+    assisted_follow: Option<&str>,
     gather: F,
 ) -> (StdDuration, Option<Vec<dom_engine::Candidate>>)
 where
@@ -154,6 +210,12 @@ where
     Fut: std::future::Future<Output = Result<Vec<dom_engine::Candidate>, CommandError>>,
 {
     let started = tokio::time::Instant::now();
+    let name_only = assisted_follow.map(|name| TargetSpec {
+        accessible_name: Some(name.to_owned()),
+        ..Default::default()
+    });
+    let mut previous = None;
+    let mut consecutive = 0;
     loop {
         let Ok(census) = gather().await else {
             break;
@@ -167,11 +229,22 @@ where
             Ok(dom_engine::ResolutionDecision::NotFound)
         );
         let elapsed = started.elapsed();
-        if !absent {
+        if !absent || elapsed >= budget {
             return (elapsed, Some(census));
         }
-        if elapsed >= budget {
-            break;
+        if let Some(probe) = &name_only {
+            // Give late controls two full polling intervals to take priority.
+            let current = alternate_control(probe, &census);
+            if current != previous.as_ref() {
+                previous = current.cloned();
+                consecutive = 0;
+            }
+            if current.is_some() {
+                consecutive += 1;
+                if consecutive == 3 {
+                    return (elapsed, Some(census));
+                }
+            }
         }
         tokio::time::sleep(TARGET_REGATHER_INTERVAL.min(budget - elapsed)).await;
     }
@@ -498,11 +571,13 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
         let left = TARGET_APPEAR_CAP.saturating_sub(*waited());
-        let (elapsed, census) =
-            await_gathered_target(target, wait_budget(self.deadline, left), || {
-                self.collect_candidates(page_id, target)
-            })
-            .await;
+        let (elapsed, census) = await_gathered_target(
+            target,
+            wait_budget(self.deadline, left),
+            self.assisted_follow,
+            || self.collect_candidates(page_id, target),
+        )
+        .await;
         *waited() += elapsed;
         match census {
             Some(census) => Ok(census),
@@ -1715,6 +1790,7 @@ async fn execute_intent(
         lease,
         deadline: envelope.deadline,
         target_waited: std::sync::Mutex::new(StdDuration::ZERO),
+        assisted_follow: assisted_follow_name(intent, vision_gate, assist.is_some()),
         control_detector,
         context_graph: context_graph.clone(),
     };
@@ -2334,11 +2410,136 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_an_authorized_best_effort_follow_can_shorten_its_wait() {
+        let follow = types::FollowIntent {
+            purpose: "Close".into(),
+            hints: types::IntentHints {
+                role: Some("link".into()),
+                accessible_name: Some("Close".into()),
+                allow_best_match: true,
+                ..Default::default()
+            },
+            boundary: false,
+            expected_destination: types::WaitForCommand {
+                condition: types::WaitCondition::Url {
+                    matcher: types::TextMatch::Contains("/closed".into()),
+                },
+                timeout_ms: 5000,
+            },
+        };
+        let gate = super::VisionGate {
+            session_ok: true,
+            capability_ok: true,
+        };
+        let eligible = |follow, gate, provider| {
+            super::assisted_follow_name(&types::IntentCommand::Follow(follow), gate, provider)
+                == Some("Close")
+        };
+        assert!(eligible(follow.clone(), gate, true));
+        assert!(!eligible(follow.clone(), gate, false));
+        assert!(!eligible(
+            follow.clone(),
+            super::VisionGate {
+                session_ok: false,
+                ..gate
+            },
+            true
+        ));
+        assert!(!eligible(
+            follow.clone(),
+            super::VisionGate {
+                capability_ok: false,
+                ..gate
+            },
+            true
+        ));
+        let restrictions: &[fn(&mut types::FollowIntent)] = &[
+            |f| f.boundary = true,
+            |f| f.hints.allow_best_match = false,
+            |f| f.hints.near_text = Some(types::TextMatch::Exact("Close".into())),
+            |f| f.hints.ordinal = Some(0),
+            |f| f.hints.frame_path.push(Default::default()),
+            |f| f.hints.shadow_path.push(Default::default()),
+            |f| {
+                f.hints.attributes.insert("name".into(), "other".into());
+            },
+            |f| f.hints.role = Some("checkbox".into()),
+            |f| f.purpose = "Close the dialog".into(),
+        ];
+        for restrict in restrictions {
+            let mut restricted = follow.clone();
+            restrict(&mut restricted);
+            assert!(!eligible(restricted, gate, true));
+        }
+    }
+
+    #[test]
+    fn hidden_duplicates_and_ineligible_controls_keep_the_full_wait() {
+        let name = types::TargetSpec {
+            accessible_name: Some("Close".into()),
+            ..Default::default()
+        };
+        let mut hidden = close_button();
+        hidden.state.visible = false;
+        // The same name with a required marker also matches the DOM resolver.
+        hidden.name = Some("Close *".into());
+        let mut nested = close_button();
+        nested.frame_path.push(Default::default());
+        let mut disabled = close_button();
+        disabled.state.enabled = false;
+        let mut other = close_button();
+        other.role = Some("textbox".into());
+        for census in [
+            vec![hidden, close_button()],
+            vec![nested],
+            vec![disabled],
+            vec![other],
+            vec![],
+        ] {
+            assert!(super::alternate_control(&name, &census).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn assisted_wait_requires_three_stable_samples_and_prefers_a_late_link() {
+        let link = types::TargetSpec {
+            role: Some("link".into()),
+            ..close_target()
+        };
+        for link_arrives in [true, false] {
+            let calls = AtomicUsize::new(0);
+            let (_, census) =
+                await_gathered_target(&link, Duration::from_secs(5), Some("Close"), || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let mut button = close_button();
+                        if n == 0 {
+                            button.id = "replaced".into();
+                        }
+                        let mut controls = vec![button];
+                        if link_arrives && n == 2 {
+                            let mut late = close_button();
+                            late.role = Some("link".into());
+                            controls.push(late);
+                        }
+                        Ok(controls)
+                    }
+                })
+                .await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if link_arrives { 3 } else { 4 }
+            );
+            assert_eq!(census.unwrap().len(), if link_arrives { 2 } else { 1 });
+        }
+    }
+
     #[tokio::test]
     async fn a_present_target_is_not_waited_for() {
         let gathers = AtomicUsize::new(0);
         let (elapsed, census) =
-            await_gathered_target(&close_target(), Duration::from_secs(5), || {
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
                 gathers.fetch_add(1, Ordering::SeqCst);
                 async { Ok(vec![close_button()]) }
             })
@@ -2352,7 +2553,7 @@ mod tests {
     async fn an_absent_target_is_gathered_again_until_it_appears() {
         let gathers = AtomicUsize::new(0);
         let (elapsed, census) =
-            await_gathered_target(&close_target(), Duration::from_secs(5), || {
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
                 let seen = gathers.fetch_add(1, Ordering::SeqCst);
                 async move {
                     Ok(if seen >= 2 {
@@ -2374,18 +2575,19 @@ mod tests {
     #[tokio::test]
     async fn a_failed_gather_ends_the_wait() {
         let gathers = AtomicUsize::new(0);
-        let (_, census) = await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            gathers.fetch_add(1, Ordering::SeqCst);
-            async {
-                Err(types::CommandError {
-                    code: types::ErrorCode::InvalidRequest,
-                    message: "unsupported target".into(),
-                    layer: types::ErrorLayer::Driver,
-                    retryable: false,
-                })
-            }
-        })
-        .await;
+        let (_, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
+                gathers.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(types::CommandError {
+                        code: types::ErrorCode::InvalidRequest,
+                        message: "unsupported target".into(),
+                        layer: types::ErrorLayer::Driver,
+                        retryable: false,
+                    })
+                }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
         assert!(census.is_none());
     }
@@ -2394,13 +2596,13 @@ mod tests {
     async fn an_absent_target_waits_no_longer_than_its_budget() {
         let budget = Duration::from_millis(300);
         let gathers = AtomicUsize::new(0);
-        let (elapsed, census) = await_gathered_target(&close_target(), budget, || {
+        let (elapsed, census) = await_gathered_target(&close_target(), budget, None, || {
             gathers.fetch_add(1, Ordering::SeqCst);
             async { Ok(Vec::new()) }
         })
         .await;
         assert!(elapsed >= budget, "waited {elapsed:?}");
-        assert!(census.is_none());
+        assert_eq!(census, Some(Vec::new()), "reuse the final successful scan");
         // At 0, at one interval, then once at the budget: no gather after it.
         assert!(gathers.load(Ordering::SeqCst) <= 3, "{gathers:?}");
     }
