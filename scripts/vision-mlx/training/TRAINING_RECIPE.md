@@ -87,6 +87,24 @@ HF_HUB_OFFLINE=1 BOBBY_SELECTOR_FIT=1 \
   cargo test --locked -p runtime-tests --test selector_capture verified_selector_capture -- --ignored --nocapture
 ```
 
+For a wider comparison, replace `BOBBY_SELECTOR_FIT=1` with
+`BOBBY_SELECTOR_FIT=challenge` in the same command. This runs 25 Chromium
+visits, one two-step fit and 30 offline calls. Each model sees the original
+five decisions and ten new cases. Each new task has two pages with five
+buttons. The second page replaces only the correct button with a close match.
+Chromium verifies the complete button lists and follows each present target
+to its expected destination with vision disabled. These cases stay outside
+the reviewed corpus, training and validation. Neither model chooses which
+cases to score or clicks a button during replay.
+
+The `challenge` JSON line reports raw selections and policy abstentions
+separately. Only an explicit `-1` earns credit for absence. `fixed` and
+`regressed` identify changes in correctness by pair ID and expected index.
+Compare the first call separately from the median of the remaining nine
+provider calls per model, in microseconds, excluding model loading. These
+paired examples can reveal mistakes but cannot establish real-site gains.
+The fixture deletes the adapter in both fit modes.
+
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
 selection triggers a fallback. Offline scoring retains the raw answer.

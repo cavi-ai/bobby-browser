@@ -1,5 +1,7 @@
 //! Offline MLX integration. Only a test-owned site and disposable profile
 //! reach the selector. No provider endpoint or user browser is required.
+#[path = "support/selector_challenges.rs"]
+mod challenges;
 mod support;
 
 use intent_engine::{
@@ -183,33 +185,38 @@ struct Visit {
     paired: bool,
 }
 
+fn button_page(controls: &[&str], goal: &str, success: &str) -> Route {
+    let mut html = String::new();
+    for name in controls {
+        let destination = if *name == goal { success } else { "/wrong" };
+        html.push_str(&format!(
+            r#"<button onclick="location='{destination}'">{name}</button>"#
+        ));
+    }
+    Route::Html(html)
+}
+
+async fn inspect(live: &Live<'_>, expected: &[&str]) {
+    let snapshot = live.snapshot(json!({})).await;
+    let tree = snapshot["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "accessibilitySnapshot")
+        .unwrap();
+    assert_eq!(tree["truncated"], false);
+    let mut controls = Vec::new();
+    rig::targets_under(&tree["nodes"], &mut controls);
+    assert_eq!(controls.len(), expected.len());
+    for ((role, target), &name) in controls.into_iter().zip(expected) {
+        assert_eq!(role, "button");
+        assert_eq!(target["accessibleName"], name);
+    }
+}
+
 impl Visit {
     fn page(&self, success: &str) -> Route {
-        let mut html = String::new();
-        for name in self.controls {
-            let destination = if *name == GOAL { success } else { "/wrong" };
-            html.push_str(&format!(
-                r#"<button onclick="location='{destination}'">{name}</button>"#
-            ));
-        }
-        Route::Html(html)
-    }
-
-    async fn inspect(&self, live: &Live<'_>) {
-        let snapshot = live.snapshot(json!({})).await;
-        let tree = snapshot["evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["kind"] == "accessibilitySnapshot")
-            .unwrap();
-        assert_eq!(tree["truncated"], false);
-        let mut controls = Vec::new();
-        rig::targets_under(&tree["nodes"], &mut controls);
-        assert_eq!(controls.len(), self.controls.len());
-        for name in self.controls {
-            rig::assert_node(&tree["nodes"], "button", Some(name));
-        }
+        button_page(self.controls, GOAL, success)
     }
 
     fn expected(&self, window: &[VisionPromptCandidate]) -> Option<usize> {
@@ -284,7 +291,7 @@ impl Visit {
             )
             .await;
         let live = Live::started(&rig, started);
-        self.inspect(&live).await;
+        inspect(&live, self.controls).await;
         let start = Instant::now();
         // The complete inventory was checked above. Skip polling for the stale
         // link hint, including when the named button is absent.
@@ -445,6 +452,12 @@ async fn capture() {
     ));
     routes.push(("/done", Route::Html("<h1>Finished</h1>".into())));
     routes.push(("/wrong", Route::Html("<h1>Wrong destination</h1>".into())));
+    let challenges = if std::env::var("BOBBY_SELECTOR_FIT").as_deref() == Ok("challenge") {
+        challenges::cases()
+    } else {
+        Vec::new()
+    };
+    routes.extend(challenges.iter().map(challenges::Case::route));
     let site = FixtureSite::spawn(routes).await;
     let provider = Arc::new(LocalSelector::start().await);
 
@@ -529,6 +542,10 @@ async fn capture() {
             durations[n / 2],
             durations[n - 1]
         );
+    }
+    drop(provider);
+    if !challenges.is_empty() {
+        challenges::verify(&site, &challenges, directory.path()).await;
     }
     review(directory.path(), &site.url(""), decisions, &frozen).await;
 }

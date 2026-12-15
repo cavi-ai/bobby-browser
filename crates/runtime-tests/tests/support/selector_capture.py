@@ -5,11 +5,15 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from statistics import median
 from subprocess import PIPE, run
+from time import perf_counter_ns
 
 from adapter_artifacts import adapter_digest, sha256_file
 from corpus_split import layout
-from mlx_finetune import MLXFineTuneConfig, check_training_inputs, read_scope, site_datasets
+from mlx_finetune import MLXFineTuneConfig, check_training_inputs, read_scope, site_datasets, snapshot_digest
+from providers.base import ProposeRequest
+from providers.v1_provider import MlxV1Provider
 from selector_metrics import validate_metrics
 from site_shadow import score_indices, trained_layouts
 
@@ -85,7 +89,71 @@ def check_batches(config, inputs):
     print(f"MLX batches verified: {len(train)} training, {len(valid)} validation, longest={longest} tokens")
 
 
-def fit_and_compare(root, config, inputs, later, unseen):
+def read_challenges(root, reviewed):
+    # Keep these independent answers outside the reviewed corpus and all splits.
+    cases = json.loads((root / "challenges.json").read_text())
+    assert len(cases) == 10 and len({row["id"] for row in cases}) == 5
+    layouts = {layout(row) for row in cases}
+    assert len(layouts) == 10 and layouts.isdisjoint(layout(row) for row in reviewed)
+    for present, absent in zip(cases[::2], cases[1::2], strict=True):
+        assert present["id"] == absent["id"] and present["purpose"] == absent["purpose"]
+        left, right = layout(present), layout(absent)
+        assert len(left) == len(right) == len(set(left)) == len(set(right)) == 5
+        index = present["expected"]
+        assert type(index) is int and 0 < index < len(left) and absent["expected"] == -1
+        assert set(left) - set(right) == {left[index]}
+    return cases
+
+
+def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
+    provider = MlxV1Provider(str(snapshot), adapter_path=str(adapter) if adapter else None)
+    provider._ensure_loaded()
+    assert snapshot_digest(snapshot) == snapshot_sha
+    if adapter:
+        assert adapter_digest(adapter) == digest
+    decisions = []
+    for row in cases:
+        request = ProposeRequest.from_dict({
+            "purpose": row["purpose"], "intentKind": "follow", "stuck": "targetMissing",
+            "context": {"candidates": row["context_candidates"]},
+        })
+        start = perf_counter_ns()
+        result, index = provider.propose_with_index(request)
+        elapsed = (perf_counter_ns() - start) // 1000
+        result.validate()
+        decisions.append({
+            "id": row["id"], "expected": row["expected"], "raw": index,
+            "policy_abstained": result.confidence == 0, "us": elapsed,
+        })
+    return {
+        "model_calls": len(decisions),
+        "correct_targets": sum(d["expected"] >= 0 and d["raw"] == d["expected"] for d in decisions),
+        "correct_absences": sum(d["expected"] == d["raw"] == -1 for d in decisions),
+        "missed_targets": sum(d["expected"] >= 0 and d["raw"] == -1 for d in decisions),
+        "invalid": sum(d["raw"] is None for d in decisions),
+        "false_selections": sum(d["raw"] not in (None, -1, d["expected"]) for d in decisions),
+        "first_us": decisions[0]["us"],
+        "warm_median_us": median(d["us"] for d in decisions[1:]),
+        "decisions": decisions,
+    }
+
+
+def compare_challenges(cases, config, inputs, adapter, digest):
+    args = cases, config.snapshot, inputs.snapshot_sha256
+    base = challenge_results(*args)
+    adapted = challenge_results(*args, adapter, digest)
+    fixed, regressed = [], []
+    for before, after in zip(base["decisions"], adapted["decisions"], strict=True):
+        expected = before["expected"]
+        if (before["raw"] == expected) != (after["raw"] == expected):
+            changes = fixed if after["raw"] == expected else regressed
+            changes.append([before["id"], expected])
+    print("challenge", json.dumps({
+        "base": base, "adapted": adapted, "fixed": fixed, "regressed": regressed,
+    }, separators=(",", ":")))
+
+
+def fit_and_compare(root, config, inputs, later, unseen, challenges):
     import mlx.core as mx
 
     assert config.iters == 2 and config.batch_size == 1
@@ -136,9 +204,12 @@ def fit_and_compare(root, config, inputs, later, unseen):
                 validate_metrics(metrics, rows)
                 print(name, suite, "correct targets", metrics["correct"], "correct abstentions",
                       metrics["negative_abstentions"], "false selections", metrics["false_selections"])
+        if challenges:
+            compare_challenges(challenges, config, inputs, adapter, digest)
         assert adapter_digest(adapter) == digest
     assert not Path(output).exists()
-    print("two-step adapter verified, ten offline calls, weights discarded")
+    calls = "30" if challenges else "ten"
+    print(f"two-step adapter verified, {calls} offline calls, weights discarded")
 
 
 def verify(root, profile, site, expected):
@@ -193,8 +264,10 @@ def verify(root, profile, site, expected):
     print("reviewed=8 targets=5 absent=3 train=2 validation=1 unseen=2 later=3")
     print("validation revisit:", result["metrics"]["correct"], "correct,",
           result["eligible_actions"], "eligible, fallbacks:", result["fallback_reasons"])
-    if os.environ.get("BOBBY_SELECTOR_FIT") == "1":
-        fit_and_compare(root, config, inputs, later, unseen)
+    mode = os.environ.get("BOBBY_SELECTOR_FIT")
+    if mode in ("1", "challenge"):
+        challenges = read_challenges(root, rows) if mode == "challenge" else []
+        fit_and_compare(root, config, inputs, later, unseen, challenges)
 
 
 if __name__ == "__main__":
