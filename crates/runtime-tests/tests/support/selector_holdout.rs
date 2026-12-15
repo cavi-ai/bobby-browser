@@ -165,15 +165,16 @@ async fn visit(rig: &Rig, task: &Task, present: bool, refreshed: bool) -> Vec<Va
         )
         .await;
     let live = Live::started(rig, started);
+    let initial = &live.initial_state()["observationOutcome"];
     let controls = task.controls(present, refreshed);
     if refreshed {
         let mut previous = task.controls(!present, false);
         previous.push(("button", REFRESH));
-        inspect_controls(live.initial_state(), &previous);
+        inspect_controls(initial, &previous);
         let updated = follow(&live, "button", REFRESH, "#updated").await;
-        inspect_controls(live.post_state(&updated), &controls);
+        inspect_controls(&live.post_state(&updated)["observationOutcome"], &controls);
     } else {
-        inspect_controls(live.initial_state(), &controls);
+        inspect_controls(initial, &controls);
     }
     assert_eq!(site.hits("/start"), 1);
     let wanted = task.names[task.target];
