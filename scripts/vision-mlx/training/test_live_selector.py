@@ -80,7 +80,20 @@ def main():
         raise RuntimeError("live checks require assertions")
     visits = json.load(sys.stdin)
     assert visits
-    for source, report in (("semantic", "corpus_quality"), ("links", "corpus_link_quality")):
+    for visit in visits:
+        original, grouped = visit["semantic"], visit["grouped"]
+        if original["index"] is not None:
+            # A repeated label can move earlier but cannot acquire an identity.
+            assert grouped["identity"] == original["identity"]
+            assert grouped["index"] <= original["index"]
+            if original["identity"] == "unique":
+                selected = original["candidates"][original["index"]]
+                assert grouped["candidates"][grouped["index"]] == selected
+    for source, report in (
+        ("semantic", "corpus_quality"),
+        ("grouped", "corpus_grouped_quality"),
+        ("links", "corpus_link_quality"),
+    ):
         totals = Counter(label_and_vocabulary_ready=0)
         for visit in visits:
             totals.update(check_visit(visit, source))
