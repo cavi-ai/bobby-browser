@@ -6,12 +6,12 @@ import json
 from urllib.parse import urlsplit
 
 from corpus import MAX_CANDIDATES, corpus_privacy_errors, label_exclusion, normalize_corpus_example
-from corpus_split import digest, layout, task, validate_scope
+from corpus_split import digest, inventory, layout, task, validate_scope
 
 
 def _fingerprints():
     return {
-        "rows": set(), "runs": set(), "layouts": set(), "tasks": set(),
+        "rows": set(), "runs": set(), "layouts": set(), "inventories": set(), "tasks": set(),
     }
 
 
@@ -51,7 +51,7 @@ class Counts:
             "conflicting_tasks": conflicts,
             "usable_examples": positives + negatives,
             "insufficient_evidence": bool(
-                conflicts or not positives or not negatives or eligible["runs"] < 2 or eligible["layouts"] < 2
+                conflicts or not positives or not negatives or eligible["runs"] < 2 or eligible["inventories"] < 2
             ),
         }
         if other is not None:
@@ -85,7 +85,7 @@ def classify(raw):
     profile = row.get("profile_id")
     keys = {"rows": digest(row)}
     if controls:
-        keys.update(layouts=digest(layout(row)), tasks=digest(task(row)))
+        keys.update(layouts=digest(layout(row)), inventories=digest(inventory(row)), tasks=digest(task(row)))
         if type(target) is int and 0 <= target < len(controls):
             names = layout(row)
             if names.count(names[target]) > 1:

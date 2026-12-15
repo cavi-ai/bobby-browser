@@ -140,6 +140,71 @@ const CART_TASKS: [Task; 4] = [
     },
 ];
 
+// Reserved independently of the item rules. Keep the original cart suite as
+// regression data and score these families in a separate policy-only run.
+const ACCESSORY_TASKS: [Task; 4] = [
+    Task {
+        id: "optics",
+        purposes: [
+            "Remove the D42 telescope from my cart.",
+            "Take the telescope model D42 out of the cart.",
+        ],
+        names: [
+            "Remove carrying case for D42 telescope",
+            "Remove D42 telescope",
+            "Remove D42 telescope tripod",
+            "Remove D24 telescope",
+        ],
+        target: 1,
+        replacement: "Remove eyepiece for D42 telescope",
+    },
+    Task {
+        id: "printing",
+        purposes: [
+            "Remove the black ink cartridge for the P730 printer.",
+            "Take out the black ink cartridge that fits printer model P730.",
+        ],
+        names: [
+            "Remove black ink cartridge for P730X printer",
+            "Remove cyan ink cartridge for P730 printer",
+            "Remove black ink cartridge for P370 printer",
+            "Remove black ink cartridge for P730 printer",
+        ],
+        target: 3,
+        replacement: "Remove black ink cartridge for P735 printer",
+    },
+    Task {
+        id: "furnishings",
+        purposes: [
+            "Remove the round walnut side table.",
+            "Take the walnut side table with a round top out of my cart.",
+        ],
+        names: [
+            "Remove round walnut side table",
+            "Remove square walnut side table",
+            "Remove round oak side table",
+            "Remove round walnut dining table",
+        ],
+        target: 0,
+        replacement: "Remove oval walnut side table",
+    },
+    Task {
+        id: "stationery",
+        purposes: [
+            "Remove the 12-pack of blue gel pens.",
+            "Take the pack of 12 blue gel pens out of my cart.",
+        ],
+        names: [
+            "Remove 12-pack of black gel pens",
+            "Remove 24-pack of blue gel pens",
+            "Remove 12-pack of blue gel pens",
+            "Remove 12-pack of blue ballpoint pens",
+        ],
+        target: 2,
+        replacement: "Remove 6-pack of blue gel pens",
+    },
+];
+
 const DESTINATIONS: [&str; 4] = ["/one", "/two", "/three", "/four"];
 const REFRESH: &str = "Refresh choices";
 
@@ -347,6 +412,19 @@ async fn verified_selector_holdout() {
 #[ignore = "requires installed Chromium and Python selector dependencies"]
 async fn verified_cart_holdout() {
     verify(&CART_TASKS, "--cart-holdout").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chromium and Python selector dependencies"]
+async fn verified_accessory_holdout() {
+    for task in &ACCESSORY_TASKS {
+        for known in TASKS.iter().chain(&CART_TASKS) {
+            assert_ne!(task.id, known.id);
+            assert!(task.purposes.iter().all(|p| !known.purposes.contains(p)));
+            assert!(task.names.iter().all(|n| !known.names.contains(n)));
+        }
+    }
+    verify(&ACCESSORY_TASKS, "--cart-holdout").await;
 }
 
 async fn verify(tasks: &[Task; 4], mode: &str) {

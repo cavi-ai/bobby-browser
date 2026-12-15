@@ -51,6 +51,12 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Take the 250 ml bottle out of my basket", "Remove bottle, 500 ml"),
             ("Delete the wool cap from my cart", "Save wool cap to favorites"),
             ("Remove the ring in size 6.5", "Remove ring size 6"),
+            ("Remove the strap for the Trail camera", "Remove Trail camera"),
+            ("Remove the Trail camera", "Remove strap for Trail camera"),
+            ("Delete the stand for the Page X007 reader", "Remove Page X7 reader replacement stand"),
+            ("Remove the two packs of pencils from my cart", "Remove one pack of pencils"),
+            ("Remove the six-ounce jar from my cart", "Remove jar, 4 oz"),
+            ("Remove the size eight narrow skates", "Remove skates size 8 wide"),
             ("Disable email notifications", "Edit email frequency"),
             ("Turn on push alerts", "Adjust push cadence"),
         ):
@@ -83,6 +89,16 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Remove the 1 kg bag from my cart", "Remove bag 1000 g"),
             ("Remove the 1.5 kg bag from my cart", "Remove bag 1.50kg"),
             ("Remove the size 4 to 6 shirt", "Remove shirt size 6"),
+            ("Remove the replacement strap for the Trail camera", "Remove Trail camera spare strap"),
+            ("Take the spare Trail camera strap out of my cart", "Remove strap for Trail camera"),
+            ("Remove the case for a Page X7 or X8 reader", "Remove case for Page X8 reader"),
+            ("Remove the stand for Page X-7 reader", "Remove Page X7 reader replacement stand"),
+            ("Remove the two-pack of cables", "Remove one pack of cables"),
+            ("Delete both packs of pencils from my cart", "Remove 2 packs of pencils"),
+            ("Remove the four-ounce jar from my cart", "Remove jar, 4.0 oz"),
+            ("Remove the 08 oz jar from my basket", "Remove jar, 8 oz"),
+            ("Remove the 8 oz and 16 oz jars", "Remove 16 oz jar"),
+            ("Remove the size eight skates", "Remove skates size 8 wide"),
             ("Remove red or blue pens from cart", "Remove blue pens"),
             ("Delete the red scarf from my cart", "Remove red and blue scarf"),
             ("Remove blue highlights", "Remove red highlights"),
@@ -115,6 +131,20 @@ class MlxV1ProviderTests(unittest.TestCase):
             req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in names])
             self.assertEqual([provider._response_for_index(req, i).confidence for i in range(len(names))],
                              expected)
+
+    def test_crossed_accessories_do_not_invent_a_match(self):
+        provider = MlxV1Provider()
+        req = request("follow")
+        req.purpose = "Remove the replacement handle for the Coast pan."
+        wrong = ["Remove handle for Coast pot", "Remove lid for Coast pan", "Remove Coast pan"]
+        right = "Remove Coast pan replacement handle"
+        for labels in (wrong, [right, *wrong], [*reversed(wrong), right]):
+            req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in labels])
+            for index, name in enumerate(labels):
+                response = provider._response_for_index(req, index)
+                self.assertEqual(response.confidence, 0.95 if name == right else 0, name)
+                if name == right:
+                    self.assertEqual(response.action, {"kind": "clickCandidate", "index": index})
 
     def test_follow_checks_do_not_change_other_intents(self):
         for intent in ("locate", "fill", "extract", "submitAndVerify"):
