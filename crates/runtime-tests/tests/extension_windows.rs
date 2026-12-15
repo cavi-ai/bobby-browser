@@ -1,6 +1,6 @@
 //! Windows an installed extension opens for approval on a shared Chrome.
 //! A session sees and presses such a window only when the operator listed
-//! the extension, the session opted in, and its own action opened it. The
+//! the extension, the session opted in, and Chrome reports its opener. The
 //! window's field contents never come back and nothing is typed into them.
 //!
 //! Chrome for Testing loads the unpacked fixture extension; branded Chrome
@@ -35,10 +35,11 @@ const PHRASE: &str = "fixture recovery words";
 
 const REQUEST_PAGE: &str = "<!doctype html><title>Request page</title>\
 <button id=request onclick=\"window.postMessage({type:'fixture-approval'}, '*')\">Request approval</button>\
+<button id=background-request onclick=\"window.postMessage({type:'fixture-background'}, '*')\">Request background approval</button>\
 <p id=status>Waiting</p>";
 
-/// An extension whose service worker opens its own approval window when the
-/// page asks, and tells the page once the window's button is pressed.
+/// Chrome opens one panel from a web tab and another from the service worker.
+/// The panels act on a local HTML fixture and require no wallet or network.
 fn write_extension(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let manifest = serde_json::json!({
@@ -47,24 +48,32 @@ fn write_extension(dir: &Path) {
         "version": "1.0",
         "key": EXTENSION_KEY,
         "background": {"service_worker": "background.js"},
-        "content_scripts": [{"matches": ["<all_urls>"], "js": ["content.js"]}]
+        "content_scripts": [{"matches": ["http://127.0.0.1/*"], "js": ["content.js"]}],
+        "web_accessible_resources": [{"resources": ["approve.html"], "matches": ["http://127.0.0.1/*"]}]
     });
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     std::fs::write(
         dir.join("background.js"),
-        "chrome.runtime.onMessage.addListener((message, sender) => {\n\
-         if (message.type === 'open' && sender.tab) {\n\
-         chrome.windows.create({url: chrome.runtime.getURL('approve.html?tab=' + sender.tab.id), type: 'popup', width: 360, height: 600});\n\
-         }\n});\n",
+        "chrome.runtime.onMessage.addListener((message, sender, reply) => {\n\
+         if (message.type !== 'open' || !sender.tab) return;\n\
+         chrome.windows.create({url: chrome.runtime.getURL('approve.html?tab=' + sender.tab.id), type: 'popup', width: 360, height: 600})\n\
+           .then(window => reply({opened: !!window}));\n\
+         return true;\n});\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("content.js"),
-        "window.addEventListener('message', (event) => {\n\
-         if (event.source === window && event.data && event.data.type === 'fixture-approval') chrome.runtime.sendMessage({type: 'open'});\n\
-         });\n\
-         chrome.runtime.onMessage.addListener((message) => {\n\
-         if (message.type === 'approved') document.getElementById('status').textContent = 'Approved';\n\
+        "const panelUrl = chrome.runtime.getURL('approve.html');\n\
+         window.addEventListener('message', (event) => {\n\
+           if (!event.data) return;\n\
+           if (event.source === window && event.data.type === 'fixture-approval')\n\
+             window.open(panelUrl, '_blank', 'popup,width=360,height=600');\n\
+           if (event.source === window && event.data.type === 'fixture-background')\n\
+             chrome.runtime.sendMessage({type: 'open'}).then(result => {\n\
+               if (result.opened) document.getElementById('status').textContent = 'Background window opened';\n\
+             });\n\
+           if (event.origin === new URL(panelUrl).origin && event.data.type === 'fixture-approved')\n\
+             document.getElementById('status').textContent = 'Approved';\n\
          });\n",
     )
     .unwrap();
@@ -83,8 +92,8 @@ fn write_extension(dir: &Path) {
              document.getElementById('password').value = '{PASSWORD}';\n\
              document.getElementById('phrase').value = '{PHRASE}';\n\
              document.getElementById('approve').addEventListener('click', () => {{\n\
-             const tab = Number(new URLSearchParams(location.search).get('tab'));\n\
-             chrome.tabs.sendMessage(tab, {{type: 'approved'}}).finally(() => window.close());\n\
+             window.opener?.postMessage({{type: 'fixture-approved'}}, '*');\n\
+             window.close();\n\
              }});\n"
         ),
     )
@@ -269,10 +278,14 @@ impl<'a> Session<'a> {
 
     /// Asks the extension for approval and waits for the window it opens.
     async fn request(&self) -> CommandOutcome {
+        self.request_popup("#request").await
+    }
+
+    async fn request_popup(&self, selector: &str) -> CommandOutcome {
         self.boundary(
             &self.page,
             PrimitiveCommand::ClickAndWaitForPopup(ClickAndWaitForPopupCommand {
-                selector: "#request".into(),
+                selector: selector.into(),
                 target: None,
                 timeout_ms: 3_000,
             }),
@@ -489,6 +502,25 @@ async fn another_session_never_sees_the_window() {
     let other = Session::open(&runtime, &rig, opted_in()).await;
     assert_eq!(other.page_urls().await, vec![rig.site.url("/request")]);
     assert_eq!(extension_pages(&asking.page_urls().await), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome for Testing"]
+async fn an_openerless_extension_window_stays_hidden_even_during_its_request() {
+    let rig = Rig::start().await;
+    let runtime = rig.runtime("runtime", &[EXTENSION_ID]).await;
+    let session = Session::open(&runtime, &rig, opted_in()).await;
+
+    let outcome = session.request_popup("#background-request").await;
+    assert!(
+        !matches!(outcome, CommandOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert!(session
+        .snapshot(&session.page)
+        .await
+        .contains("Background window opened"));
+    assert_eq!(session.page_urls().await, vec![rig.site.url("/request")]);
 }
 
 #[tokio::test]

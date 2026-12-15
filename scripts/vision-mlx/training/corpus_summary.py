@@ -5,7 +5,9 @@ import hashlib
 import json
 from urllib.parse import urlsplit
 
-from corpus import MAX_CANDIDATES, corpus_privacy_errors, label_exclusion, normalize_corpus_example
+from corpus import (
+    MAX_CANDIDATES, ambiguous_target, corpus_privacy_errors, label_exclusion, normalize_corpus_example,
+)
 from corpus_split import digest, inventory, layout, task, validate_scope
 
 
@@ -86,10 +88,8 @@ def classify(raw):
     keys = {"rows": digest(row)}
     if controls:
         keys.update(layouts=digest(layout(row)), inventories=digest(inventory(row)), tasks=digest(task(row)))
-        if type(target) is int and 0 <= target < len(controls):
-            names = layout(row)
-            if names.count(names[target]) > 1:
-                flags.add("ambiguous")
+        if type(target) is int and 0 <= target < len(controls) and ambiguous_target(controls, target):
+            flags.add("ambiguous")
     if row.get("run_id"):
         keys["runs"] = digest(row["run_id"])
     label = None if flags else (-1 if target is None else target)

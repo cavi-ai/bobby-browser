@@ -348,8 +348,7 @@ pub(super) async fn locate(
             }),
         _ => decision,
     };
-    let mut follow_candidates = Vec::new();
-    let (kind, candidates, verification) = match decision {
+    let (kind, mut candidates, verification) = match decision {
         ResolutionDecision::Resolved {
             candidate,
             evidence,
@@ -376,28 +375,6 @@ pub(super) async fn locate(
             }
             let candidates = if request.intent_kind == "locate" || action.is_some() {
                 near_miss_evidence(page_id, browser, &request, &census, action).await
-            } else if request.intent_kind == "follow"
-                && vision.session_ok
-                && vision.capability_ok
-                && vision.assist.is_some()
-                && !vision.defer_escalation
-                && !constrained_follow(request.target)
-            {
-                // Give assisted navigation a bounded window from the existing
-                // census. Candidate clicks re-resolve by role and name at the
-                // top level, so nested controls cannot be represented here.
-                ranked_window_for(&census, request.purpose, |candidate| {
-                    candidate.frame_path.is_empty()
-                        && candidate.state.attached
-                        && candidate.state.visible
-                        && candidate.state.enabled
-                        && matches!(candidate.role.as_deref(), Some("button" | "link"))
-                })
-                .into_iter()
-                .filter(|(candidate, _)| unique_follow_control(candidate, &census))
-                .inspect(|(candidate, _)| follow_candidates.push(*candidate))
-                .map(|(_, row)| row)
-                .collect()
             } else {
                 Vec::new()
             };
@@ -411,22 +388,15 @@ pub(super) async fn locate(
                 },
             )
         }
-        ResolutionDecision::Ambiguous { mut candidates } => {
-            if matches!(request.mode, LocateMode::Follow { .. })
-                && !(vision.session_ok && vision.capability_ok && vision.assist.is_some())
-            {
-                number_follow_matches(request.target, &census, &mut candidates);
-            }
-            (
-                StuckKind::TargetAmbiguous,
-                candidates,
-                if reveal {
-                    "revealTargetAmbiguous"
-                } else {
-                    "targetAmbiguous"
-                },
-            )
-        }
+        ResolutionDecision::Ambiguous { candidates } => (
+            StuckKind::TargetAmbiguous,
+            candidates,
+            if reveal {
+                "revealTargetAmbiguous"
+            } else {
+                "targetAmbiguous"
+            },
+        ),
     };
     let follow = match request.mode {
         LocateMode::Follow { expected, boundary } => Some(FollowCheck {
@@ -437,6 +407,36 @@ pub(super) async fn locate(
         }),
         _ => None,
     };
+    let mut follow_candidates = Vec::new();
+    if let Some(check) = &follow {
+        let can_assist = vision.session_ok
+            && vision.capability_ok
+            && vision.assist.is_some()
+            && !vision.defer_escalation
+            && !constrained_follow(request.target);
+        if kind == StuckKind::TargetAmbiguous {
+            if !can_assist || check.target.role.is_some() {
+                number_follow_matches(request.target, &census, &mut candidates);
+            }
+        } else if can_assist {
+            // Give assisted navigation a bounded window from the existing
+            // census. Candidate clicks re-resolve by role and name at the
+            // top level, so nested controls cannot be represented here.
+            let required_role = check.required_role();
+            candidates = ranked_window_for(&census, request.purpose, |candidate, role, name| {
+                candidate.frame_path.is_empty()
+                    && candidate.state.attached
+                    && candidate.state.visible
+                    && candidate.state.enabled
+                    && follow_eligible(required_role, role, name)
+            })
+            .into_iter()
+            .filter(|(candidate, _)| unique_follow_control(candidate, &census))
+            .inspect(|(candidate, _)| follow_candidates.push(*candidate))
+            .map(|(_, row)| row)
+            .collect();
+        }
+    }
     Err(stuck_outcome(
         StuckReport {
             intent_kind: request.intent_kind,

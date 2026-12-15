@@ -1693,7 +1693,8 @@ pub(crate) async fn iframe_candidates(
     context_id: Option<ExecutionContextId>,
 ) -> Result<Vec<Candidate>, CommandError> {
     let scope_id = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let raw = collect_candidates(page, context_id, &[], scope_id, true).await?;
+    let raw =
+        collect_candidates(page, context_id, &[], scope_id, GatherOptions::plain(true)).await?;
     Ok(raw
         .into_iter()
         .map(into_candidate)
@@ -1744,12 +1745,13 @@ pub async fn gather_candidates(
 ) -> Result<Vec<Candidate>, CommandError> {
     let scope = open_target_scope(page, target, browser).await?;
     let scope_ref = scope.locator_scope();
+    let options = GatherOptions::for_target(target);
     let (raw, _owners) = collect_candidates_merged(
         &scope.execution_page,
         &scope_ref,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        options,
     )
     .await?;
     let mut candidates =
@@ -1770,7 +1772,9 @@ pub async fn gather_candidates(
             .map(|frame| (frame.clone(), frame_hop(frame, &candidates)))
             .collect();
         for (frame, hop) in frames {
-            let gathered = gather_frame_candidates(&scope, &frame, &hop, browser).await;
+            let gathered =
+                gather_frame_candidates(&scope, &frame, &hop, browser, options.absolute_links)
+                    .await;
             if let Ok(mut gathered) = gathered {
                 candidates.append(&mut gathered);
             }
@@ -1832,6 +1836,7 @@ async fn gather_frame_candidates(
     frame: &Candidate,
     hop: &TargetSpec,
     browser: Option<&BrowserHandle>,
+    absolute_links: bool,
 ) -> Result<Vec<Candidate>, CommandError> {
     let locator_scope = scope.locator_scope();
     let Some(child) = owned_frame(
@@ -1851,7 +1856,17 @@ async fn gather_frame_candidates(
         .await
         .map_err(cdp_error)?;
     let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let raw = collect_candidates(&child.session, context_id, &[], nested_scope, true).await?;
+    let raw = collect_candidates(
+        &child.session,
+        context_id,
+        &[],
+        nested_scope,
+        GatherOptions {
+            pierce_roots: true,
+            absolute_links,
+        },
+    )
+    .await?;
     Ok(raw
         .into_iter()
         .map(|item| {
@@ -1915,8 +1930,14 @@ async fn open_target_scope(
     let mut frame_owners = Vec::new();
 
     for (index, frame_target) in target.frame_path.iter().enumerate() {
-        let raw =
-            collect_candidates(&execution_page, context_id, &shadow_hosts, scope_id, true).await?;
+        let raw = collect_candidates(
+            &execution_page,
+            context_id,
+            &shadow_hosts,
+            scope_id,
+            GatherOptions::plain(true),
+        )
+        .await?;
         // A hop stamped for an unnamed iframe carries `accessibleName: ""`
         // (see `descend_a11y_iframes`); normalize it to `None` here so
         // `choose` does not filter out every unnamed candidate.
@@ -1987,12 +2008,24 @@ async fn open_target_scope(
         for pierce in [false, true] {
             let raw = match &scope_ref {
                 LocatorScope::Context(_) => {
-                    collect_candidates(&execution_page, context_id, &shadow_hosts, scope_id, pierce)
-                        .await?
+                    collect_candidates(
+                        &execution_page,
+                        context_id,
+                        &shadow_hosts,
+                        scope_id,
+                        GatherOptions::plain(pierce),
+                    )
+                    .await?
                 }
                 LocatorScope::ClosedRoot(element) => {
                     let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-                    collect_candidates_within(element, &shadow_hosts, nested_scope, pierce).await?
+                    collect_candidates_within(
+                        element,
+                        &shadow_hosts,
+                        nested_scope,
+                        GatherOptions::plain(pierce),
+                    )
+                    .await?
                 }
             };
             let candidates: Vec<_> = raw.into_iter().map(into_candidate).collect();
@@ -2159,7 +2192,7 @@ pub async fn resolve_target_with_visibility(
         &base_scope,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        GatherOptions::for_target(target),
     )
     .await?;
     let raw =
@@ -2277,7 +2310,7 @@ pub async fn resolve_ambiguous_wait_values(
         &base_scope,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        GatherOptions::for_target(target),
     )
     .await?;
     let candidates: Vec<Candidate> = raw.into_iter().map(into_candidate).collect();
@@ -2541,14 +2574,57 @@ fn choose(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GatherOptions {
+    pierce_roots: bool,
+    absolute_links: bool,
+}
+
+impl GatherOptions {
+    fn plain(pierce_roots: bool) -> Self {
+        Self {
+            pierce_roots,
+            absolute_links: false,
+        }
+    }
+
+    // A snapshot URL identifies a destination, while ordinary attribute
+    // queries match the literal HTML. Only opt into destination matching
+    // for a strict, named link without an occurrence or best-match override.
+    fn for_target(target: &TargetSpec) -> Self {
+        let absolute_links = target
+            .role
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("link"))
+            && target
+                .accessible_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            && target.ordinal.is_none()
+            && !target.allow_best_match
+            && target.attributes.get("href").is_some_and(|href| {
+                url::Url::parse(href).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.as_str() == href
+                })
+            });
+        Self {
+            pierce_roots: !dom_engine::is_unnamed_file_target(target),
+            absolute_links,
+        }
+    }
+}
+
 async fn collect_candidates(
     page: &Page,
     context_id: Option<ExecutionContextId>,
     shadow_hosts: &[String],
     scope: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<Vec<BrowserCandidate>, CommandError> {
-    let operation = candidate_collector_operation(scope, pierce_roots)?;
+    let operation = candidate_collector_operation(scope, options)?;
     evaluate_in_context(
         page,
         context_id,
@@ -2564,9 +2640,9 @@ async fn collect_candidates_within(
     element: &Element,
     shadow_hosts: &[String],
     scope: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<Vec<BrowserCandidate>, CommandError> {
-    let operation = candidate_collector_operation(scope, pierce_roots)?;
+    let operation = candidate_collector_operation(scope, options)?;
     let function_declaration = closed_root_scope_expression(shadow_hosts, &operation)?;
     let value = element
         .call_js_fn_by_value(function_declaration, false)
@@ -2585,30 +2661,23 @@ async fn collect_candidates_merged(
     scope: &LocatorScope,
     shadow_hosts: &[String],
     gather_scope_id: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<(Vec<BrowserCandidate>, HashMap<String, Arc<Element>>), CommandError> {
     let mut candidates = match scope {
         LocatorScope::Context(context_id) => {
-            collect_candidates(
-                page,
-                *context_id,
-                shadow_hosts,
-                gather_scope_id,
-                pierce_roots,
-            )
-            .await?
+            collect_candidates(page, *context_id, shadow_hosts, gather_scope_id, options).await?
         }
         LocatorScope::ClosedRoot(element) => {
-            collect_candidates_within(element, shadow_hosts, gather_scope_id, pierce_roots).await?
+            collect_candidates_within(element, shadow_hosts, gather_scope_id, options).await?
         }
     };
 
     let mut owners = HashMap::new();
-    if pierce_roots {
+    if options.pierce_roots {
         let closed_roots = discover_closed_shadow_roots(page, scope, shadow_hosts).await?;
         for root in closed_roots {
             let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-            let mut nested = collect_candidates_within(&root, &[], nested_scope, true).await?;
+            let mut nested = collect_candidates_within(&root, &[], nested_scope, options).await?;
             for candidate in &nested {
                 owners.insert(candidate.id.clone(), Arc::clone(&root));
             }
@@ -2985,11 +3054,18 @@ async fn discover_closed_root_for_candidate(
         .map(|root| root.backend_node_id))
 }
 
-fn candidate_collector_operation(scope: u64, pierce_roots: bool) -> Result<String, CommandError> {
+fn candidate_collector_operation(
+    scope: u64,
+    options: GatherOptions,
+) -> Result<String, CommandError> {
+    let GatherOptions {
+        pierce_roots,
+        absolute_links,
+    } = options;
     let prefix = serde_json::to_string(&format!("bobby-{scope}-"))
         .map_err(|error| target_error(ErrorCode::InvalidRequest, error))?;
     Ok(format!(
-        "return ({}) (root, {{prefix:{prefix},pierceOpen:{pierce_roots}}}).candidates",
+        "return ({}) (root, {{prefix:{prefix},pierceOpen:{pierce_roots},absoluteLinks:{absolute_links}}}).candidates",
         dom_engine::candidate_gather_function()
     ))
 }
@@ -3846,7 +3922,8 @@ mod tests {
 
     #[test]
     fn implicit_role_covers_headings_lists_images_and_tables() {
-        let operation = candidate_collector_operation(1, true).expect("collector operation");
+        let operation = candidate_collector_operation(1, GatherOptions::plain(true))
+            .expect("collector operation");
         for mapping in [
             "if(/^H[1-6]$/.test(el.tagName))return 'heading';",
             "if(el.tagName==='UL'||el.tagName==='OL'||el.tagName==='MENU'||el.tagName==='DL')return 'list';",

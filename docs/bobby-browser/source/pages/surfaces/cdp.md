@@ -79,7 +79,7 @@ Puppeteer refuses `deviceScaleFactor` other than 1, non-portrait `screenOrientat
 
 `Runtime.evaluate` accepts only the clients' own injected scripts. Any other expression is refused with `unrecognized bounded runtime bootstrap`. Run page JavaScript through `evaluate_javascript`, which needs `javascript:evaluate` and `executionPolicy.javascriptEvaluation`.
 
-The full method allowlist and unsupported domains are in [`docs/cdp-support.json`](https://github.com/cavi-ai/bobby-browser/blob/main/docs/cdp-support.json).
+The full method allowlist and unsupported domains are in [`docs/cdp-support.json`](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/docs/cdp-support.json).
 
 ## Next
 

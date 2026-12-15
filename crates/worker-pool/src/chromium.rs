@@ -45,7 +45,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use chromiumoxide::cdp::browser_protocol::system_info::GetInfoParams;
 use chromiumoxide::cdp::browser_protocol::target::{
-    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, GetTargetsParams, TargetId,
+    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, TargetId,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::handler::frame::LifecycleEvent;
@@ -320,71 +320,18 @@ pub(crate) async fn extension_page_refusal(page: &Page, action: &str) -> Command
     driver_error(ErrorCode::PolicyDenied, message)
 }
 
-/// Records destroyed targets. With listed extensions on a shared browser it
-/// also decides, as each window without an opener opens, which session it
-/// belongs to; windows open before this connection belong to nobody.
+/// Records destroyed targets so stale handles cannot resurrect closed pages.
 async fn watch_targets(
     browser: &Browser,
     destroyed: Arc<Mutex<HashSet<TargetId>>>,
-    extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
 ) -> Option<JoinHandle<()>> {
     let mut destroyed_events = browser
         .event_listener::<EventTargetDestroyed>()
         .await
         .ok()?;
-    let windows = match extension_windows {
-        Some(windows) => match browser.event_listener::<EventTargetCreated>().await {
-            Ok(created) => Some((windows, created)),
-            Err(_) => None,
-        },
-        None => None,
-    };
-    let Some((windows, mut created_events)) = windows else {
-        return Some(tokio::spawn(async move {
-            while let Some(event) = destroyed_events.next().await {
-                destroyed.lock().await.insert(event.target_id.clone());
-            }
-        }));
-    };
-    // A new connection replays a creation event for every open target.
-    // Those are not openings, so they are recorded as open beforehand.
-    let open: HashSet<TargetId> =
-        match bounded_cdp(browser.execute(GetTargetsParams::default()), command_failed).await {
-            Ok(response) => response
-                .result
-                .target_infos
-                .into_iter()
-                .filter(|target| target.r#type == "page" && target.opener_id.is_none())
-                .map(|target| target.target_id)
-                .collect(),
-            Err(_) => {
-                return Some(tokio::spawn(async move {
-                    while let Some(event) = destroyed_events.next().await {
-                        destroyed.lock().await.insert(event.target_id.clone());
-                    }
-                }));
-            }
-        };
-    windows.already_open(open.iter().cloned());
     Some(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                event = destroyed_events.next() => {
-                    let Some(event) = event else { break };
-                    windows.closed(&event.target_id);
-                    destroyed.lock().await.insert(event.target_id.clone());
-                }
-                event = created_events.next() => {
-                    let Some(event) = event else { break };
-                    let target = &event.target_info;
-                    if target.r#type == "page"
-                        && target.opener_id.is_none()
-                        && !open.contains(&target.target_id)
-                    {
-                        windows.opened(&target.target_id);
-                    }
-                }
-            }
+        while let Some(event) = destroyed_events.next().await {
+            destroyed.lock().await.insert(event.target_id.clone());
         }
     }))
 }
@@ -854,12 +801,7 @@ impl WorkerFactory for ChromiumWorkerFactory {
 
         let destroyed_targets = Arc::new(Mutex::new(HashSet::new()));
         let extension_windows = self.extension_windows.clone().filter(|_| shared_browser);
-        let destroyed_task = watch_targets(
-            &browser,
-            destroyed_targets.clone(),
-            extension_windows.clone(),
-        )
-        .await;
+        let destroyed_task = watch_targets(&browser, destroyed_targets.clone()).await;
         let behavioral_config = BehavioralConfig::default().sanitize();
         if disposable_profile {
             self.retained_profiles
@@ -1166,9 +1108,6 @@ impl Drop for ChromiumOpenGuard {
 
 impl Drop for ChromiumWorker {
     fn drop(&mut self) {
-        if let Some(windows) = &self.extension_windows {
-            windows.forget_session(&self.session_id);
-        }
         if let Ok(mut tasks) = self.har_tasks.try_lock() {
             for (_, task) in tasks.drain() {
                 task.abort();
@@ -1321,6 +1260,7 @@ impl ChromiumWorker {
             .cloned()
             .ok_or_else(page_missing)?;
         if !page.is_closed() {
+            self.ensure_extension_window_access(&page).await?;
             self.ensure_shared_locale(&page).await?;
             return Ok(page);
         }
@@ -1335,6 +1275,7 @@ impl ChromiumWorker {
             .cloned()
             .ok_or_else(page_missing)?;
         if !current.is_closed() {
+            self.ensure_extension_window_access(&current).await?;
             self.ensure_shared_locale(&current).await?;
             return Ok(current);
         }
@@ -1350,6 +1291,7 @@ impl ChromiumWorker {
             .get_page(target)
             .await
             .map_err(command_failed)?;
+        self.ensure_extension_window_access(&fresh).await?;
         self.replace_page_handle_locked(page_id, fresh.clone())
             .await?;
         self.ensure_shared_locale(&fresh).await?;
@@ -1383,6 +1325,43 @@ impl ChromiumWorker {
             self.extension_windows_enabled
                 .load(std::sync::atomic::Ordering::Relaxed)
         })
+    }
+
+    async fn authorize_extension_window(&self, page: &Page, url: &str) -> Result<(), CommandError> {
+        if !crate::extension_windows::is_extension_url(url) {
+            return Ok(());
+        }
+        if !self
+            .driven_extension_windows()
+            .is_some_and(|windows| windows.allows(url))
+        {
+            return Err(driver_error(
+                ErrorCode::PolicyDenied,
+                "this extension is outside the session's approved extension window policy",
+            ));
+        }
+        if let Some(opener) = page.opener_id().as_ref() {
+            if self
+                .pages
+                .lock()
+                .await
+                .values()
+                .any(|owned| owned.target_id() == opener && !owned.is_closed())
+            {
+                return Ok(());
+            }
+        }
+        Err(driver_error(
+            ErrorCode::PolicyDenied,
+            "Chromium did not link this extension window to an opener owned by this session",
+        ))
+    }
+
+    async fn ensure_extension_window_access(&self, page: &Page) -> Result<(), CommandError> {
+        if let Some(url) = page.url().await.map_err(command_failed)? {
+            self.authorize_extension_window(page, &url).await?;
+        }
+        Ok(())
     }
 
     /// Clone a handle to the live browser and release the mutex immediately.
@@ -1949,6 +1928,7 @@ impl ChromiumWorker {
     }
 
     async fn register_page(&self, page_id: PageId, page: Page) -> Result<PageId, CommandError> {
+        self.ensure_extension_window_access(&page).await?;
         let target = page.target_id().clone();
         let gate = self.target_gate(&target).await;
         let _target_guard = gate.lock().await;
@@ -2206,34 +2186,21 @@ impl ChromiumWorker {
         let mut live = browser.pages().await.map_err(command_failed)?;
         let _discovery = self.creation_gate.lock().await;
         if self.shared_browser {
+            let mut hidden = HashSet::new();
+            for page in &live {
+                if self.ensure_extension_window_access(page).await.is_err() {
+                    hidden.insert(page.target_id().clone());
+                }
+            }
+            live.retain(|page| !hidden.contains(page.target_id()));
             let mut owned: HashSet<TargetId> = self
                 .pages
                 .lock()
                 .await
                 .values()
+                .filter(|page| !hidden.contains(page.target_id()))
                 .map(|page| page.target_id().clone())
                 .collect();
-            // A listed extension's window that opened on this session's own
-            // action. Windows nobody can attribute stay hidden.
-            if let Some(windows) = self.driven_extension_windows() {
-                for page in &live {
-                    let mine = matches!(
-                        windows.opening(page.target_id()),
-                        Some(crate::extension_windows::Opening::Owned { session, .. })
-                            if session == self.session_id
-                    );
-                    if mine
-                        && page
-                            .url()
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|url| windows.allows(&url))
-                    {
-                        owned.insert(page.target_id().clone());
-                    }
-                }
-            }
             // Follow opener chains: a popup of this session's popup is its too.
             loop {
                 let before = owned.len();
@@ -2286,7 +2253,9 @@ impl ChromiumWorker {
                 // not a page of this session: skip it instead of failing the
                 // whole listing.
                 if let Err(error) = self.register_page(PageId::new(), page).await {
-                    if error.code == ErrorCode::NotFound || is_closed_page_message(&error.message) {
+                    if matches!(error.code, ErrorCode::NotFound | ErrorCode::PolicyDenied)
+                        || is_closed_page_message(&error.message)
+                    {
                         continue;
                     }
                     return Err(error);
@@ -2364,13 +2333,7 @@ impl ChromiumWorker {
         if let Some(task) = self.destroyed_task.lock().await.take() {
             task.abort();
         }
-        if let Some(task) = watch_targets(
-            &fresh,
-            self.destroyed_targets.clone(),
-            self.extension_windows.clone(),
-        )
-        .await
-        {
+        if let Some(task) = watch_targets(&fresh, self.destroyed_targets.clone()).await {
             *self.destroyed_task.lock().await = Some(task);
         }
         // Swap the fresh connection in, then reconcile the page registry.
@@ -2637,18 +2600,6 @@ impl crate::SessionSettings for ChromiumWorker {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
-
-    fn begin_page_activity(&self) {
-        if let Some(windows) = &self.extension_windows {
-            windows.begin(&self.session_id);
-        }
-    }
-
-    fn end_page_activity(&self) {
-        if let Some(windows) = &self.extension_windows {
-            windows.end(&self.session_id);
-        }
-    }
 }
 
 #[async_trait]
@@ -2735,7 +2686,15 @@ impl crate::TabsEngine for ChromiumWorker {
                 continue;
             }
             match page_evidence(page_id.clone(), &page).await {
-                Ok(evidence) => listed.push(evidence),
+                Ok(evidence) => {
+                    if self
+                        .authorize_extension_window(&page, &evidence.url)
+                        .await
+                        .is_ok()
+                    {
+                        listed.push(evidence);
+                    }
+                }
                 Err(_error)
                     if self
                         .destroyed_targets
@@ -3898,25 +3857,6 @@ impl crate::EventsEngine for ChromiumWorker {
                     if event.target_info.opener_id.as_ref() == Some(&opener_target) {
                         return Ok::<_, CommandError>(event);
                     }
-                    // A listed extension's own window has no opener: it is
-                    // this click's only if no other session was acting.
-                    if let Some(windows) = self.driven_extension_windows() {
-                        if event.target_info.opener_id.is_none()
-                            && windows.allows(&event.target_info.url)
-                        {
-                            match windows.opened(&event.target_info.target_id) {
-                                crate::extension_windows::Opening::Owned { session, .. }
-                                    if session == self.session_id =>
-                                {
-                                    return Ok(event);
-                                }
-                                crate::extension_windows::Opening::Owned { .. } => {}
-                                crate::extension_windows::Opening::Hidden(reason) => {
-                                    return Err(reason.error());
-                                }
-                            }
-                        }
-                    }
                 }
             })
             .await
@@ -4012,6 +3952,10 @@ impl crate::EventsEngine for ChromiumWorker {
             },
             Err(_) => (event.target_info.url.clone(), String::new()),
         };
+        if let Err(error) = self.authorize_extension_window(&popup, &url).await {
+            self.unregister_page(&popup_id).await;
+            return Err(error);
+        }
         if popup.is_closed() {
             self.forget_closed_page(&popup_id, &event.target_info.target_id)
                 .await;

@@ -6,6 +6,68 @@ If those already finish the task reliably, keep the ordinary workflow.
 If the target is missing from the candidate window, improve retrieval first.
 An index selector can choose only a supplied control.
 
+## Check public navigation before collecting
+
+From the repository root, point `BOBBY_PUBLIC_NAVIGATION` at a private JSON
+array of approved public links. Each entry needs `source`, `purpose`, `label`,
+the exact observed `href`, `method` (`follow` or `navigate`), the final
+`destination` origin and path, and a `title` fragment. Use signed-out pages
+and keep the file outside Git.
+
+~~~sh
+BOBBY_CHECK_SELECTOR_CORPUS=1 cargo test --locked -p runtime-tests \
+  --test selector_live public_navigation -- --ignored --nocapture
+~~~
+
+The Rust writer and the Python reviewer share `scripts/vision-mlx/selector_labels.json`.
+The writer trims each phrase and matches the entire string ignoring ASCII case.
+The `common` group preserves the original vocabulary. Additional phrases apply
+only to the declared link, button or task role. The writer emits canonical
+spelling or `[redacted]`. Review requires the exact canonical phrase in its
+allowed role. Keep the list limited to generic public interface text.
+
+After destination verification, the check sends aggregate counts and the
+three projected windows to a local Python process in memory. Unknown labels
+keep their original positions. It writes no corpus and makes no model calls.
+
+`corpus_inventory` counts all observed controls, including options present
+in the snapshot. `recognized_controls` counts approved labels in their
+declared roles. `recognized_unique_controls` counts the subset with no
+ordinal and no repeated role and name anywhere in that observation. Only
+counts cross the process boundary for controls outside the windows.
+
+Compare the three window reports separately for the same visits.
+
+- `corpus_quality` measures the semantic selector's original five choices.
+- `corpus_grouped_quality` measures the current semantic prompt. It keeps
+  the first ranked spelling of each role and name, ignoring case and
+  whitespace differences. Repeated labels occupy one blocked slot. Later
+  distinct labels fill the remaining slots. The selector checks the full
+  observation for ambiguity before accepting a choice.
+- `corpus_link_quality` measures up to five ranked links from the navigation
+  check. This comparison leaves the runtime's semantic choices unchanged.
+
+Each report uses its own indices. Never reuse a position from one window
+in another or group redacted labels together. A destination verified by
+the browser cannot disambiguate a text-only choice.
+
+Each window report counts unique, ambiguous and missing targets separately.
+`distinct_recognized_controls` counts each approved role and name once per
+window, even when repeated controls make that label ambiguous.
+`vocabulary_ready` requires every displayed label and the task to survive
+redaction. `label_and_vocabulary_ready` also requires a usable index and a
+privacy check. Count a visit only once. Truncated observations and omitted
+options limit coverage. Training still requires independent review, site
+and visit evidence, and a held-out split.
+
+An ordinal or repeated role and name can identify a collision beyond the
+five displayed choices. The collector keeps the diagnostic
+`visionTargetAmbiguous` without a target index. Exclude these decisions
+from both positive and absence examples. A legacy record with neither
+an ordinal nor a wider observation can only be checked within its window.
+The V1 filter also excludes `prompt_conflict` when a label contradicts
+the prompt's exact-name instruction.
+
 ## Capture an isolated run
 
 Use a dedicated test profile and a private directory outside the checkout.
