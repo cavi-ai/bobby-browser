@@ -85,7 +85,7 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
             attributes[attribute.name]=attribute.value;
         // The native link URL includes the document base, query and fragment.
         // Resolve it on each gather, including the final click recheck.
-        if(options.absoluteLinks&&tag==='a'&&attributes.href&&typeof element.href==='string')
+        if(options.absoluteLinks&&tag==='a'&&element.hasAttribute('href')&&typeof element.href==='string')
           attributes.href=element.href;
         for(const booleanName of ['required','readonly','checked','multiple'])
           if(element[booleanName]===true)attributes[booleanName]='true';

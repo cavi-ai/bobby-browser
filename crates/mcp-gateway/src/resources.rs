@@ -854,7 +854,8 @@ tools most likely to produce it.
   nothing caller-side to fix; treat as non-retryable and escalate if it
   recurs.
 - `targetNotFound` -- refresh the target with `a11y_snapshot` or
-  `form_snapshot`. Keep the target's `framePath` when passing it to an intent.
+  `form_snapshot`. For in-frame controls, see the Chromium and Firefox
+  targeting guidance in `bobby://intents`.
 - `targetAmbiguous` -- narrow the hints. For a named Chromium link with a
   known destination, use the snapshot URL as `hints.attributes.href` and
   omit `ordinal` as described in `bobby://intents`. For identical links
@@ -1204,6 +1205,11 @@ Pass an `a11y_snapshot` node's `target` into `hints`. Keep its `framePath`
 in outermost-first order, including any ordinals on frame hops. Managed
 Chromium also searches one level of frames for unscoped intents. Use a
 control's zero-based `ordinal` only for a known occurrence on an unchanged page.
+
+On Firefox, intents resolve in the main frame. For controls inside frames,
+use a primitive such as `click`, `type_text`, or `control_action` with a
+`framePath` on its target. Each hop needs an exact CSS or test-id selector,
+for example `{"css":"iframe#document-preview"}`.
 
 For `intent_follow` on managed Chromium, if the intended link has a known
 destination, keep `role`, `accessibleName` and any frame path. Use only
