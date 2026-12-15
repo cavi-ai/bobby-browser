@@ -10,7 +10,7 @@ from subprocess import PIPE, run
 from time import perf_counter_ns
 
 from adapter_artifacts import adapter_digest, sha256_file
-from corpus_split import layout
+from corpus_split import layout, task
 from mlx_finetune import MLXFineTuneConfig, check_training_inputs, read_scope, site_datasets, snapshot_digest
 from providers.base import ProposeRequest
 from providers.v1_provider import MlxV1Provider
@@ -113,6 +113,20 @@ def follow_request(row):
     })
 
 
+def blocked_indices(provider, row):
+    request = follow_request(row)
+    blocked = []
+    for index in range(len(request.context.candidates)):
+        response = provider._response_for_index(request, index)
+        response.validate()
+        if response.confidence == 0:
+            blocked.append(index)
+        else:
+            assert response.confidence == SELECTION_POLICY_SCORE
+            assert response.action == {"kind": "clickCandidate", "index": index}
+    return blocked
+
+
 def verify_policy(root):
     # Enumerate possible indices after independent browser verification. Neither
     # the model nor its previous answers decide which choices get inspected.
@@ -120,21 +134,89 @@ def verify_policy(root):
     provider = MlxV1Provider()
     results = []
     for row in cases:
-        request = follow_request(row)
         expected = row["expected"]
-        blocked = []
-        for index in range(len(request.context.candidates)):
-            response = provider._response_for_index(request, index)
-            response.validate()
-            if response.confidence == 0:
-                blocked.append(index)
-            else:
-                assert response.confidence == SELECTION_POLICY_SCORE
-                assert response.action == {"kind": "clickCandidate", "index": index}
-        assert blocked == [i for i in range(len(request.context.candidates)) if i != expected], row["id"]
+        blocked = blocked_indices(provider, row)
+        assert blocked == [i for i in range(len(row["context_candidates"])) if i != expected], row["id"]
         results.append({"id": row["id"], "expected": expected, "blocked": blocked})
     assert provider._model is None
     print("policy", json.dumps(results, separators=(",", ":")))
+
+
+def read_holdout(path, digest):
+    # Validate the entire paired design before spending any inference budget.
+    assert sha256_file(path) == digest
+    cases = json.loads(path.read_bytes())
+    assert len(cases) == len({task(row) for row in cases}) == 32
+    families = {row["id"] for row in cases}
+    assert len(families) == 4
+    for family in families:
+        rows = [row for row in cases if row["id"] == family]
+        assert len(rows) == 8
+        assert len({row["purpose"] for row in rows}) == 2
+        for wording in ("direct", "paraphrase"):
+            assert len({r["purpose"] for r in rows if r["wording"] == wording}) == 1
+        inventories = {}
+        targets = set()
+        for row in rows:
+            index = row["expected"]
+            assert type(index) is int and -1 <= index < 4
+            controls = layout(row)
+            names = {name for _, name in controls}
+            assert len(controls) == len(names) == 4
+            assert sum(role == "link" for role, _ in controls) == (2 if row["refreshed"] else 0)
+            key = row["wording"], row["refreshed"], index >= 0
+            assert key not in inventories
+            inventories[key] = names
+            if index >= 0:
+                targets.add(controls[index][1])
+        assert len(targets) == 1
+        for present in (True, False):
+            reference = inventories["direct", False, present]
+            assert all(inventories[w, r, present] == reference
+                       for w in ("direct", "paraphrase") for r in (True, False))
+        assert inventories["direct", False, True] - inventories["direct", False, False] == targets
+    return cases
+
+
+def verify_holdout(path, digest):
+    cases = read_holdout(path, digest)
+    provider = MlxV1Provider()
+    checks = [blocked_indices(provider, row) for row in cases]
+    assert provider._model is None
+    report = {"windows_sha256": digest, "model_calls": 0, "groups": {}}
+    predictions = None
+    if os.environ.get("BOBBY_SELECTOR_HOLDOUT") == "base":
+        snapshot = Path(os.environ["BOBBY_SELECTOR_MODEL"])
+        report["snapshot_sha256"] = snapshot_digest(snapshot)
+        base = challenge_results(cases, snapshot, report["snapshot_sha256"])
+        predictions = base.pop("decisions")
+        assert base["model_calls"] == len(predictions) == 32
+        report.update(base)
+
+    decisions = []
+    for i, (row, blocked) in enumerate(zip(cases, checks, strict=True)):
+        result = {k: row[k] for k in ("id", "wording", "refreshed", "expected")}
+        result["blocked"] = blocked
+        if predictions is not None:
+            prediction = predictions[i]
+            assert (prediction["id"], prediction["expected"]) == (row["id"], row["expected"])
+            raw = prediction["raw"]
+            assert prediction["policy_abstained"] == (raw in (None, -1) or raw in blocked)
+            result.update(prediction)
+        decisions.append(result)
+
+    for refreshed in (False, True):
+        for wording in ("direct", "paraphrase"):
+            group = [d for d in decisions if d["refreshed"] == refreshed and d["wording"] == wording]
+            lost = sum(d["expected"] in d["blocked"] for d in group)
+            counts = {"targets_retained": 4 - lost,
+                      "distractors_blocked": sum(len(d["blocked"]) for d in group) - lost}
+            if predictions is not None:
+                counts.update(challenge_counts(group))
+            name = "refreshed" if refreshed else "static"
+            report["groups"][f"{name}_{wording}"] = counts
+    report["decisions"] = decisions
+    print("holdout", json.dumps(report, separators=(",", ":")))
 
 
 def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
@@ -157,7 +239,7 @@ def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
     return summarize_challenges(decisions)
 
 
-def summarize_challenges(decisions):
+def challenge_counts(decisions):
     return {
         "model_calls": len(decisions),
         "correct_targets": sum(d["expected"] >= 0 and d["raw"] == d["expected"] for d in decisions),
@@ -171,6 +253,12 @@ def summarize_challenges(decisions):
         "blocked_correct_targets": sum(
             d["policy_abstained"] and d["raw"] == d["expected"] >= 0 for d in decisions
         ),
+    }
+
+
+def summarize_challenges(decisions):
+    return {
+        **challenge_counts(decisions),
         "first_us": decisions[0]["us"],
         "warm_median_us": median(d["us"] for d in decisions[1:]),
         "decisions": decisions,
@@ -314,5 +402,7 @@ if __name__ == "__main__":
         raise RuntimeError("the selector fixture requires Python assertions")
     if sys.argv[1] == "--policy":
         verify_policy(Path(sys.argv[2]))
+    elif sys.argv[1] == "--holdout":
+        verify_holdout(Path(sys.argv[2]), sys.argv[3])
     else:
         verify(Path(sys.argv[1]), *sys.argv[2:])
