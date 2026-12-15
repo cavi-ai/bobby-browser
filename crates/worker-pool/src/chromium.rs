@@ -45,7 +45,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use chromiumoxide::cdp::browser_protocol::system_info::GetInfoParams;
 use chromiumoxide::cdp::browser_protocol::target::{
-    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, TargetId,
+    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, GetTargetsParams, TargetId,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::handler::frame::LifecycleEvent;
@@ -320,18 +320,115 @@ pub(crate) async fn extension_page_refusal(page: &Page, action: &str) -> Command
     driver_error(ErrorCode::PolicyDenied, message)
 }
 
+/// The page for a target that was just created, or `None` once it is destroyed.
+async fn wait_for_page(
+    browser: &BrowserHandle,
+    destroyed: &mut chromiumoxide::listeners::EventStream<EventTargetDestroyed>,
+    target: &TargetId,
+) -> Result<Option<Page>, CommandError> {
+    loop {
+        tokio::select! {
+            event = destroyed.next() => {
+                let event = event.ok_or_else(|| {
+                    driver_error(ErrorCode::BrowserCommandFailed, "popup destruction event stream closed")
+                })?;
+                if &event.target_id == target {
+                    return Ok(None);
+                }
+            }
+            pages = browser.pages() => {
+                if let Some(page) = pages
+                    .map_err(command_failed)?
+                    .into_iter()
+                    .find(|page| page.target_id() == target)
+                {
+                    return Ok(Some(page));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+/// How often an openerless extension window's text is read before it is bound.
+const EXTENSION_WINDOW_READ_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The open tab an extension window names by its site.
+enum SiteTab {
+    /// The window asks for a password.
+    Locked,
+    None,
+    Named {
+        site: String,
+        tabs: Vec<TargetId>,
+    },
+    /// Several open sites.
+    Several,
+}
+
 /// Records destroyed targets so stale handles cannot resurrect closed pages.
+/// With listed extensions on a shared browser it also records which
+/// openerless windows opened while watched; the rest belong to nobody.
 async fn watch_targets(
     browser: &Browser,
     destroyed: Arc<Mutex<HashSet<TargetId>>>,
+    extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
 ) -> Option<JoinHandle<()>> {
     let mut destroyed_events = browser
         .event_listener::<EventTargetDestroyed>()
         .await
         .ok()?;
+    let watched = match extension_windows {
+        Some(windows) => match browser.event_listener::<EventTargetCreated>().await {
+            Ok(created) => Some((windows, created)),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    // A new connection replays a creation event for every open target. Those
+    // are not openings: they were open before this connection watched.
+    let open = match &watched {
+        Some(_) => bounded_cdp(browser.execute(GetTargetsParams::default()), command_failed)
+            .await
+            .ok()
+            .map(|response| {
+                response
+                    .result
+                    .target_infos
+                    .into_iter()
+                    .filter(|target| target.r#type == "page" && target.opener_id.is_none())
+                    .map(|target| target.target_id)
+                    .collect::<HashSet<_>>()
+            }),
+        None => None,
+    };
+    let (Some((windows, mut created_events)), Some(open)) = (watched, open) else {
+        return Some(tokio::spawn(async move {
+            while let Some(event) = destroyed_events.next().await {
+                destroyed.lock().await.insert(event.target_id.clone());
+            }
+        }));
+    };
+    windows.already_open(open.iter().cloned());
     Some(tokio::spawn(async move {
-        while let Some(event) = destroyed_events.next().await {
-            destroyed.lock().await.insert(event.target_id.clone());
+        loop {
+            tokio::select! {
+                event = destroyed_events.next() => {
+                    let Some(event) = event else { break };
+                    windows.closed(&event.target_id);
+                    destroyed.lock().await.insert(event.target_id.clone());
+                }
+                event = created_events.next() => {
+                    let Some(event) = event else { break };
+                    let target = &event.target_info;
+                    if target.r#type == "page"
+                        && target.opener_id.is_none()
+                        && !open.contains(&target.target_id)
+                    {
+                        windows.opened(&target.target_id);
+                    }
+                }
+            }
         }
     }))
 }
@@ -801,7 +898,12 @@ impl WorkerFactory for ChromiumWorkerFactory {
 
         let destroyed_targets = Arc::new(Mutex::new(HashSet::new()));
         let extension_windows = self.extension_windows.clone().filter(|_| shared_browser);
-        let destroyed_task = watch_targets(&browser, destroyed_targets.clone()).await;
+        let destroyed_task = watch_targets(
+            &browser,
+            destroyed_targets.clone(),
+            extension_windows.clone(),
+        )
+        .await;
         let behavioral_config = BehavioralConfig::default().sanitize();
         if disposable_profile {
             self.retained_profiles
@@ -1331,30 +1433,165 @@ impl ChromiumWorker {
         if !crate::extension_windows::is_extension_url(url) {
             return Ok(());
         }
-        if !self
+        let Some(windows) = self
             .driven_extension_windows()
-            .is_some_and(|windows| windows.allows(url))
-        {
+            .filter(|windows| windows.allows(url))
+        else {
             return Err(driver_error(
                 ErrorCode::PolicyDenied,
                 "this extension is outside the session's approved extension window policy",
             ));
-        }
-        if let Some(opener) = page.opener_id().as_ref() {
-            if self
-                .pages
-                .lock()
-                .await
-                .values()
-                .any(|owned| owned.target_id() == opener && !owned.is_closed())
-            {
-                return Ok(());
-            }
+        };
+        let Some(opener) = page.opener_id().as_ref() else {
+            use crate::extension_windows::Hidden;
+            let bound = windows
+                .bound_tab(page.target_id(), &self.session_id)
+                .map_err(Hidden::error)?;
+            return match self.site_tab_named_by(page).await? {
+                SiteTab::Named { site, tabs }
+                    if site == bound.site
+                        && tabs.contains(&bound.target)
+                        && self.owns_live_page(&bound.target).await =>
+                {
+                    Ok(())
+                }
+                SiteTab::Named { .. } => Err(Hidden::ChangedSite.error()),
+                SiteTab::Locked => Err(Hidden::Locked.error()),
+                SiteTab::None => Err(Hidden::NamesNoSite.error()),
+                SiteTab::Several => Err(Hidden::Ambiguous.error()),
+            };
+        };
+        if self.owns_live_page(opener).await {
+            return Ok(());
         }
         Err(driver_error(
             ErrorCode::PolicyDenied,
             "Chromium did not link this extension window to an opener owned by this session",
         ))
+    }
+
+    async fn owns_live_page(&self, target: &TargetId) -> bool {
+        self.pages
+            .lock()
+            .await
+            .values()
+            .any(|owned| owned.target_id() == target && !owned.is_closed())
+    }
+
+    /// Binds a listed extension window Chrome opened without an opener to this
+    /// session when it names the site of exactly one open tab and this session
+    /// owns that tab. Waits until `deadline` while it names no site yet.
+    async fn bind_extension_window(
+        &self,
+        window: &Page,
+        deadline: Instant,
+    ) -> Result<(), CommandError> {
+        use crate::extension_windows::{Hidden, Window};
+        let Some(windows) = self.driven_extension_windows() else {
+            return Err(driver_error(
+                ErrorCode::PolicyDenied,
+                "this extension is outside the session's approved extension window policy",
+            ));
+        };
+        let target = window.target_id();
+        let mut confirming = None;
+        loop {
+            if !matches!(windows.window(target), Some(Window::Opened { .. })) {
+                return windows
+                    .bound_tab(target, &self.session_id)
+                    .map(|_| ())
+                    .map_err(Hidden::error);
+            }
+            let hidden = match self.site_tab_named_by(window).await? {
+                SiteTab::Locked => return Err(Hidden::Locked.error()),
+                SiteTab::Several => {
+                    windows.ambiguous(target);
+                    return Err(Hidden::Ambiguous.error());
+                }
+                SiteTab::Named { site, tabs } => {
+                    let [named] = tabs.as_slice() else {
+                        windows.ambiguous(target);
+                        return Err(Hidden::Ambiguous.error());
+                    };
+                    if !self.owns_live_page(named).await {
+                        return Err(Hidden::NotThisSession.error());
+                    }
+                    let tab = crate::extension_windows::NamedTab {
+                        target: named.clone(),
+                        site,
+                    };
+                    // The text must read the same twice before the window is bound.
+                    if confirming.as_ref() == Some(&tab) {
+                        return windows
+                            .bind(target, &self.session_id, tab)
+                            .map_err(Hidden::error);
+                    }
+                    confirming = Some(tab);
+                    tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
+                    continue;
+                }
+                SiteTab::None => Hidden::NamesNoSite,
+            };
+            confirming = None;
+            if Instant::now() + EXTENSION_WINDOW_READ_INTERVAL >= deadline {
+                return Err(hidden.error());
+            }
+            tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
+        }
+    }
+
+    /// The open tabs on the single site `window`'s visible text names.
+    async fn site_tab_named_by(&self, window: &Page) -> Result<SiteTab, CommandError> {
+        #[derive(serde::Deserialize)]
+        struct Read {
+            locked: bool,
+            text: String,
+        }
+        let read: Read = bounded_cdp(
+            window.evaluate(
+                "({locked: !!document.querySelector('input[type=password]'), \
+                  text: document.body ? document.body.innerText : ''})",
+            ),
+            command_failed,
+        )
+        .await?
+        .into_value()
+        .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
+        if read.locked {
+            return Ok(SiteTab::Locked);
+        }
+        let text = read.text.to_lowercase();
+        let browser = self.browser_handle().await?;
+        let tabs: Vec<(TargetId, String)> =
+            bounded_cdp(browser.execute(GetTargetsParams::default()), command_failed)
+                .await?
+                .result
+                .target_infos
+                .into_iter()
+                .filter(|target| target.r#type == "page" && &target.target_id != window.target_id())
+                .filter_map(|target| {
+                    crate::extension_windows::site_of(&target.url)
+                        .map(|site| (target.target_id, site))
+                })
+                .collect();
+        let named: HashSet<&str> = tabs
+            .iter()
+            .map(|(_, site)| site.as_str())
+            .filter(|site| crate::extension_windows::names_site(&text, site))
+            .collect();
+        if named.len() != 1 {
+            return Ok(if named.is_empty() {
+                SiteTab::None
+            } else {
+                SiteTab::Several
+            });
+        }
+        let site = named.into_iter().next().expect("one named site").to_owned();
+        let tabs = tabs
+            .into_iter()
+            .filter_map(|(tab, tab_site)| (tab_site == site).then_some(tab))
+            .collect();
+        Ok(SiteTab::Named { site, tabs })
     }
 
     async fn ensure_extension_window_access(&self, page: &Page) -> Result<(), CommandError> {
@@ -2186,10 +2423,34 @@ impl ChromiumWorker {
         let mut live = browser.pages().await.map_err(command_failed)?;
         let _discovery = self.creation_gate.lock().await;
         if self.shared_browser {
+            // A listed window opened without an opener, such as one that
+            // follows an approval with no click, joins once it names a site.
+            if let Some(windows) = self.driven_extension_windows() {
+                for page in &live {
+                    if page.opener_id().is_none()
+                        && matches!(
+                            windows.window(page.target_id()),
+                            Some(crate::extension_windows::Window::Opened { .. })
+                        )
+                        && page
+                            .url()
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|url| windows.allows(&url))
+                    {
+                        let deadline = windows.text_deadline(page.target_id());
+                        let _ = self.bind_extension_window(page, deadline).await;
+                    }
+                }
+            }
             let mut hidden = HashSet::new();
+            let mut extension_windows = HashSet::new();
             for page in &live {
                 if self.ensure_extension_window_access(page).await.is_err() {
                     hidden.insert(page.target_id().clone());
+                } else if is_extension_page(page).await {
+                    extension_windows.insert(page.target_id().clone());
                 }
             }
             live.retain(|page| !hidden.contains(page.target_id()));
@@ -2200,6 +2461,7 @@ impl ChromiumWorker {
                 .values()
                 .filter(|page| !hidden.contains(page.target_id()))
                 .map(|page| page.target_id().clone())
+                .chain(extension_windows)
                 .collect();
             // Follow opener chains: a popup of this session's popup is its too.
             loop {
@@ -2333,7 +2595,13 @@ impl ChromiumWorker {
         if let Some(task) = self.destroyed_task.lock().await.take() {
             task.abort();
         }
-        if let Some(task) = watch_targets(&fresh, self.destroyed_targets.clone()).await {
+        if let Some(task) = watch_targets(
+            &fresh,
+            self.destroyed_targets.clone(),
+            self.extension_windows.clone(),
+        )
+        .await
+        {
             *self.destroyed_task.lock().await = Some(task);
         }
         // Swap the fresh connection in, then reconcile the page registry.
@@ -3845,41 +4113,53 @@ impl crate::EventsEngine for ChromiumWorker {
         tokio::time::timeout_at(deadline.into(), press(&opener, &resolved))
             .await
             .map_err(|_| timeout_error(command.timeout_ms))??;
-        let event =
+        let driven = self.driven_extension_windows();
+        // Why a listed window without an opener stayed hidden while waiting.
+        let mut hidden = None;
+        let waited =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
                 loop {
                     let event = events.next().await.ok_or_else(|| {
                         driver_error(ErrorCode::BrowserCommandFailed, "popup event stream closed")
                     })?;
-                    if event.target_info.r#type != "page" {
+                    let created = &event.target_info;
+                    if created.r#type != "page" {
                         continue;
                     }
-                    if event.target_info.opener_id.as_ref() == Some(&opener_target) {
-                        return Ok::<_, CommandError>(event);
+                    if created.opener_id.as_ref() == Some(&opener_target) {
+                        return Ok::<_, CommandError>((event, None));
+                    }
+                    let Some(windows) = driven else { continue };
+                    if created.opener_id.is_some() || !windows.allows(&created.url) {
+                        continue;
+                    }
+                    windows.opened(&created.target_id);
+                    let Some(window) =
+                        wait_for_page(&browser, &mut destroyed, &created.target_id).await?
+                    else {
+                        continue;
+                    };
+                    match self.bind_extension_window(&window, deadline).await {
+                        Ok(()) => return Ok((event, Some(window))),
+                        Err(error) => hidden = Some(error),
                     }
                 }
             })
-            .await
-            .map_err(|_| timeout_error(command.timeout_ms))??;
+            .await;
+        let (event, bound) = match waited {
+            Ok(result) => result?,
+            Err(_) => return Err(hidden.unwrap_or_else(|| timeout_error(command.timeout_ms))),
+        };
         let mut popup_id = PageId::new();
-        let popup = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
-            loop {
-                tokio::select! {
-                    event_destroyed = destroyed.next() => {
-                        let event_destroyed = event_destroyed.ok_or_else(|| driver_error(ErrorCode::BrowserCommandFailed, "popup destruction event stream closed"))?;
-                        if event_destroyed.target_id == event.target_info.target_id {
-                            return Ok::<_, CommandError>(None);
-                        }
-                    }
-                    pages = browser.pages() => {
-                        if let Some(page) = pages.map_err(command_failed)?.into_iter().find(|page| page.target_id() == &event.target_info.target_id) {
-                            return Ok(Some(page));
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }
-            }
-        }).await.map_err(|_| timeout_error(command.timeout_ms))??;
+        let popup = match bound {
+            Some(window) => Some(window),
+            None => tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                wait_for_page(&browser, &mut destroyed, &event.target_info.target_id),
+            )
+            .await
+            .map_err(|_| timeout_error(command.timeout_ms))??,
+        };
         let Some(popup) = popup else {
             self.forget_closed_page(&popup_id, &event.target_info.target_id)
                 .await;
