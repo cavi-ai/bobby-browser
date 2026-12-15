@@ -74,7 +74,7 @@ class MlxV1Provider(VisionProvider):
         if action_kind is None:
             return self._abstention(request.intent_kind)
 
-        if selector_contract.should_abstain(index, request.purpose, names):
+        if selector_contract.should_abstain(index, request.purpose, names, intent_kind=request.intent_kind):
             # Never substitute an index on a conflict. Zero confidence stops
             # dispatch while the action kind stays compatible with the intent.
             return self._abstention(request.intent_kind)

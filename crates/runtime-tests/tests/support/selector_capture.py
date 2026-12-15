@@ -14,6 +14,7 @@ from corpus_split import layout
 from mlx_finetune import MLXFineTuneConfig, check_training_inputs, read_scope, site_datasets, snapshot_digest
 from providers.base import ProposeRequest
 from providers.v1_provider import MlxV1Provider
+from selector_contract import SELECTION_POLICY_SCORE
 from selector_metrics import validate_metrics
 from site_shadow import score_indices, trained_layouts
 
@@ -89,12 +90,12 @@ def check_batches(config, inputs):
     print(f"MLX batches verified: {len(train)} training, {len(valid)} validation, longest={longest} tokens")
 
 
-def read_challenges(root, reviewed):
+def read_challenges(root, reviewed, *, pairs=5):
     # Keep these independent answers outside the reviewed corpus and all splits.
     cases = json.loads((root / "challenges.json").read_text())
-    assert len(cases) == 10 and len({row["id"] for row in cases}) == 5
+    assert len(cases) == 2 * pairs and len({row["id"] for row in cases}) == pairs
     layouts = {layout(row) for row in cases}
-    assert len(layouts) == 10 and layouts.isdisjoint(layout(row) for row in reviewed)
+    assert len(layouts) == len(cases) and layouts.isdisjoint(layout(row) for row in reviewed)
     for present, absent in zip(cases[::2], cases[1::2], strict=True):
         assert present["id"] == absent["id"] and present["purpose"] == absent["purpose"]
         left, right = layout(present), layout(absent)
@@ -105,6 +106,47 @@ def read_challenges(root, reviewed):
     return cases
 
 
+def follow_request(row):
+    return ProposeRequest.from_dict({
+        "purpose": row["purpose"], "intentKind": "follow", "stuck": "targetMissing",
+        "context": {"candidates": row["context_candidates"]},
+    })
+
+
+def verify_policy(root):
+    # Enumerate possible indices after independent browser verification. Neither
+    # the model nor its previous answers decide which choices get inspected.
+    cases = read_challenges(root, [], pairs=9)
+    provider = MlxV1Provider()
+    results = []
+    for i, row in enumerate(cases):
+        request = follow_request(row)
+        expected = row["expected"]
+        blocked = []
+        for index in range(len(request.context.candidates)):
+            response = provider._response_for_index(request, index)
+            response.validate()
+            if response.confidence == 0:
+                blocked.append(index)
+            else:
+                assert response.confidence == SELECTION_POLICY_SCORE
+                assert response.action == {"kind": "clickCandidate", "index": index}
+        if expected == -1:
+            # Each pair replaces its target with an explicit contradiction.
+            present = layout(cases[i - 1])
+            absent = layout(row)
+            replacement, = set(absent) - set(present)
+            assert absent.index(replacement) in blocked, row["id"]
+        else:
+            assert expected not in blocked, row["id"]
+        # All distractors in the four appended pairs are explicit conflicts.
+        if i >= 10:
+            assert len(blocked) == (5 if expected == -1 else 4), row["id"]
+        results.append({"id": row["id"], "expected": expected, "blocked": blocked})
+    assert provider._model is None
+    print("policy", json.dumps(results, separators=(",", ":")))
+
+
 def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
     provider = MlxV1Provider(str(snapshot), adapter_path=str(adapter) if adapter else None)
     provider._ensure_loaded()
@@ -113,10 +155,7 @@ def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
         assert adapter_digest(adapter) == digest
     decisions = []
     for row in cases:
-        request = ProposeRequest.from_dict({
-            "purpose": row["purpose"], "intentKind": "follow", "stuck": "targetMissing",
-            "context": {"candidates": row["context_candidates"]},
-        })
+        request = follow_request(row)
         start = perf_counter_ns()
         result, index = provider.propose_with_index(request)
         elapsed = (perf_counter_ns() - start) // 1000
@@ -125,6 +164,10 @@ def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
             "id": row["id"], "expected": row["expected"], "raw": index,
             "policy_abstained": result.confidence == 0, "us": elapsed,
         })
+    return summarize_challenges(decisions)
+
+
+def summarize_challenges(decisions):
     return {
         "model_calls": len(decisions),
         "correct_targets": sum(d["expected"] >= 0 and d["raw"] == d["expected"] for d in decisions),
@@ -132,6 +175,12 @@ def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
         "missed_targets": sum(d["expected"] >= 0 and d["raw"] == -1 for d in decisions),
         "invalid": sum(d["raw"] is None for d in decisions),
         "false_selections": sum(d["raw"] not in (None, -1, d["expected"]) for d in decisions),
+        "blocked_false_selections": sum(
+            d["policy_abstained"] and d["raw"] not in (None, -1, d["expected"]) for d in decisions
+        ),
+        "blocked_correct_targets": sum(
+            d["policy_abstained"] and d["raw"] == d["expected"] >= 0 for d in decisions
+        ),
         "first_us": decisions[0]["us"],
         "warm_median_us": median(d["us"] for d in decisions[1:]),
         "decisions": decisions,
@@ -273,4 +322,7 @@ def verify(root, profile, site, expected):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("the selector fixture requires Python assertions")
-    verify(Path(sys.argv[1]), *sys.argv[2:])
+    if sys.argv[1] == "--policy":
+        verify_policy(Path(sys.argv[2]))
+    else:
+        verify(Path(sys.argv[1]), *sys.argv[2:])

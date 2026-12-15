@@ -73,7 +73,8 @@ def score_indices(cases, indices, layouts):
         elif index == -1:
             reasons["abstention"] += 1
         elif selector_contract.should_abstain(
-            index, row["purpose"], [c["name"] for c in row["context_candidates"]]
+            index, row["purpose"], [c["name"] for c in row["context_candidates"]],
+            intent_kind=row["intent_kind"],
         ):
             reasons["conflicting_choice"] += 1
     return {

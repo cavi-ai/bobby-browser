@@ -110,6 +110,36 @@ name when one exact label also starts a longer action. A conflicting
 selection triggers a fallback. Offline scoring retains the raw answer.
 Use matching prompt versions for training and shadow comparisons.
 
+### Check conflicting follow actions without inference
+
+For `follow`, the V1 provider and shadow scorer also check the selected
+label for explicit English contradictions. Examples include preview versus
+download, a different report month or format, a different order number,
+the wrong notification channel, and incompatible schedule changes.
+The check can decline a proposal with zero confidence. It never chooses
+another control. Missing information and unfamiliar wording can still
+leave an incorrect choice available.
+
+Run this check from the repository root with Chromium and the Python
+provider dependencies installed. Set `BOBBY_SELECTOR_PYTHON` to choose
+an interpreter instead of `python3`. No model or adapter is required.
+
+```sh
+cargo test --locked -p runtime-tests --test selector_capture verified_selector_policy -- --ignored --nocapture
+```
+
+Chromium verifies the original five pairs and four extra pairs for this
+check alone. The `policy` JSON line lists blocked indices for all 18 pages.
+The check enumerates all five choices per page. Every true target must
+stay available and every replacement must be blocked. The extra pairs
+also require rejection of every distractor. These are policy regression
+cases, excluded from training and model comparisons.
+
+In a fitted comparison, `blocked_false_selections` counts wrong raw
+choices stopped by policy and `blocked_correct_targets` counts correct
+choices lost. A blocked choice still counts toward the original raw
+metric. Only the model can earn credit for an explicit `-1`.
+
 ## Review and reserve examples
 
 Run the remaining commands from `scripts/vision-mlx`. Freeze one private

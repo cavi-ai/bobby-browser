@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from selector_conflicts import follow_conflict
+
 
 PROMPT_VERSION = "BOBBY-VISION/1-structural-2"
 PREFIX = """BOBBY-VISION/1
@@ -24,11 +26,13 @@ def exact_competitor(purpose: str, names) -> int | None:
     return None
 
 
-def should_abstain(index: int | None, purpose: str, names: list[str]) -> bool:
+def should_abstain(index: int | None, purpose: str, names: list[str], *, intent_kind: str) -> bool:
     if index is None or not 0 <= index < len(names):
         return True
     exact = exact_competitor(purpose, names)
-    return exact is not None and index != exact
+    if exact is not None and index != exact:
+        return True
+    return intent_kind == "follow" and follow_conflict(purpose, names[index])
 
 
 def build_prompt(purpose: str, candidates: list[dict]) -> str:
