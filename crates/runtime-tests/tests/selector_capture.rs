@@ -2,6 +2,8 @@
 //! reach the selector. No provider endpoint or user browser is required.
 #[path = "support/selector_challenges.rs"]
 mod challenges;
+#[path = "support/selector_holdout.rs"]
+mod holdout;
 mod support;
 
 use intent_engine::{
@@ -275,6 +277,14 @@ fn button_page(controls: &[&str], goal: &str, success: &str) -> Route {
 
 async fn inspect(live: &Live<'_>, expected: &[&str]) {
     let snapshot = live.snapshot(json!({})).await;
+    let buttons = expected
+        .iter()
+        .map(|&name| ("button", name))
+        .collect::<Vec<_>>();
+    inspect_controls(&snapshot, &buttons);
+}
+
+fn inspect_controls(snapshot: &Value, expected: &[(&str, &str)]) {
     let tree = snapshot["evidence"]
         .as_array()
         .unwrap()
@@ -285,8 +295,8 @@ async fn inspect(live: &Live<'_>, expected: &[&str]) {
     let mut controls = Vec::new();
     rig::targets_under(&tree["nodes"], &mut controls);
     assert_eq!(controls.len(), expected.len());
-    for ((role, target), &name) in controls.into_iter().zip(expected) {
-        assert_eq!(role, "button");
+    for ((role, target), &(expected_role, name)) in controls.into_iter().zip(expected) {
+        assert_eq!(role, expected_role);
         assert_eq!(target["accessibleName"], name);
     }
 }

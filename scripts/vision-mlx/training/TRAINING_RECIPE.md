@@ -150,6 +150,47 @@ choices stopped by policy and `blocked_correct_targets` counts correct
 choices lost. A blocked choice still counts toward the original raw
 metric. Only the model can earn credit for an explicit `-1`.
 
+### Measure transfer to new layouts and wording
+
+Run the separate holdout from the repository root. By default it checks
+all candidate indices without loading a model.
+
+```sh
+cargo test --locked -p runtime-tests --test selector_capture verified_selector_holdout -- --ignored --nocapture
+```
+
+The fixture uses 16 disposable Chromium visits. Four tasks each have a
+present and an absent version on two layouts. The static page has four
+buttons. The refreshed page starts with the opposite answer, then replaces
+the controls in reverse order with two links and two buttons. The fixture
+checks both accessibility inventories and verifies each present target by
+its own destination. It creates two ranked windows per final inventory,
+one for a direct instruction and one for a paraphrase.
+
+For an approved offline base comparison, run this command instead. It
+requires the local MLX snapshot and makes exactly 32 calls. It never
+fits or loads an adapter. Model answers cannot trigger browser actions.
+
+```sh
+HF_HUB_OFFLINE=1 BOBBY_SELECTOR_HOLDOUT=base \
+  BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
+  cargo test --locked -p runtime-tests --test selector_capture verified_selector_holdout -- --ignored --nocapture
+```
+
+The `holdout` JSON line includes a digest of the verified windows and
+labels. Each layout and wording group has four targets and 28 distractors.
+`targets_retained` and `distractors_blocked` measure the rules across all
+choices. For model runs, add `correct_targets` and `correct_absences` to
+count correct raw answers out of eight per group. Subtract
+`blocked_false_selections` from `false_selections` to count incorrect
+proposals left available. Scores are measurements, so errors stay in the
+report without failing the fixture.
+
+These are paired observations of four tasks. Layout comparisons combine
+role and ordering changes. Only the final controls reach the selector.
+Keep the examples out of training and reserve fresh cases when tuning
+against these results.
+
 ## Review and reserve examples
 
 Run the remaining commands from `scripts/vision-mlx`. Freeze one private
