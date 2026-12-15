@@ -166,6 +166,83 @@ async fn follow_wait_budget_applies_before_activation_only() {
     live.close().await;
 }
 
+/// A caller already knows the intended position. If the failed follow lacks
+/// that evidence it must inspect the page before attempting the action again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chromium"]
+async fn verified_selector_ambiguity() {
+    let rig = Rig::chromium().await;
+    let mut observations = 0;
+    for (role, wanted) in [("link", 1), ("button", 0)] {
+        let mut html = String::new();
+        for (i, path) in ["/wrong", "/first", "/second"].iter().enumerate() {
+            let hidden = if i == 0 { "aria-hidden=true" } else { "" };
+            html.push_str(&match role {
+                "link" => format!("<a href='{path}' {hidden}>Details</a>"),
+                _ => format!("<button onclick=\"location='{path}'\" {hidden}>Details</button>"),
+            });
+        }
+        let site = FixtureSite::spawn(vec![
+            ("/start", Route::Html(html)),
+            ("/first", Route::Html("<h1>First</h1>".into())),
+            ("/second", Route::Html("<h1>Second</h1>".into())),
+            ("/wrong", Route::Html("<h1>Hidden</h1>".into())),
+        ])
+        .await;
+        let live = Live::open(&rig, &site.url("/start")).await;
+        let paths = ["/first", "/second"];
+        let mut args = json!({
+            "purpose":"Open details", "hints":{"role":role,"accessibleName":"Details"},
+            "targetWaitMs":0,
+            "expectedState":{"condition":{"kind":"url","matcher":{"kind":"contains","value":paths[wanted]}},"timeoutMs":5000}
+        });
+        let ambiguous = live.call("intent_follow", args.clone()).await;
+        assert_eq!(ambiguous["error"]["code"], "targetAmbiguous", "{ambiguous}");
+        assert_eq!(
+            site.hits("/first") + site.hits("/second") + site.hits("/wrong"),
+            0
+        );
+        let rows = ambiguous["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| item["record"]["candidates"].as_array())
+            .unwrap();
+        let mut calls = vec!["intent_follow"];
+        if let Some(row) = rows.iter().find(|row| row["ordinal"] == wanted) {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(row["name"], "Details");
+            assert_eq!(row["role"], role);
+            assert!(ambiguous["error"]["repair"]["action"]
+                .as_str()
+                .unwrap()
+                .contains("ordinal"));
+            args["hints"]["ordinal"] = row["ordinal"].clone();
+        } else {
+            calls.push("a11y_snapshot");
+            observations += 1;
+            let snapshot = live.snapshot(json!({})).await;
+            let mut targets = Vec::new();
+            rig::targets_under(&snapshot["evidence"], &mut targets);
+            let (_, target) = targets
+                .into_iter()
+                .find(|(kind, t)| {
+                    *kind == role && t["accessibleName"] == "Details" && t["ordinal"] == wanted
+                })
+                .expect("snapshot identifies requested position");
+            args["hints"]["ordinal"] = target["ordinal"].clone();
+        }
+        calls.push("intent_follow");
+        let landed = live.call("intent_follow", args).await;
+        assert_eq!(landed["status"], "completed", "{landed}");
+        assert_eq!(site.hits(paths[wanted]), 1);
+        assert_eq!(site.hits(paths[1 - wanted]) + site.hits("/wrong"), 0);
+        eprintln!("recovery role={role} ordinal={wanted} calls={calls:?} destination=1 wrong=0");
+        live.close().await;
+    }
+    assert_eq!(observations, 0, "another observation was needed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium, MLX Python and cached V1 base model"]
 async fn verified_selector_capture() {

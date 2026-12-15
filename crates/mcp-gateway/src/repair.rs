@@ -184,7 +184,7 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
             "Take a fresh a11y_snapshot (form_snapshot for typed controls) and pass the new target."
         }
         "targetAmbiguous" => {
-            "Narrow the purpose or hints until exactly one candidate matches, or allow best-match resolution."
+            "Narrow the target. For duplicate follow matches on an unchanged page, add the intended candidate's zero-based ordinal from intentExecution to the same hints if present. If unsure, observe before acting."
         }
         "frameNotFound" => "Re-resolve the target from a fresh snapshot.",
         "shadowRootUnavailable" => {

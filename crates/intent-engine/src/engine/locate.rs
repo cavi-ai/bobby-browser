@@ -145,6 +145,49 @@ struct RetryMatches {
     numbered: Option<Vec<Candidate>>,
 }
 
+/// Exact duplicates already went through role/name accessibility alignment.
+/// For this unfiltered tie the resolver consumes an ordinal in exactly the
+/// order it returned. A partial match or a narrower query cannot promise that.
+fn number_follow_matches(
+    target: &TargetSpec,
+    census: &[Candidate],
+    rows: &mut [types::CandidateEvidence],
+) {
+    if rows.len() < 2
+        || !matches!(target.role.as_deref(), Some("button" | "link"))
+        || target
+            .accessible_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        || target.ordinal.is_some()
+        || target.css.is_some()
+        || target.test_id.is_some()
+        || target.text.is_some()
+        || target.label.is_some()
+        || !target.attributes.is_empty()
+        || !target.frame_path.is_empty()
+        || !target.shadow_path.is_empty()
+        || rows
+            .iter()
+            .any(|row| row.role != target.role || row.name != target.accessible_name)
+    {
+        return;
+    }
+    let eligible = census.iter().filter(|candidate| {
+        candidate.role == target.role
+            && candidate.name == target.accessible_name
+            && candidate.state.attached
+            && candidate.state.visible
+            && candidate.state.enabled
+            && candidate.frame_path.is_empty()
+    });
+    if eligible.count() == rows.len() {
+        for (ordinal, row) in rows.iter_mut().enumerate() {
+            row.ordinal = Some(ordinal);
+        }
+    }
+}
+
 async fn near_miss_evidence(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
@@ -368,15 +411,22 @@ pub(super) async fn locate(
                 },
             )
         }
-        ResolutionDecision::Ambiguous { candidates } => (
-            StuckKind::TargetAmbiguous,
-            candidates,
-            if reveal {
-                "revealTargetAmbiguous"
-            } else {
-                "targetAmbiguous"
-            },
-        ),
+        ResolutionDecision::Ambiguous { mut candidates } => {
+            if matches!(request.mode, LocateMode::Follow { .. })
+                && !(vision.session_ok && vision.capability_ok && vision.assist.is_some())
+            {
+                number_follow_matches(request.target, &census, &mut candidates);
+            }
+            (
+                StuckKind::TargetAmbiguous,
+                candidates,
+                if reveal {
+                    "revealTargetAmbiguous"
+                } else {
+                    "targetAmbiguous"
+                },
+            )
+        }
     };
     let follow = match request.mode {
         LocateMode::Follow { expected, boundary } => Some(FollowCheck {

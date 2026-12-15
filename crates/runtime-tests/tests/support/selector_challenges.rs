@@ -176,7 +176,33 @@ pub(super) async fn verify(site: &FixtureSite, cases: &[Case], root: &Path) {
 
 // These additional pairs exercise the decision policy only. Keep the original
 // ten holdouts and the model call budget unchanged for fitted comparisons.
-const POLICY_PAIRS: [Pair; 4] = [
+const POLICY_PAIRS: [Pair; 6] = [
+    Pair {
+        id: "revision",
+        purpose: "Save the draft without publishing",
+        buttons: [
+            "Preview the draft without publishing",
+            "Publish draft",
+            "Save draft",
+            "Delete revision",
+            "Discard changes",
+        ],
+        target: 2,
+        replacement: "Preview revision",
+    },
+    Pair {
+        id: "frequency",
+        purpose: "Turn off push alerts",
+        buttons: [
+            "Turn on push alerts",
+            "Change push alert frequency",
+            "Disable email alerts",
+            "Disable push notifications",
+            "Adjust push cadence",
+        ],
+        target: 3,
+        replacement: "Edit push frequency",
+    },
     Pair {
         id: "invoice",
         purpose: "Open invoice 0281",

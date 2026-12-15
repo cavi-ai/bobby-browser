@@ -116,6 +116,8 @@ For `follow`, the V1 provider and shadow scorer also check the selected
 label for explicit English contradictions. Examples include preview versus
 download, a different report month or format, a different order number,
 the wrong notification channel, and incompatible schedule changes.
+A frequency editor cannot stand in for a notification switch. A draft
+preview alone cannot save changes.
 The check can decline a proposal with zero confidence. It never chooses
 another control. Missing information and unfamiliar wording can still
 leave an incorrect choice available.
@@ -125,15 +127,23 @@ provider dependencies installed. Set `BOBBY_SELECTOR_PYTHON` to choose
 an interpreter instead of `python3`. No model or adapter is required.
 
 ```sh
-cargo test --locked -p runtime-tests --test selector_capture verified_selector_policy -- --ignored --nocapture
+cargo test --locked -p runtime-tests --test selector_capture -- \
+  verified_selector_policy verified_selector_ambiguity --ignored --nocapture --test-threads=1
 ```
 
-Chromium verifies the original five pairs and four extra pairs for this
-check alone. The `policy` JSON line lists blocked indices for all 18 pages.
-The check enumerates all five choices per page. Every true target must
-stay available and every replacement must be blocked. The extra pairs
-also require rejection of every distractor. These are policy regression
-cases, excluded from training and model comparisons.
+Chromium verifies the original five pairs and six extra pairs for this
+check alone. The `policy` JSON line lists blocked indices for all 22 pages.
+The check enumerates all five choices per page. All 11 targets must stay
+available and all 99 distractors must be blocked. The extra pairs stay
+outside training and model comparisons.
+
+The ambiguity check follows repeated links and buttons on two additional
+pages. The caller knows the intended occurrence. Each initial follow must
+stop before clicking. The caller adds the returned ordinal to the original
+hints and verifies the destination on one retry. The check records the
+tool sequence and fails if an extra accessibility snapshot was needed.
+These duplicate labels exercise runtime recovery only. They provide no
+unique label for training the text selector.
 
 In a fitted comparison, `blocked_false_selections` counts wrong raw
 choices stopped by policy and `blocked_correct_targets` counts correct
