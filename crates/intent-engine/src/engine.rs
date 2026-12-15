@@ -3889,6 +3889,13 @@ async fn escalate_extract_field_with_vision(
         page_id,
         assist.collects_training_data(),
         context.as_ref(),
+        candidates.iter().filter_map(|candidate| {
+            Some((
+                candidate.role.as_deref()?,
+                candidate.name.as_deref()?,
+                false,
+            ))
+        }),
     )
     .await;
     let propose_started = std::time::Instant::now();
@@ -5243,6 +5250,13 @@ async fn escalate_with_vision(
         page_id,
         assist.collects_training_data(),
         context.as_ref(),
+        candidates.iter().filter_map(|candidate| {
+            Some((
+                candidate.role.as_deref()?,
+                candidate.name.as_deref()?,
+                candidate.ordinal.is_some(),
+            ))
+        }),
     )
     .await;
     let frame_width = frame_width(png.as_deref());

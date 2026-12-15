@@ -503,15 +503,18 @@ impl<'a> SemanticWindow<'a> {
             let target = observed[index];
             // Ordinals can indicate a duplicate outside a truncated observation.
             // Separate frames can also contain identical, unnumbered controls.
-            selectable[targets.len()] = target.ordinal.is_none()
-                && !observed.iter().enumerate().any(|(i, other)| {
-                    i != index
-                        && target.role.eq_ignore_ascii_case(&other.role)
-                        && target
-                            .accessible_name
-                            .trim()
-                            .eq_ignore_ascii_case(other.accessible_name.trim())
-                });
+            selectable[targets.len()] = intent_engine::selector_target_exclusion(
+                &target.role,
+                &target.accessible_name,
+                observed.iter().map(|other| {
+                    (
+                        other.role.as_str(),
+                        other.accessible_name.as_str(),
+                        other.ordinal.is_some(),
+                    )
+                }),
+            )
+            .is_none();
             targets.push(target.clone());
         }
         (!targets.is_empty()).then_some(Self {
