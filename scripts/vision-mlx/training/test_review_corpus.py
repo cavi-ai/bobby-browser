@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,10 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from mlx_finetune import MLXFineTuneConfig, build_v1_completion, prepare_training, run_mlx_finetune
+from mlx_finetune import (
+    MLXFineTuneConfig, build_v1_completion, check_training_inputs, prepare_training,
+    run_mlx_finetune, site_preflight,
+)
 
 PROFILE, SITE = "a" * 64, "b" * 64
 
@@ -137,6 +141,10 @@ class ReviewTests(unittest.TestCase):
         weights.write_bytes(b"weights")
         report = check(*scope, "--batch-size", "1")
         self.assertEqual(report["corpus_sha256"], review["reviewedSha256"])
+        pin = report["preflight_sha256"]
+        self.assertEqual(check(*scope, "--batch-size", "1", "--preflight-sha256", pin), report)
+        self.assertIn("differ from preflight", check(
+            *scope, "--batch-size", "1", "--seed", "1", "--preflight-sha256", pin, fails=True))
         self.assertEqual((report["records"], report["duplicates"]), (4, 1))
         self.assertEqual(report["train"], {"targets": 1, "absent": 1})
         self.assertEqual(report["validation"], {"targets": 1, "absent": 0})
@@ -163,6 +171,57 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "targets=2, absent=0"):
             run_mlx_finetune(config)
         self.assertFalse(config.output_dir.exists())
+
+    def test_preflight_binds_selected_data_snapshot_and_settings_across_moves(self):
+        write(self.receipts, self.outcomes())
+        self.command(*self.join)
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+        config = MLXFineTuneConfig(
+            input_path=self.output, schema="v1", profile_id=PROFILE, site_id=SITE,
+            batch_size=1, snapshot=snapshot, output_dir=self.root / "models",
+        )
+        report = site_preflight(config)
+        pin = report["preflight_sha256"]
+        self.assertRegex(pin, r"^[0-9a-f]{64}$")
+        moved = replace(config, input_path=self.output.rename(self.root / "moved.jsonl"),
+                        snapshot=snapshot.rename(self.root / "base"), output_dir=self.root / "new")
+        inputs = check_training_inputs(moved, preflight_sha256=pin)
+        metadata = inputs.metadata(moved)
+        self.assertEqual(metadata["preflight_sha256"], pin)
+        self.assertEqual(metadata["training_corpus"]["sha256"], report["corpus_sha256"])
+        self.assertEqual(metadata["snapshot_sha256"], report["snapshot_sha256"])
+
+        def reject(changed):
+            with self.assertRaisesRegex(ValueError, "differ from preflight"):
+                run_mlx_finetune(changed, preflight_sha256=pin)
+            self.assertFalse(changed.output_dir.exists())
+
+        # Both seeds produce the same class counts but select different tasks.
+        other = replace(moved, seed=1)
+        alternate = site_preflight(other)
+        for key in ("train", "validation"):
+            self.assertEqual(report[key], alternate[key])
+        for change in (other, replace(moved, model_name="other"), replace(moved, iters=1),
+                       replace(moved, lora_rank=8), replace(moved, mask_prompt=False)):
+            reject(change)
+        raw = moved.input_path.read_bytes()
+        moved.input_path.write_bytes(raw + b"\n")
+        reject(moved)
+        moved.input_path.write_bytes(raw)
+        (moved.snapshot / "model.safetensors").write_bytes(b"changed")
+        reject(moved)
+
+    def test_training_cli_rejects_invalid_preflight_pins_before_reading_data(self):
+        for pin in ("", "A" * 64, "a" * 63):
+            error = self.command(*self.args, "--preflight-sha256", pin,
+                                 script="mlx_finetune.py", fails=True)
+            self.assertIn("lowercase SHA-256", error)
+        error = self.command("--input", self.capture, "--preflight-sha256", "a" * 64,
+                             script="mlx_finetune.py", fails=True)
+        self.assertIn("--profile-id and --site-id", error)
 
     def test_receipts_cannot_guess_a_target_or_reuse_an_outcome(self):
         outcomes = self.outcomes()

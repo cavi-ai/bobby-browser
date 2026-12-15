@@ -11,14 +11,14 @@ import re
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 from corpus import (
     corpus_privacy_errors, label_exclusion, model_response, normalize_corpus_example,
     selected_index, supervised_examples,
 )
-from corpus_split import deduplicate_examples, grouped_split
+from corpus_split import deduplicate_examples, digest, grouped_split
 import selector_contract
 
 
@@ -275,7 +275,44 @@ def label_counts(rows):
     return {"targets": targets, "absent": len(rows) - targets}
 
 
-def check_training_inputs(config: MLXFineTuneConfig):
+def preflight_digest(config: MLXFineTuneConfig, manifest: dict, snapshot_sha256: str) -> str:
+    # Include new training settings by default. File locations may change while
+    # the reviewed bytes stay the same. Never emit the underlying scope or rows.
+    settings = {
+        field.name: getattr(config, field.name) for field in fields(config)
+        if field.name not in {"input_path", "output_dir", "snapshot"}
+    }
+    return digest({
+        "version": "selector-preflight/1",
+        "settings": settings,
+        "training_corpus": manifest,
+        "snapshot_sha256": snapshot_sha256,
+    })
+
+
+@dataclass(frozen=True)
+class TrainingInputs:
+    training: list
+    validation: list
+    manifest: dict
+    snapshot_sha256: str | None
+    preflight_sha256: str | None
+
+    def metadata(self, config: MLXFineTuneConfig) -> dict:
+        metadata = build_training_metadata(config, self.manifest)
+        if self.snapshot_sha256 is not None:
+            metadata["snapshot_sha256"] = self.snapshot_sha256
+        if self.preflight_sha256 is not None:
+            metadata["preflight_sha256"] = self.preflight_sha256
+        return metadata
+
+
+def check_training_inputs(config: MLXFineTuneConfig, *, preflight_sha256=None) -> TrainingInputs:
+    if preflight_sha256 is not None:
+        if config.profile_id is None or config.site_id is None:
+            raise ValueError("--preflight-sha256 requires --profile-id and --site-id")
+        if not isinstance(preflight_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", preflight_sha256):
+            raise ValueError("expected a lowercase SHA-256 digest for --preflight-sha256")
     training, validation, manifest = prepare_training(config)
     maximum = min(len(training), len(validation))
     if config.iters < 1:
@@ -290,27 +327,40 @@ def check_training_inputs(config: MLXFineTuneConfig):
     if not 1 <= config.batch_size <= maximum:
         raise ValueError(f"batch size must fit both partitions after deduplication (1 to {maximum})")
     pinned = snapshot_digest(config.snapshot) if config.snapshot else None
-    return training, validation, manifest, pinned
+    identity = preflight_digest(config, manifest, pinned) if config.site_id is not None else None
+    if preflight_sha256 is not None and identity != preflight_sha256:
+        raise ValueError("site training inputs differ from preflight")
+    return TrainingInputs(training, validation, manifest, pinned, identity)
 
 
-def site_preflight(config: MLXFineTuneConfig) -> dict:
+def site_preflight(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dict:
     if config.profile_id is None or config.site_id is None:
         raise ValueError("site preflight requires --profile-id and --site-id")
-    training, validation, manifest, pinned = check_training_inputs(config)
+    inputs = check_training_inputs(config, preflight_sha256=preflight_sha256)
+    manifest = inputs.manifest
     return {
+        "preflight_sha256": inputs.preflight_sha256,
         "corpus_sha256": manifest["sha256"],
-        "snapshot_sha256": pinned,
+        "snapshot_sha256": inputs.snapshot_sha256,
         "prompt_version": manifest["prompt_version"],
+        "seed": config.seed,
+        "iters": config.iters,
+        "batch_size": config.batch_size,
         "records": manifest["records"],
-        "duplicates": manifest["records"] - len(training) - len(validation),
-        "train": label_counts(training),
-        "validation": label_counts(validation),
-        "max_batch_size": min(len(training), len(validation)),
+        "duplicates": manifest["records"] - manifest["supervised_examples"],
+        "train": label_counts(inputs.training),
+        "validation": label_counts(inputs.validation),
+        "max_batch_size": min(len(inputs.training), len(inputs.validation)),
     }
 
 
-def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
-    training, validation, manifest, pinned = check_training_inputs(config)
+def run_mlx_finetune(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dict:
+    return _fit(config, check_training_inputs(config, preflight_sha256=preflight_sha256))
+
+
+def _fit(config: MLXFineTuneConfig, inputs: TrainingInputs):
+    training, validation = inputs.training, inputs.validation
+    manifest, pinned = inputs.manifest, inputs.snapshot_sha256
     print("Excluded diagnostics:", manifest["excluded"])
 
     import types
@@ -373,11 +423,9 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
             args=args,
         )
 
-        metadata = build_training_metadata(config, manifest)
-        if pinned:
-            if snapshot_digest(config.snapshot) != pinned:
-                raise ValueError("base snapshot changed during training")
-            metadata["snapshot_sha256"] = pinned
+        if pinned and snapshot_digest(config.snapshot) != pinned:
+            raise ValueError("base snapshot changed during training")
+        metadata = inputs.metadata(config)
         (output_path / "metadata.json").write_text(json.dumps(metadata, indent=2))
 
         # mlx_lm.load(adapter_path=...) requires adapter_config.json beside
@@ -404,6 +452,8 @@ def main():
     parser = argparse.ArgumentParser(description="Bobby MLX LoRA fine-tuning")
     parser.add_argument("--preflight", action="store_true",
                         help="Check scoped v1 inputs and print JSON without loading MLX or training")
+    parser.add_argument("--preflight-sha256",
+                        help="Require the exact reviewed site inputs and settings before training")
     parser.add_argument("--snapshot", type=Path, help="Pinned local MLX snapshot for offline shadow evaluation")
     parser.add_argument("--profile-id", help="Trusted profile digest for a site selector, paired with --site-id")
     parser.add_argument("--site-id", help="Trusted origin digest for a site selector, paired with --profile-id")
@@ -440,18 +490,18 @@ def main():
         seed=args.seed,
         schema=args.schema,
     )
-    if args.preflight:
-        try:
-            report = site_preflight(config)
-        except OSError:
-            parser.exit(2, "Unable to read the training corpus or local snapshot\n")
-        except (UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
-            parser.exit(2, "Invalid training record\n")
-        except ValueError as error:
-            parser.exit(2, f"{error}\n")
-        print(json.dumps(report))
-    else:
-        run_mlx_finetune(config)
+    try:
+        if args.preflight:
+            print(json.dumps(site_preflight(config, preflight_sha256=args.preflight_sha256)))
+            return
+        inputs = check_training_inputs(config, preflight_sha256=args.preflight_sha256)
+    except OSError:
+        parser.exit(2, "Unable to read the training corpus or local snapshot\n")
+    except (UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
+        parser.exit(2, "Invalid training record\n")
+    except ValueError as error:
+        parser.exit(2, f"{error}\n")
+    _fit(config, inputs)
 
 
 if __name__ == "__main__":
