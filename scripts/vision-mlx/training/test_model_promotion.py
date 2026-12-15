@@ -272,6 +272,19 @@ class ModelPromotionTests(unittest.TestCase):
             "invalid_output": 1, "conflicting_choice": 1,
         })
 
+    def test_shadow_blocks_a_follow_conflict_without_credit_for_abstaining(self):
+        from corpus_split import layout
+        from site_shadow import score_indices
+
+        absent = record(None, success=False, purpose="Disable email alerts")
+        absent["intent_kind"] = "follow"
+        absent["context_candidates"][1]["name"] = "Turn off push alerts"
+        cases = [absent, absent, {**absent, "intent_kind": "locate"}]
+        result = score_indices(cases, [1, -1, 1], {layout(absent)})
+        self.assertEqual(result["metrics"]["false_selections"], 2)
+        self.assertEqual(result["metrics"]["negative_abstentions"], 1)
+        self.assertEqual(result["fallback_reasons"], {"conflicting_choice": 1, "abstention": 1})
+
     def tearDown(self):
         self.temp.cleanup()
 
