@@ -29,18 +29,9 @@ concurrency:
 jobs:
   publish-python-sdk:
     runs-on: ubuntu-latest
-    # Named in the PyPI trusted publisher, so it is part of the OIDC claim PyPI
-    # matches. The trusted publisher for `bobby-browser` is cavi-ai /
-    # bobby-browser, workflow filename `publish-python.yml`, environment
-    # `pypi`: renaming this file or dropping `environment:` stops publishing
-    # until the trusted publisher is edited to match.
-    environment: pypi
     permissions:
       contents: read
       actions: read
-      # The whole of the publish credential: PyPI exchanges this OIDC token for
-      # a short-lived upload token. No PyPI token is stored in this repository.
-      id-token: write
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       PUBLISH: ${{ inputs.dry_run == 'false' }}
@@ -96,11 +87,17 @@ jobs:
           "$RUNNER_TEMP/build-venv/bin/python" -m build --outdir dist packages/python-sdk
           "$RUNNER_TEMP/build-venv/bin/twine" check --strict dist/*
 
-      # A PyPI version cannot be re-uploaded once published; `skip-existing`
+      # A PyPI version cannot be re-uploaded once published; `--skip-existing`
       # makes a re-run of the same tag a no-op instead of a failure.
       - name: Publish
         if: ${{ env.PUBLISH == 'true' }}
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-          skip-existing: true
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TWINE_PASSWORD:-}" ]]; then
+            echo "::error::PYPI_TOKEN is required"
+            exit 1
+          fi
+          "$RUNNER_TEMP/build-venv/bin/twine" upload --non-interactive --skip-existing dist/*
