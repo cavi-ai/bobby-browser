@@ -48,7 +48,7 @@ edition = "2021"
 version = "0.28.0"
 license = "MIT"
 authors = ["Sasan Sotoodehfar"]
-repository = "https://github.com/cavi-ai/bobby-browser"
+repository = "https://git.cavi-ai.xyz/cavi-ai/bobby-browser"
 
 [workspace.dependencies]
 anyhow = "1"
