@@ -355,6 +355,25 @@ fn ranked_link<'a>(
     Ok((selected, order.len(), quality))
 }
 
+// Two focusable links can have the same label even when only the outer
+// one has a URL. Probe the ambiguity without activating either control.
+fn nested_link_pair(link: &Value) -> bool {
+    let outer = &link["target"];
+    outer["ordinal"].is_number()
+        && link["children"].as_array().is_some_and(|children| {
+            children.iter().any(|child| {
+                let inner = &child["target"];
+                inner["role"] == "link"
+                    && inner["accessibleName"] == outer["accessibleName"]
+                    && inner["framePath"] == outer["framePath"]
+                    && inner["ordinal"].is_number()
+                    && inner["ordinal"] != outer["ordinal"]
+                    && child["url"].is_null()
+                    && child["disabled"] != true
+            })
+        })
+}
+
 async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Value), &'static str> {
     if start["status"] != "completed"
         || start["page"]["url"] != case.source
@@ -375,7 +394,35 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Valu
                 .as_object_mut()
                 .ok_or("missing link target")?
                 .remove("ordinal");
+            let name_only = nested_link_pair(selected).then(|| hints.clone());
             hints["attributes"]["href"] = selected["url"].clone();
+            if let Some(name_only) = name_only {
+                let locate = |hints: &Value| {
+                    rig.tool(
+                        "intent_locate",
+                        json!({
+                            "workflowHandle":handle, "purpose":case.purpose, "hints":hints
+                        }),
+                    )
+                };
+                let ambiguous = locate(&name_only).await;
+                if ambiguous["error"]["code"] != "targetAmbiguous" {
+                    return Err("nested links did not produce a name-only ambiguity");
+                }
+                let repair = ambiguous["error"]["repair"]["action"]
+                    .as_str()
+                    .unwrap_or_default();
+                if !repair.contains("hints.attributes.href") || repair.contains(&case.href) {
+                    return Err("missing or unredacted destination repair");
+                }
+                if corpus_enabled() && quality["exclusion"] != "visionTargetAmbiguous" {
+                    return Err("nested links became a text training label");
+                }
+                if locate(&hints).await["status"] != "completed" {
+                    return Err("snapshot destination did not narrow nested links");
+                }
+                println!("verified nested link repair");
+            }
             rig.tool(
                 "intent_follow",
                 json!({
