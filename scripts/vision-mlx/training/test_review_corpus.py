@@ -149,6 +149,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(report["train"], {"targets": 1, "absent": 1})
         self.assertEqual(report["validation"], {"targets": 1, "absent": 0})
         self.assertEqual(report["max_batch_size"], 1)
+        self.assertEqual(report["min_iters"], 2)
+        self.assertIn("at least 2 iterations", check(
+            *scope, "--batch-size", "1", "--iters", "1", fails=True))
         # Seed 1 reserves both visits to the same validation task.
         self.assertIn("1 to 1", check(*scope, "--seed", "1", "--batch-size", "2", fails=True))
         self.assertFalse(output.exists())
@@ -204,7 +207,7 @@ class ReviewTests(unittest.TestCase):
         alternate = site_preflight(other)
         for key in ("train", "validation"):
             self.assertEqual(report[key], alternate[key])
-        for change in (other, replace(moved, model_name="other"), replace(moved, iters=1),
+        for change in (other, replace(moved, model_name="other"), replace(moved, iters=2),
                        replace(moved, lora_rank=8), replace(moved, mask_prompt=False)):
             reject(change)
         raw = moved.input_path.read_bytes()
@@ -213,6 +216,35 @@ class ReviewTests(unittest.TestCase):
         moved.input_path.write_bytes(raw)
         (moved.snapshot / "model.safetensors").write_bytes(b"changed")
         reject(moved)
+
+    def test_site_batches_cover_both_partitions_after_deduplication(self):
+        # Seed 42 puts the second independent run in training.
+        def group(day, size):
+            cases = [dict(decision(day, [str(i), "Continue"]), labelEvidence="verifiedTarget")
+                     for i in range(1, size)]
+            cases.append(dict(decision(day, ["Back", "Save"], False), labelEvidence="confirmedAbsent"))
+            for row in cases:
+                row["contextCandidates"][0]["name"] += f" {day}"
+            return cases
+
+        config = MLXFineTuneConfig(
+            input_path=self.output, schema="v1", profile_id=PROFILE, site_id=SITE,
+            batch_size=2, iters=2, snapshot=self.root / "snapshot", output_dir=self.root / "models",
+        )
+        for train, valid in ((3, 2), (2, 3)):
+            write(self.output, group(1, valid) + group(2, train))
+            with self.assertRaisesRegex(ValueError, f"{train} train, {valid} validation"):
+                run_mlx_finetune(config)
+            self.assertFalse(config.output_dir.exists())
+
+        config.snapshot.mkdir()
+        (config.snapshot / "config.json").write_text("{}")
+        (config.snapshot / "model.safetensors").write_bytes(b"weights")
+        write(self.output, group(1, 6) + group(2, 4))
+        report = site_preflight(config)
+        self.assertEqual((report["max_batch_size"], report["min_iters"]), (2, 2))
+        with self.assertRaisesRegex(ValueError, "at least 2 iterations"):
+            site_preflight(replace(config, iters=1))
 
     def test_training_cli_rejects_invalid_preflight_pins_before_reading_data(self):
         for pin in ("", "A" * 64, "a" * 63):

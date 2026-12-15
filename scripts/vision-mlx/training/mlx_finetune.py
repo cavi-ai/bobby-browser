@@ -7,8 +7,8 @@ See TRAINING_RECIPE.md for the capture and evaluation commands.
 import argparse
 import hashlib
 import json
+import math
 import re
-import shutil
 import tempfile
 import time
 from dataclasses import dataclass, fields
@@ -192,15 +192,6 @@ def training_manifest(rows, sha256, schema, ratio, seed):
     return train, valid, manifest
 
 
-def write_mlx_dataset(train, valid, out_dir: Path, schema: str):
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for name, rows in (("train", train), ("valid", valid)):
-        with open(out_dir / f"{name}.jsonl", "w") as f:
-            for row in rows:
-                record = {"prompt": build_prompt(row, schema), "completion": build_completion(row, schema)}
-                f.write(json.dumps(record) + "\n")
-
-
 def build_training_metadata(config: MLXFineTuneConfig, manifest: dict) -> dict:
     return {
         "base_model": config.model_name,
@@ -275,6 +266,18 @@ def label_counts(rows):
     return {"targets": targets, "absent": len(rows) - targets}
 
 
+def check_site_batches(train_count, valid_count, batch_size, iters):
+    # MLX shuffles full batches, leaving a partial tail out of every epoch.
+    if type(batch_size) is not int or batch_size < 1 or train_count % batch_size or valid_count % batch_size:
+        raise ValueError(
+            f"batch size must divide both partitions ({train_count} train, {valid_count} validation, "
+            f"largest common batch {math.gcd(train_count, valid_count)})"
+        )
+    minimum = train_count // batch_size
+    if type(iters) is not int or iters < minimum:
+        raise ValueError(f"need at least {minimum} iterations to cover all selected training rows")
+
+
 def preflight_digest(config: MLXFineTuneConfig, manifest: dict, snapshot_sha256: str) -> str:
     # Include new training settings by default. File locations may change while
     # the reviewed bytes stay the same. Never emit the underlying scope or rows.
@@ -326,6 +329,10 @@ def check_training_inputs(config: MLXFineTuneConfig, *, preflight_sha256=None) -
             )
     if not 1 <= config.batch_size <= maximum:
         raise ValueError(f"batch size must fit both partitions after deduplication (1 to {maximum})")
+    if config.site_id is not None:
+        check_site_batches(len(training), len(validation), config.batch_size, config.iters)
+        if config.max_seq_length < 1:
+            raise ValueError("max sequence length must be positive")
     pinned = snapshot_digest(config.snapshot) if config.snapshot else None
     identity = preflight_digest(config, manifest, pinned) if config.site_id is not None else None
     if preflight_sha256 is not None and identity != preflight_sha256:
@@ -333,12 +340,12 @@ def check_training_inputs(config: MLXFineTuneConfig, *, preflight_sha256=None) -
     return TrainingInputs(training, validation, manifest, pinned, identity)
 
 
-def site_preflight(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dict:
+def site_preflight(config: MLXFineTuneConfig, *, preflight_sha256=None, check_tokens=False) -> dict:
     if config.profile_id is None or config.site_id is None:
         raise ValueError("site preflight requires --profile-id and --site-id")
     inputs = check_training_inputs(config, preflight_sha256=preflight_sha256)
     manifest = inputs.manifest
-    return {
+    report = {
         "preflight_sha256": inputs.preflight_sha256,
         "corpus_sha256": manifest["sha256"],
         "snapshot_sha256": inputs.snapshot_sha256,
@@ -350,8 +357,53 @@ def site_preflight(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dict:
         "duplicates": manifest["records"] - manifest["supervised_examples"],
         "train": label_counts(inputs.training),
         "validation": label_counts(inputs.validation),
-        "max_batch_size": min(len(inputs.training), len(inputs.validation)),
+        "max_batch_size": math.gcd(len(inputs.training), len(inputs.validation)),
+        "min_iters": len(inputs.training) // config.batch_size,
     }
+    if check_tokens:
+        _, _, longest = site_datasets(config, inputs)
+        report["max_seq_length"] = config.max_seq_length
+        report["longest_sequence"] = longest
+    return report
+
+
+def mlx_dataset(rows, config, tokenizer):
+    from mlx_lm.tuner.datasets import CacheDataset, create_dataset
+
+    # Use the same completion processor as the MLX JSONL loader, in memory.
+    records = [
+        {"prompt": build_prompt(row, config.schema), "completion": build_completion(row, config.schema)}
+        for row in rows
+    ]
+    return CacheDataset(create_dataset(records, tokenizer, config))
+
+
+class SelectorTokenError(ValueError):
+    pass
+
+
+def site_datasets(config: MLXFineTuneConfig, inputs: TrainingInputs):
+    """Tokenize once, before loading weights. Fit uses the checked cache."""
+    from mlx_lm.utils import load_config, load_tokenizer
+
+    eos = load_config(config.snapshot).get("eos_token_id")
+    tokenizer = load_tokenizer(config.snapshot, eos_token_ids=eos)
+    train = mlx_dataset(inputs.training, config, tokenizer)
+    valid = mlx_dataset(inputs.validation, config, tokenizer)
+    longest = 0
+    for dataset, rows in ((train, inputs.training), (valid, inputs.validation)):
+        for i, row in enumerate(rows):
+            tokens, offset = dataset[i]
+            longest = max(longest, len(tokens))
+            if not 0 <= offset < len(tokens):
+                raise SelectorTokenError("selector example has no supervised tokens")
+            if config.mask_prompt:
+                answer = tokenizer.decode(tokens[offset:], skip_special_tokens=True).strip()
+                if answer != build_v1_completion(row):
+                    raise SelectorTokenError("tokenized selector answer differs from the reviewed label")
+    if longest > config.max_seq_length:
+        raise SelectorTokenError(f"selector examples require --max-seq-length of at least {longest}")
+    return train, valid, longest
 
 
 def run_mlx_finetune(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dict:
@@ -359,99 +411,87 @@ def run_mlx_finetune(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dic
 
 
 def _fit(config: MLXFineTuneConfig, inputs: TrainingInputs):
-    training, validation = inputs.training, inputs.validation
-    manifest, pinned = inputs.manifest, inputs.snapshot_sha256
-    print("Excluded diagnostics:", manifest["excluded"])
-
-    import types
-
     import mlx.optimizers as optim
-    from mlx_lm import load
     from mlx_lm.tuner import TrainingArgs, train
-    from mlx_lm.tuner.datasets import CacheDataset, load_dataset
     from mlx_lm.tuner.utils import linear_to_lora_layers
+
+    print("Excluded diagnostics:", inputs.manifest["excluded"])
+    print(f"Dataset: {len(inputs.training)} train, {len(inputs.validation)} valid")
+    if config.site_id is not None:
+        from mlx_lm.utils import load_model
+
+        train_ds, valid_ds, _ = site_datasets(config, inputs)
+        model, _ = load_model(config.snapshot)
+    else:
+        from mlx_lm import load
+
+        model, tokenizer = load(str(config.snapshot or config.model_name))
+        train_ds = mlx_dataset(inputs.training, config, tokenizer)
+        valid_ds = mlx_dataset(inputs.validation, config, tokenizer)
+
+    model.freeze()
+    lora_config = {
+        "rank": config.lora_rank,
+        "scale": config.lora_alpha,
+        "dropout": config.lora_dropout,
+    }
+    linear_to_lora_layers(model, config.num_layers, lora_config)
 
     output_path = Path(config.output_dir) / f"mlx-lora-bobby-{config.schema}"
     output_path.mkdir(parents=True, exist_ok=True)
+    adapter_file = str(output_path / "adapters.safetensors")
+    args = TrainingArgs(
+        batch_size=config.batch_size,
+        iters=config.iters,
+        val_batches=config.val_batches,
+        steps_per_report=config.steps_per_report,
+        steps_per_eval=config.steps_per_eval,
+        steps_per_save=config.save_every,
+        max_seq_length=config.max_seq_length,
+        adapter_file=adapter_file,
+    )
 
-    data_dir = Path(tempfile.mkdtemp(prefix="bobby-mlx-data-"))
-    try:
-        write_mlx_dataset(training, validation, data_dir, config.schema)
-        print(f"Dataset: {len(training)} train, {len(validation)} valid")
+    optimizer = optim.Adam(learning_rate=config.learning_rate)
 
-        print(f"Loading model: {config.model_name}")
-        model, tokenizer = load(str(config.snapshot or config.model_name))
+    print(f"Training: {config.iters} iters, LoRA rank {config.lora_rank}, "
+          f"{config.num_layers} layers, lr {config.learning_rate}")
+    train(
+        model=model,
+        optimizer=optimizer,
+        train_dataset=train_ds,
+        val_dataset=valid_ds,
+        args=args,
+    )
 
-        model.freeze()
-        lora_config = {
+    if inputs.snapshot_sha256 and snapshot_digest(config.snapshot) != inputs.snapshot_sha256:
+        raise ValueError("base snapshot changed during training")
+    metadata = inputs.metadata(config)
+    (output_path / "metadata.json").write_text(json.dumps(metadata, indent=2))
+
+    # mlx_lm.load(adapter_path=...) requires adapter_config.json beside
+    # the weights; without it the serving path (v1_provider) cannot load
+    # the adapter at all. Write it at training time, not by hand later.
+    adapter_config = {
+        "fine_tune_type": "lora",
+        "num_layers": config.num_layers,
+        "lora_parameters": {
             "rank": config.lora_rank,
             "scale": config.lora_alpha,
             "dropout": config.lora_dropout,
-        }
-        linear_to_lora_layers(model, config.num_layers, lora_config)
-
-        dataset_args = types.SimpleNamespace(
-            data=str(data_dir),
-            train=True,
-            test=False,
-            hf_dataset=False,
-            mask_prompt=config.mask_prompt,
-        )
-        train_ds, valid_ds, _ = load_dataset(dataset_args, tokenizer)
-
-        adapter_file = str(output_path / "adapters.safetensors")
-        args = TrainingArgs(
-            batch_size=config.batch_size,
-            iters=config.iters,
-            val_batches=config.val_batches,
-            steps_per_report=config.steps_per_report,
-            steps_per_eval=config.steps_per_eval,
-            steps_per_save=config.save_every,
-            max_seq_length=config.max_seq_length,
-            adapter_file=adapter_file,
-        )
-
-        optimizer = optim.Adam(learning_rate=config.learning_rate)
-
-        print(f"Training: {config.iters} iters, LoRA rank {config.lora_rank}, "
-              f"{config.num_layers} layers, lr {config.learning_rate}")
-        train(
-            model=model,
-            optimizer=optimizer,
-            train_dataset=CacheDataset(train_ds),
-            val_dataset=CacheDataset(valid_ds) if len(valid_ds) else None,
-            args=args,
-        )
-
-        if pinned and snapshot_digest(config.snapshot) != pinned:
-            raise ValueError("base snapshot changed during training")
-        metadata = inputs.metadata(config)
-        (output_path / "metadata.json").write_text(json.dumps(metadata, indent=2))
-
-        # mlx_lm.load(adapter_path=...) requires adapter_config.json beside
-        # the weights; without it the serving path (v1_provider) cannot load
-        # the adapter at all. Write it at training time, not by hand later.
-        adapter_config = {
-            "fine_tune_type": "lora",
-            "num_layers": config.num_layers,
-            "lora_parameters": {
-                "rank": config.lora_rank,
-                "scale": config.lora_alpha,
-                "dropout": config.lora_dropout,
-            },
-        }
-        (output_path / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
-        print(f"\nAdapter saved: {adapter_file}")
-        print(f"Metadata saved: {output_path / 'metadata.json'}")
-        return metadata
-    finally:
-        shutil.rmtree(data_dir, ignore_errors=True)
+        },
+    }
+    (output_path / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
+    print(f"\nAdapter saved: {adapter_file}")
+    print(f"Metadata saved: {output_path / 'metadata.json'}")
+    return metadata
 
 
 def main():
     parser = argparse.ArgumentParser(description="Bobby MLX LoRA fine-tuning")
     parser.add_argument("--preflight", action="store_true",
                         help="Check scoped v1 inputs and print JSON without loading MLX or training")
+    parser.add_argument("--preflight-tokens", action="store_true",
+                        help="Also verify MLX token lengths and labels without loading model weights or training")
     parser.add_argument("--preflight-sha256",
                         help="Require the exact reviewed site inputs and settings before training")
     parser.add_argument("--snapshot", type=Path, help="Pinned local MLX snapshot for offline shadow evaluation")
@@ -491,17 +531,23 @@ def main():
         schema=args.schema,
     )
     try:
-        if args.preflight:
-            print(json.dumps(site_preflight(config, preflight_sha256=args.preflight_sha256)))
+        if args.preflight or args.preflight_tokens:
+            print(json.dumps(site_preflight(config, preflight_sha256=args.preflight_sha256,
+                                            check_tokens=args.preflight_tokens)))
             return
         inputs = check_training_inputs(config, preflight_sha256=args.preflight_sha256)
+    except ImportError:
+        parser.exit(2, "Token preflight requires the MLX training environment\n")
     except OSError:
         parser.exit(2, "Unable to read the training corpus or local snapshot\n")
     except (UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
         parser.exit(2, "Invalid training record\n")
     except ValueError as error:
         parser.exit(2, f"{error}\n")
-    _fit(config, inputs)
+    try:
+        _fit(config, inputs)
+    except SelectorTokenError as error:
+        parser.exit(2, f"{error}\n")
 
 
 if __name__ == "__main__":
