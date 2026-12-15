@@ -8,8 +8,8 @@ use types::PageId;
 use super::{IntentBrowser, StuckKind};
 use crate::{
     corpus::{match_resolved, raw_action, CorpusModelResponse},
-    CorpusCandidate, CorpusRecord, ResolvedElement, VisionAction, VisionCorpus,
-    VisionPromptContext, VisionProposal,
+    selector_target_exclusion, CorpusCandidate, CorpusRecord, ResolvedElement, VisionAction,
+    VisionCorpus, VisionPromptContext, VisionProposal,
 };
 
 pub(super) enum DecisionOutcome {
@@ -27,17 +27,19 @@ struct Inputs {
     image: Option<Vec<u8>>,
     url: Option<String>,
     candidates: Vec<CorpusCandidate>,
+    exclusions: Vec<Option<&'static str>>,
 }
 
 impl CorpusEvent {
     /// The proxy collector and the local sink can be enabled independently.
     /// Only a sanitized frame may be shared by those two consumers.
-    pub(super) async fn prepare(
+    pub(super) async fn prepare<'a>(
         sink: Option<&VisionCorpus>,
         browser: &dyn IntentBrowser,
         page_id: &PageId,
         proxy_collects: bool,
         context: Option<&VisionPromptContext>,
+        observed: impl Iterator<Item = (&'a str, &'a str, bool)> + Clone,
     ) -> (Self, Option<Vec<u8>>) {
         let context = context.filter(|c| !c.candidates.is_empty());
         let local = sink.zip(context);
@@ -60,6 +62,28 @@ impl CorpusEvent {
                 sink: sink.clone(),
                 image,
                 url: context.url.clone(),
+                // Check both the evidence before truncation and the prompt
+                // itself, which can also contain screen controls.
+                exclusions: context
+                    .candidates
+                    .iter()
+                    .map(|target| {
+                        selector_target_exclusion(&target.role, &target.name, observed.clone())
+                            .or_else(|| {
+                                selector_target_exclusion(
+                                    &target.role,
+                                    &target.name,
+                                    context.candidates.iter().map(|row| {
+                                        (
+                                            row.role.as_str(),
+                                            row.name.as_str(),
+                                            row.ordinal.is_some(),
+                                        )
+                                    }),
+                                )
+                            })
+                    })
+                    .collect(),
                 candidates: context
                     .candidates
                     .iter()
@@ -85,6 +109,7 @@ impl CorpusEvent {
             image,
             url,
             candidates,
+            exclusions,
         }) = self.0
         else {
             return;
@@ -109,6 +134,13 @@ impl CorpusEvent {
             _ => resolved
                 .as_ref()
                 .and_then(|hit| match_resolved(&candidates, hit)),
+        };
+        // Keep the action and outcome for diagnostics. A successful click by
+        // occurrence provides neither a text-only label nor proof of absence.
+        let (stage, target_index) = if let Some(reason) = target_index.and_then(|i| exclusions[i]) {
+            (reason, None)
+        } else {
+            (stage, target_index)
         };
         let mut record = CorpusRecord {
             image_b64: String::new(),

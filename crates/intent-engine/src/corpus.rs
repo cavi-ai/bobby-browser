@@ -294,7 +294,7 @@ impl SelectorScope {
             "success": record.success,
             "journey": "production",
             "step": intent,
-            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionVerifyFailed", "visionRejectionFloor", "visionPointAmbiguous"]),
+            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionVerifyFailed", "visionRejectionFloor", "visionPointAmbiguous", "visionTargetAmbiguous"]),
         });
         if let Some(index) = target {
             value["targetIndex"] = Value::from(index);
@@ -545,6 +545,38 @@ fn has_credential_marker(text: &str) -> bool {
     ["bearer ", "basic ", "sk-", "ghp_", "github_pat_", "akia"]
         .into_iter()
         .any(|marker| lower.contains(marker))
+}
+
+/// The text selector sees only role and name. A browser ordinal can expose
+/// another occurrence even if the observation ends before that control.
+pub fn selector_target_exclusion<'a>(
+    role: &str,
+    name: &str,
+    observed: impl Iterator<Item = (&'a str, &'a str, bool)>,
+) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("visionTargetAmbiguous");
+    }
+    fn same_name(left: &str, right: &str) -> bool {
+        let mut words = right.split_whitespace();
+        left.split_whitespace().all(|word| {
+            words.next().is_some_and(|other| {
+                word.eq_ignore_ascii_case(other)
+                    || (!(word.is_ascii() && other.is_ascii())
+                        && word.to_lowercase() == other.to_lowercase())
+            })
+        }) && words.next().is_none()
+    }
+    let mut seen = false;
+    for (other_role, other_name, numbered) in observed {
+        if role.eq_ignore_ascii_case(other_role) && same_name(name, other_name) {
+            if numbered || seen {
+                return Some("visionTargetAmbiguous");
+            }
+            seen = true;
+        }
+    }
+    None
 }
 
 /// Resolve a pre-action hit only when its role and name identify one prompt row.

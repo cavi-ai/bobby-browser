@@ -6,6 +6,37 @@ If those already finish the task reliably, keep the ordinary workflow.
 If the target is missing from the candidate window, improve retrieval first.
 An index selector can choose only a supplied control.
 
+## Check public navigation before collecting
+
+From the repository root, point `BOBBY_PUBLIC_NAVIGATION` at a private JSON
+array of approved public links. Each entry needs `source`, `purpose`, `label`,
+the exact observed `href`, `method` (`follow` or `navigate`), the final
+`destination` origin and path, and a `title` fragment. Use signed-out pages
+and keep the file outside Git.
+
+~~~sh
+BOBBY_CHECK_SELECTOR_CORPUS=1 cargo test --locked -p runtime-tests \
+  --test selector_live public_navigation -- --ignored --nocapture
+~~~
+
+After destination verification, the check passes only the observed control
+labels, roles, ordinals, task and selection metadata to a local Python process
+in memory. It writes no corpus and makes no model calls. `corpus_quality`
+counts unique, ambiguous and missing targets separately. `vocabulary_ready`
+requires every displayed label and the task to survive the structural
+allowlist. `label_and_vocabulary_ready` also requires a usable index and a
+privacy check. These counts describe the projected observations only.
+Truncated snapshots and omitted options limit coverage. Training still
+requires independent review, site and visit evidence, and a held-out split.
+
+An ordinal or repeated role and name can identify a collision beyond the
+five displayed choices. The collector keeps the diagnostic
+`visionTargetAmbiguous` without a target index. Exclude these decisions
+from both positive and absence examples. A legacy record with neither
+an ordinal nor a wider observation can only be checked within its window.
+The V1 filter also excludes `prompt_conflict` when a label contradicts
+the prompt's exact-name instruction.
+
 ## Capture an isolated run
 
 Use a dedicated test profile and a private directory outside the checkout.

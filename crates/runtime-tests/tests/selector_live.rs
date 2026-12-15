@@ -4,13 +4,20 @@
 //! (final origin and path after redirects) and title (case-insensitive fragment).
 //! Use follow for same-tab controls and navigate for an external href.
 //! Check semantic choices against the same observed page before navigation.
+//! BOBBY_CHECK_SELECTOR_CORPUS=1 also checks label eligibility in memory.
 //! No saved profile, model provider or training capture.
 mod support;
 
 use page_runtime::{ContextGraph, SemanticWindow};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, env, fs, time::Instant};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
+};
 use support::rig::Rig;
 use url::Url;
 
@@ -58,7 +65,7 @@ fn check_choices(
     inventory: &[&Value],
     purpose: &str,
     reviewed: &Value,
-) -> Result<(), &'static str> {
+) -> Result<Value, &'static str> {
     let page = serde_json::from_value(page.clone()).map_err(|_| "invalid page ID")?;
     // MCP compacts large option lists and adds projection metadata. Replay
     // only the observed targets, in tree order, without reconstructing omitted rows.
@@ -70,7 +77,7 @@ fn check_choices(
         *counts
             .entry((
                 target.role.to_ascii_lowercase(),
-                target.accessible_name.trim().to_ascii_lowercase(),
+                normalized_name(&target.accessible_name),
             ))
             .or_insert(0) += 1;
         nodes.push(types::AccessibilityNode {
@@ -86,7 +93,7 @@ fn check_choices(
     for (index, target) in window.targets().iter().enumerate() {
         let key = (
             target.role.to_ascii_lowercase(),
-            target.accessible_name.trim().to_ascii_lowercase(),
+            normalized_name(&target.accessible_name),
         );
         let unique = target.ordinal.is_none() && counts.get(&key) == Some(&1);
         if window.resolve(index) != unique.then_some(target) {
@@ -106,19 +113,30 @@ fn check_choices(
     }
     let refreshed = SemanticWindow::capture(&graph, &page, purpose).ok_or("missing refresh")?;
     graph.forget(&page);
+    let reviewed: types::AccessibilityTarget =
+        serde_json::from_value(reviewed.clone()).map_err(|_| "invalid reviewed target")?;
+    let exclusion = intent_engine::selector_target_exclusion(
+        &reviewed.role,
+        &reviewed.accessible_name,
+        nodes.iter().filter_map(|n| n.target.as_ref()).map(|t| {
+            (
+                t.role.as_str(),
+                t.accessible_name.as_str(),
+                t.ordinal.is_some(),
+            )
+        }),
+    );
     graph.record(&page, nodes);
     if (0..size).any(|i| refreshed.resolve(i).is_some()) {
         return Err("stale answer after page replacement");
     }
-    let reviewed: types::AccessibilityTarget =
-        serde_json::from_value(reviewed.clone()).map_err(|_| "invalid reviewed target")?;
     let current =
         SemanticWindow::capture(&graph, &page, purpose).ok_or("missing current window")?;
-    let status = match current
+    let index = current
         .targets()
         .iter()
-        .position(|target| target == &reviewed)
-    {
+        .position(|target| target == &reviewed);
+    let status = match index {
         Some(i) if current.resolve(i).is_some() => "unique",
         Some(_) => "ambiguous",
         None => "outside",
@@ -131,10 +149,36 @@ fn check_choices(
         "semantic candidates={size} unique={allowed} ambiguous={} reviewed={status}",
         size - allowed
     );
-    Ok(())
+    if !corpus_enabled() {
+        return Ok(Value::Null);
+    }
+    // Keep URLs, form values, frame paths and identifiers out of the check.
+    let candidates: Vec<_> = window
+        .targets()
+        .iter()
+        .map(|target| {
+            json!({
+                "role":target.role, "name":target.accessible_name, "ordinal":target.ordinal
+            })
+        })
+        .collect();
+    Ok(json!({
+        "purpose":purpose, "candidates":candidates, "index":index,
+        "identity":status, "exclusion":exclusion
+    }))
 }
 
-fn ranked_link<'a>(start: &'a Value, case: &Visit) -> Result<(&'a Value, usize), &'static str> {
+fn normalized_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn ranked_link<'a>(
+    start: &'a Value,
+    case: &Visit,
+) -> Result<(&'a Value, usize, Value), &'static str> {
     let evidence = &start["postState"]["observationOutcome"]["evidence"];
     let snapshot = evidence
         .as_array()
@@ -163,13 +207,13 @@ fn ranked_link<'a>(start: &'a Value, case: &Visit) -> Result<(&'a Value, usize),
     if selected["target"]["accessibleName"] != case.label || selected["url"] != case.href {
         return Err("first-ranked link did not match the reviewed label and URL");
     }
-    check_choices(
+    let quality = check_choices(
         &start["pageId"],
         &observed,
         &case.purpose,
         &selected["target"],
     )?;
-    Ok((selected, inventory.len()))
+    Ok((selected, inventory.len(), quality))
 }
 
 // Snapshot URLs are absolute. The DOM resolver checks the literal attribute,
@@ -211,7 +255,7 @@ async fn follow_hints(
     Ok(hints)
 }
 
-async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<usize, &'static str> {
+async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Value), &'static str> {
     if start["status"] != "completed"
         || start["page"]["url"] != case.source
         || start["postStateStatus"]["status"] != "available"
@@ -219,7 +263,7 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<usize, &'sta
     {
         return Err("unexpected source page or missing post-state");
     }
-    let (selected, count) = ranked_link(start, case)?;
+    let (selected, count, quality) = ranked_link(start, case)?;
     let handle = &start["workflowHandle"];
     let outcome = match case.method {
         Method::Follow => {
@@ -281,7 +325,26 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<usize, &'sta
     {
         return Err("destination origin, path or title mismatch");
     }
-    Ok(count)
+    Ok((count, quality))
+}
+
+fn corpus_enabled() -> bool {
+    env::var("BOBBY_CHECK_SELECTOR_CORPUS").as_deref() == Ok("1")
+}
+
+fn check_corpus(verified: &[Value]) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/vision-mlx/training/test_live_selector.py");
+    let mut child = Command::new("python3")
+        .args(["-I", "-B", "-S"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start offline corpus checks");
+    let sent = serde_json::to_writer(child.stdin.take().unwrap(), verified);
+    let status = child.wait().expect("wait for corpus checks");
+    sent.expect("send observed windows");
+    assert!(status.success(), "live corpus checks failed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -290,6 +353,7 @@ async fn public_navigation() {
     let path = env::var_os("BOBBY_PUBLIC_NAVIGATION").expect("public navigation file");
     let cases: Vec<Visit> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!cases.is_empty());
+    let mut verified = Vec::new();
     for (index, case) in cases.iter().enumerate() {
         assert!(
             !case.purpose.trim().is_empty()
@@ -329,11 +393,16 @@ async fn public_navigation() {
                 .await;
             assert_eq!(closed["closed"], true);
         }
-        let count = result.unwrap_or_else(|reason| panic!("visit {}: {reason}", index + 1));
+        let (count, quality) =
+            result.unwrap_or_else(|reason| panic!("visit {}: {reason}", index + 1));
+        verified.push(quality);
         println!(
             "verified visit={} links={count} truncated={truncated} load_ms={loaded} total_ms={}",
             index + 1,
             started.elapsed().as_millis()
         );
+    }
+    if corpus_enabled() {
+        check_corpus(&verified);
     }
 }
