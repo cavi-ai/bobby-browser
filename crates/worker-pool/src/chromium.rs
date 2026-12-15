@@ -358,8 +358,11 @@ enum SiteTab {
     /// The window asks for a password.
     Locked,
     None,
-    One(TargetId),
-    /// Several open sites, or a site open in several tabs.
+    Named {
+        site: String,
+        tabs: Vec<TargetId>,
+    },
+    /// Several open sites.
     Several,
 }
 
@@ -1430,22 +1433,32 @@ impl ChromiumWorker {
         if !crate::extension_windows::is_extension_url(url) {
             return Ok(());
         }
-        if !self
+        let Some(windows) = self
             .driven_extension_windows()
-            .is_some_and(|windows| windows.allows(url))
-        {
+            .filter(|windows| windows.allows(url))
+        else {
             return Err(driver_error(
                 ErrorCode::PolicyDenied,
                 "this extension is outside the session's approved extension window policy",
             ));
-        }
+        };
         let Some(opener) = page.opener_id().as_ref() else {
-            return match self
-                .driven_extension_windows()
-                .and_then(|windows| windows.hidden_from(page.target_id(), &self.session_id))
-            {
-                None => Ok(()),
-                Some(hidden) => Err(hidden.error()),
+            use crate::extension_windows::Hidden;
+            let bound = windows
+                .bound_tab(page.target_id(), &self.session_id)
+                .map_err(Hidden::error)?;
+            return match self.site_tab_named_by(page).await? {
+                SiteTab::Named { site, tabs }
+                    if site == bound.site
+                        && tabs.contains(&bound.target)
+                        && self.owns_live_page(&bound.target).await =>
+                {
+                    Ok(())
+                }
+                SiteTab::Named { .. } => Err(Hidden::ChangedSite.error()),
+                SiteTab::Locked => Err(Hidden::Locked.error()),
+                SiteTab::None => Err(Hidden::NamesNoSite.error()),
+                SiteTab::Several => Err(Hidden::Ambiguous.error()),
             };
         };
         if self.owns_live_page(opener).await {
@@ -1485,7 +1498,8 @@ impl ChromiumWorker {
         loop {
             if !matches!(windows.window(target), Some(Window::Opened { .. })) {
                 return windows
-                    .bind(target, &self.session_id)
+                    .bound_tab(target, &self.session_id)
+                    .map(|_| ())
                     .map_err(Hidden::error);
             }
             let hidden = match self.site_tab_named_by(window).await? {
@@ -1494,16 +1508,24 @@ impl ChromiumWorker {
                     windows.ambiguous(target);
                     return Err(Hidden::Ambiguous.error());
                 }
-                SiteTab::One(tab) if !self.owns_live_page(&tab).await => {
-                    return Err(Hidden::NotThisSession.error());
-                }
-                // The text must read the same twice before the window is bound.
-                SiteTab::One(tab) if confirming.as_ref() == Some(&tab) => {
-                    return windows
-                        .bind(target, &self.session_id)
-                        .map_err(Hidden::error);
-                }
-                SiteTab::One(tab) => {
+                SiteTab::Named { site, tabs } => {
+                    let [named] = tabs.as_slice() else {
+                        windows.ambiguous(target);
+                        return Err(Hidden::Ambiguous.error());
+                    };
+                    if !self.owns_live_page(named).await {
+                        return Err(Hidden::NotThisSession.error());
+                    }
+                    let tab = crate::extension_windows::NamedTab {
+                        target: named.clone(),
+                        site,
+                    };
+                    // The text must read the same twice before the window is bound.
+                    if confirming.as_ref() == Some(&tab) {
+                        return windows
+                            .bind(target, &self.session_id, tab)
+                            .map_err(Hidden::error);
+                    }
                     confirming = Some(tab);
                     tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
                     continue;
@@ -1518,7 +1540,7 @@ impl ChromiumWorker {
         }
     }
 
-    /// The one open tab whose site `window`'s visible text names.
+    /// The open tabs on the single site `window`'s visible text names.
     async fn site_tab_named_by(&self, window: &Page) -> Result<SiteTab, CommandError> {
         #[derive(serde::Deserialize)]
         struct Read {
@@ -1564,12 +1586,12 @@ impl ChromiumWorker {
                 SiteTab::Several
             });
         }
-        let site = named.into_iter().next().expect("one named site");
-        let mut on_site = tabs.iter().filter(|(_, tab_site)| tab_site == site);
-        Ok(match (on_site.next(), on_site.next()) {
-            (Some((tab, _)), None) => SiteTab::One(tab.clone()),
-            _ => SiteTab::Several,
-        })
+        let site = named.into_iter().next().expect("one named site").to_owned();
+        let tabs = tabs
+            .into_iter()
+            .filter_map(|(tab, tab_site)| (tab_site == site).then_some(tab))
+            .collect();
+        Ok(SiteTab::Named { site, tabs })
     }
 
     async fn ensure_extension_window_access(&self, page: &Page) -> Result<(), CommandError> {

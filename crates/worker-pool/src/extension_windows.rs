@@ -56,11 +56,16 @@ pub(crate) enum Window {
     Preexisting,
     /// Opened while watched, not bound yet.
     Opened { at: Instant },
-    /// Bound to the session owning the one tab on the site it named. Kept
-    /// until the window closes.
-    Bound { session: SessionId },
+    /// Bound to the session and the exact tab and site it named.
+    Bound { session: SessionId, tab: NamedTab },
     /// Named a site open in several tabs, or several open sites.
     Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedTab {
+    pub(crate) target: TargetId,
+    pub(crate) site: String,
 }
 
 /// Why an openerless window stays hidden from a session.
@@ -72,6 +77,7 @@ pub(crate) enum Hidden {
     NotThisSession,
     Ambiguous,
     OtherSession,
+    ChangedSite,
 }
 
 impl Hidden {
@@ -93,6 +99,7 @@ impl Hidden {
                 "the extension window names a site open in several tabs, or several open sites, so it stays hidden"
             }
             Self::OtherSession => "the extension window belongs to another session",
+            Self::ChangedSite => "the extension window no longer names the tab and site it was bound to",
         };
         CommandError {
             code: ErrorCode::PolicyDenied,
@@ -162,7 +169,12 @@ impl ExtensionWindows {
     }
 
     /// Binds an opened window to `session`; a window is bound once.
-    pub(crate) fn bind(&self, target: &TargetId, session: &SessionId) -> Result<(), Hidden> {
+    pub(crate) fn bind(
+        &self,
+        target: &TargetId,
+        session: &SessionId,
+        tab: NamedTab,
+    ) -> Result<(), Hidden> {
         let mut windows = self.windows();
         match windows.get(target) {
             Some(Window::Opened { .. }) => {
@@ -170,11 +182,21 @@ impl ExtensionWindows {
                     target.clone(),
                     Window::Bound {
                         session: session.clone(),
+                        tab,
                     },
                 );
                 Ok(())
             }
-            Some(Window::Bound { session: owner }) if owner == session => Ok(()),
+            Some(Window::Bound {
+                session: owner,
+                tab: original,
+            }) if owner == session => {
+                if original == &tab {
+                    Ok(())
+                } else {
+                    Err(Hidden::ChangedSite)
+                }
+            }
             Some(Window::Bound { .. }) => Err(Hidden::OtherSession),
             Some(Window::Ambiguous) => Err(Hidden::Ambiguous),
             Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach),
@@ -187,14 +209,21 @@ impl ExtensionWindows {
         }
     }
 
-    /// Why `target` is hidden from `session`, or `None` when it is bound to it.
-    pub(crate) fn hidden_from(&self, target: &TargetId, session: &SessionId) -> Option<Hidden> {
+    /// The tab a bound window must continue to name before it can be driven.
+    pub(crate) fn bound_tab(
+        &self,
+        target: &TargetId,
+        session: &SessionId,
+    ) -> Result<NamedTab, Hidden> {
         match self.window(target) {
-            Some(Window::Bound { session: owner }) if &owner == session => None,
-            Some(Window::Bound { .. }) => Some(Hidden::OtherSession),
-            Some(Window::Opened { .. }) => Some(Hidden::NamesNoSite),
-            Some(Window::Ambiguous) => Some(Hidden::Ambiguous),
-            Some(Window::Preexisting) | None => Some(Hidden::OpenedBeforeAttach),
+            Some(Window::Bound {
+                session: owner,
+                tab,
+            }) if &owner == session => Ok(tab),
+            Some(Window::Bound { .. }) => Err(Hidden::OtherSession),
+            Some(Window::Opened { .. }) => Err(Hidden::NamesNoSite),
+            Some(Window::Ambiguous) => Err(Hidden::Ambiguous),
+            Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach),
         }
     }
 }
@@ -202,6 +231,29 @@ impl ExtensionWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_window_keeps_its_original_tab_and_site() {
+        let windows = ExtensionWindows::new(Vec::new());
+        let target = TargetId::new("approval");
+        let session = SessionId::new();
+        let request = NamedTab {
+            target: TargetId::new("first"),
+            site: "first.example".into(),
+        };
+        windows.opened(&target);
+        windows.bind(&target, &session, request.clone()).unwrap();
+
+        let changed = NamedTab {
+            site: "second.example".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            windows.bind(&target, &session, changed),
+            Err(Hidden::ChangedSite)
+        );
+        assert_eq!(windows.bound_tab(&target, &session), Ok(request));
+    }
 
     #[test]
     fn a_site_is_named_only_as_a_whole_host() {
