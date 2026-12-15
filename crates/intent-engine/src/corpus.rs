@@ -213,64 +213,91 @@ fn known<'a>(value: &str, vocabulary: &[&'a str]) -> &'a str {
         .unwrap_or("[redacted]")
 }
 
-// Match entire phrases. Never echo an untrusted suffix or let a sequence of
-// individually permitted words reconstruct arbitrary page text.
-const LABELS: &[&str] = &[
-    "Continue",
-    "Cancel",
-    "Save",
-    "Next",
-    "Back",
-    "Submit",
-    "Close",
-    "Open",
-    "Search",
-    "Settings",
-    "Account",
-    "Profile",
-    "Home",
-    "Menu",
-    "Help",
-    "Done",
-    "Email",
-    "Name",
-    "First name",
-    "Last name",
-    "Address",
-    "City",
-    "Country",
-    "Sign in",
-    "Sign out",
-    "Create account",
-    "Add to cart",
-    "Checkout",
-    "Apply",
-    "Click Continue",
-    "Continue to checkout",
-    "Proceed to checkout",
-    "Open settings",
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectorLabels {
+    common: Vec<String>,
+    link: Vec<String>,
+    button: Vec<String>,
+    purpose: Vec<String>,
+}
+
+impl SelectorLabels {
+    fn load() -> Self {
+        let labels: Self = serde_json::from_str(include_str!(
+            "../../../scripts/vision-mlx/selector_labels.json"
+        ))
+        .expect("invalid embedded selector vocabulary");
+        let mut seen = std::collections::HashSet::new();
+        for label in labels
+            .common
+            .iter()
+            .chain(&labels.link)
+            .chain(&labels.button)
+            .chain(&labels.purpose)
+        {
+            assert!(
+                !label.is_empty()
+                    && label.len() <= 64
+                    && label.trim() == label
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'&'))
+                    && seen.insert(label.to_ascii_lowercase()),
+                "invalid or repeated selector phrase"
+            );
+        }
+        labels
+    }
+}
+
+const SELECTOR_ROLES: &[&str] = &[
+    "button",
+    "link",
+    "textbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "option",
+    "tab",
+    "menuitem",
+    "searchbox",
+    "switch",
+    "spinbutton",
 ];
+
+/// Canonical label written to structural captures. A missing role denotes a
+/// task description. New navigation phrases are limited to their declared use.
+/// Match whole phrases only. Never echo a suffix or assemble arbitrary text.
+pub fn selector_label(value: &str, role: Option<&str>) -> &'static str {
+    static LABELS: std::sync::OnceLock<SelectorLabels> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(SelectorLabels::load);
+    let scoped = match role {
+        None => labels.purpose.as_slice(),
+        Some("link") => labels.link.as_slice(),
+        Some("button") => labels.button.as_slice(),
+        Some(role) if SELECTOR_ROLES.contains(&role) => &[],
+        Some(_) => return "[redacted]",
+    };
+    let phrase = value.trim();
+    labels
+        .common
+        .iter()
+        .chain(scoped)
+        .find(|label| label.eq_ignore_ascii_case(phrase))
+        .map(String::as_str)
+        .unwrap_or("[redacted]")
+}
 
 impl SelectorScope {
     fn project(&self, record: &CorpusRecord) -> Value {
-        let roles = [
-            "button",
-            "link",
-            "textbox",
-            "combobox",
-            "checkbox",
-            "radio",
-            "option",
-            "tab",
-            "menuitem",
-            "searchbox",
-            "switch",
-            "spinbutton",
-        ];
         let candidates: Vec<_> = record
             .context_candidates
             .iter()
-            .map(|c| json!({"role": known(&c.role, &roles), "name": known(&c.name, LABELS)}))
+            .map(|c| {
+                let role = known(&c.role, SELECTOR_ROLES);
+                json!({"role":role, "name":selector_label(&c.name, Some(role))})
+            })
             .collect();
         let intent = if types::candidate_action_kinds_for_intent(&record.intent_kind).is_some() {
             &record.intent_kind
@@ -283,7 +310,7 @@ impl SelectorScope {
             "privacyVersion": 1,
             "runId": self.run,
             "timestamp": types::WireTimestamp::now().rfc3339_millis(),
-            "purpose": known(&record.purpose, LABELS),
+            "purpose": selector_label(&record.purpose, None),
             "intentKind": intent,
             "stuck": known(&record.stuck, &["targetMissing", "targetAmbiguous", "obstructionSuspected", "verifyNoDomSignal", "challengePresent"]),
             "contextCandidates": candidates,
@@ -294,7 +321,7 @@ impl SelectorScope {
             "success": record.success,
             "journey": "production",
             "step": intent,
-            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionVerifyFailed", "visionRejectionFloor", "visionPointAmbiguous"]),
+            "outcomeStage": known(&record.outcome_stage, &["visionFallback", "visionActFailed", "visionVerifyFailed", "visionRejectionFloor", "visionPointAmbiguous", "visionTargetAmbiguous"]),
         });
         if let Some(index) = target {
             value["targetIndex"] = Value::from(index);
@@ -547,6 +574,38 @@ fn has_credential_marker(text: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// The text selector sees only role and name. A browser ordinal can expose
+/// another occurrence even if the observation ends before that control.
+pub fn selector_target_exclusion<'a>(
+    role: &str,
+    name: &str,
+    observed: impl Iterator<Item = (&'a str, &'a str, bool)>,
+) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("visionTargetAmbiguous");
+    }
+    fn same_name(left: &str, right: &str) -> bool {
+        let mut words = right.split_whitespace();
+        left.split_whitespace().all(|word| {
+            words.next().is_some_and(|other| {
+                word.eq_ignore_ascii_case(other)
+                    || (!(word.is_ascii() && other.is_ascii())
+                        && word.to_lowercase() == other.to_lowercase())
+            })
+        }) && words.next().is_none()
+    }
+    let mut seen = false;
+    for (other_role, other_name, numbered) in observed {
+        if role.eq_ignore_ascii_case(other_role) && same_name(name, other_name) {
+            if numbered || seen {
+                return Some("visionTargetAmbiguous");
+            }
+            seen = true;
+        }
+    }
+    None
+}
+
 /// Resolve a pre-action hit only when its role and name identify one prompt row.
 /// Repeated names remain unknown, including case-only variants.
 pub fn match_resolved(
@@ -710,6 +769,32 @@ mod tests {
         assert!(!health.torn_tail);
         assert_eq!(health.corrupt_line, None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn selector_vocabulary_preserves_phrase_scope() {
+        let labels = SelectorLabels::load();
+        for phrase in &labels.common {
+            assert_eq!(selector_label(phrase, Some("listbox")), "[redacted]");
+            assert_eq!(selector_label(phrase, Some("option")), phrase);
+        }
+        for (scope, phrases) in [
+            (Some("link"), labels.link),
+            (Some("button"), labels.button),
+            (None, labels.purpose),
+        ] {
+            assert!(!phrases.is_empty());
+            for phrase in phrases {
+                for role in [Some("link"), Some("button"), Some("textbox"), None] {
+                    let expected = if role == scope {
+                        phrase.as_str()
+                    } else {
+                        "[redacted]"
+                    };
+                    assert_eq!(selector_label(&phrase.to_ascii_lowercase(), role), expected);
+                }
+            }
+        }
     }
 
     #[test]

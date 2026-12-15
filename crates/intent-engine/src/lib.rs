@@ -14,11 +14,13 @@ mod vision;
 pub use compiler::{compile_intent, CompileError, ExtractFieldPlan, IntentPlan};
 pub use corpus::{
     sanitize_corpus_action, sanitize_corpus_label, sanitize_corpus_model, sanitize_corpus_url,
-    CorpusCandidate, CorpusHealth, CorpusRecord, ResolvedElement, VisionCorpus,
+    selector_label, selector_target_exclusion, CorpusCandidate, CorpusHealth, CorpusRecord,
+    ResolvedElement, VisionCorpus,
 };
 pub use engine::{
-    near_miss_order, submit_settlement, vision_gate_closed, IntentBrowser, IntentEngine,
-    IntentOutcome, VisionContext, VISION_CAPABILITY_GATE_MESSAGE, VISION_SESSION_GATE_MESSAGE,
+    follow_order, near_miss_order, submit_settlement, vision_gate_closed, IntentBrowser,
+    IntentEngine, IntentOutcome, VisionContext, VISION_CAPABILITY_GATE_MESSAGE,
+    VISION_SESSION_GATE_MESSAGE,
 };
 pub use http_vision::{
     HttpVisionAssist, StructuredExtractRequest, StructuredExtractor, VISION_TEXT_TIER_HEADER,
