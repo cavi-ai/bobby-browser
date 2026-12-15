@@ -8,7 +8,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from corpus import corpus_privacy_errors, label_exclusion, supervised_examples
+from corpus import ACTIONABLE_ROLES, corpus_privacy_errors, label_exclusion, supervised_examples
 from corpus_summary import classify
 from mlx_finetune import build_v1_completion
 from review_corpus import approved_label
@@ -53,7 +53,10 @@ def check_visit(visit, source):
         assert visit["exclusion"] is None
     reason = label_exclusion(row)
     if not all(recognized):
-        assert reason in ("redacted_control", "redacted_purpose")
+        if reason == "invalid_control":
+            assert any(c["role"] not in ACTIONABLE_ROLES for c in controls)
+        else:
+            assert reason in ("redacted_control", "redacted_purpose")
     elif identity == "ambiguous":
         assert reason == "ambiguous" and "ambiguous" in classify(row)[2]
     counts[identity] += 1

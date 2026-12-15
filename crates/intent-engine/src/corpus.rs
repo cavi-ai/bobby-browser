@@ -251,6 +251,21 @@ impl SelectorLabels {
     }
 }
 
+const SELECTOR_ROLES: &[&str] = &[
+    "button",
+    "link",
+    "textbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "option",
+    "tab",
+    "menuitem",
+    "searchbox",
+    "switch",
+    "spinbutton",
+];
+
 /// Canonical label written to structural captures. A missing role denotes a
 /// task description. New navigation phrases are limited to their declared use.
 /// Match whole phrases only. Never echo a suffix or assemble arbitrary text.
@@ -261,7 +276,8 @@ pub fn selector_label(value: &str, role: Option<&str>) -> &'static str {
         None => labels.purpose.as_slice(),
         Some("link") => labels.link.as_slice(),
         Some("button") => labels.button.as_slice(),
-        _ => &[],
+        Some(role) if SELECTOR_ROLES.contains(&role) => &[],
+        Some(_) => return "[redacted]",
     };
     let phrase = value.trim();
     labels
@@ -275,25 +291,11 @@ pub fn selector_label(value: &str, role: Option<&str>) -> &'static str {
 
 impl SelectorScope {
     fn project(&self, record: &CorpusRecord) -> Value {
-        let roles = [
-            "button",
-            "link",
-            "textbox",
-            "combobox",
-            "checkbox",
-            "radio",
-            "option",
-            "tab",
-            "menuitem",
-            "searchbox",
-            "switch",
-            "spinbutton",
-        ];
         let candidates: Vec<_> = record
             .context_candidates
             .iter()
             .map(|c| {
-                let role = known(&c.role, &roles);
+                let role = known(&c.role, SELECTOR_ROLES);
                 json!({"role":role, "name":selector_label(&c.name, Some(role))})
             })
             .collect();
@@ -772,6 +774,10 @@ mod tests {
     #[test]
     fn selector_vocabulary_preserves_phrase_scope() {
         let labels = SelectorLabels::load();
+        for phrase in &labels.common {
+            assert_eq!(selector_label(phrase, Some("listbox")), "[redacted]");
+            assert_eq!(selector_label(phrase, Some("option")), phrase);
+        }
         for (scope, phrases) in [
             (Some("link"), labels.link),
             (Some("button"), labels.button),
