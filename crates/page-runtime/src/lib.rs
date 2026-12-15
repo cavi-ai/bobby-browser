@@ -23,6 +23,8 @@ pub mod perception;
 pub use adaptive::{
     save_file_as, AdaptiveExecution, AdaptivePageEngine, NodeSelection, SessionGate, VisionGate,
 };
+#[cfg(feature = "test-support")]
+pub use context::SemanticWindow;
 pub use context::{ContextGraph, CONTEXT_CONFIDENCE_FLOOR};
 pub use executor::ExecutorError;
 pub use intent_engine::VisionAssist;
@@ -207,8 +209,12 @@ impl PageRuntime {
         description: &str,
         assist: &dyn VisionAssist,
     ) -> Option<types::ContextAnswer> {
-        let (generation, window) = self.context.semantic_window(page, description)?;
+        let window = context::SemanticWindow::capture(&self.context, page, description)?;
+        if !window.can_propose() {
+            return None;
+        }
         let candidates = window
+            .targets()
             .iter()
             .map(|target| intent_engine::VisionPromptCandidate {
                 role: target.role.clone(),
@@ -216,7 +222,7 @@ impl PageRuntime {
                 ordinal: None,
             })
             .collect::<Vec<_>>();
-        if assist.needs_image("locate", &candidates).await {
+        if assist.needs_image("locate", &candidates).await || !window.can_propose() {
             return None;
         }
         let proposal = assist
@@ -242,12 +248,12 @@ impl PageRuntime {
         if proposal.confidence < CONTEXT_CONFIDENCE_FLOOR {
             return None;
         }
-        let target = window.into_iter().nth(index as usize)?;
-        // The page may have changed while the provider answered.
-        (self.context.generation(page) == Some(generation)).then_some(types::ContextAnswer {
-            target,
+        Some(types::ContextAnswer {
+            target: window.resolve(index as usize)?.clone(),
             confidence: proposal.confidence,
-            observed_at: types::ContextObservedAt::Generation { generation },
+            observed_at: types::ContextObservedAt::Generation {
+                generation: window.generation,
+            },
             source: Some(types::ContextAnswerSource::Semantic),
         })
     }
