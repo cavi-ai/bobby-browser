@@ -135,6 +135,43 @@ pub(crate) fn repair_for_rpc_code(code: i64) -> Value {
 const INTERNAL_ACTION: &str =
     "Nothing caller-side to fix; treat as non-retryable and escalate if it recurs.";
 
+// Duplicate link labels can belong to separate focusable controls, even
+// when one contains the other. Never pick a candidate or echo a page URL.
+fn repeated_link_matches(item: &Value) -> bool {
+    let record = &item["record"];
+    if item["kind"] != "intentExecution"
+        || record["verification"] != "targetAmbiguous"
+        || !matches!(record["intentKind"].as_str(), Some("locate" | "follow"))
+    {
+        return false;
+    }
+    let Some(rows) = record["candidates"].as_array() else {
+        return false;
+    };
+    rows.len() >= 2
+        && rows[0]["name"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && rows
+            .iter()
+            .all(|row| row["role"] == "link" && row["name"] == rows[0]["name"])
+}
+
+pub(crate) fn repair_for_outcome(outcome: &Value) -> Option<Value> {
+    let error = outcome.get("error")?;
+    let code = error.get("code")?.as_str()?;
+    if code == "targetAmbiguous"
+        && outcome["evidence"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(repeated_link_matches))
+    {
+        return Some(repair(
+            "Keep role, accessibleName and framePath. For a known Chromium destination, copy the snapshot's public HTTP(S) URL into hints.attributes.href without ordinal or allowBestMatch. Exclude credentials and private tokens. Use an ordinal only for a known occurrence on an unchanged page.",
+        ));
+    }
+    repair_for_failure(code, error.get("retryable").and_then(Value::as_bool))
+}
+
 /// [`repair_for_code`], except a failure marked non-retryable is never told to
 /// retry the same call.
 pub(crate) fn repair_for_failure(code: &str, retryable: Option<bool>) -> Option<Value> {
