@@ -34,6 +34,37 @@ pub trait SessionSettings: Send + Sync {
     fn humanization_enabled(&self) -> bool {
         false
     }
+
+    /// Toggle driving the windows of the extensions the operator listed for
+    /// this browser. Engines without such windows accept and ignore it.
+    async fn set_extension_windows_enabled(&self, _enabled: bool) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// A page command of this session started. A window an extension opens
+    /// meanwhile belongs to this session only if no other session acts.
+    fn begin_page_activity(&self) {}
+
+    /// The command `begin_page_activity` marked finished.
+    fn end_page_activity(&self) {}
+}
+
+/// Marks a page command's activity for as long as it lives.
+pub struct PageActivity {
+    worker: std::sync::Arc<dyn crate::BrowserWorker>,
+}
+
+impl PageActivity {
+    pub fn begin(worker: std::sync::Arc<dyn crate::BrowserWorker>) -> Self {
+        session_settings_or_default(worker.session_settings()).begin_page_activity();
+        Self { worker }
+    }
+}
+
+impl Drop for PageActivity {
+    fn drop(&mut self) {
+        session_settings_or_default(self.worker.session_settings()).end_page_activity();
+    }
 }
 
 #[async_trait]

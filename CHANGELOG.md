@@ -19,6 +19,7 @@
 - `download_url` advertises the downloads root that `saveAs` resolves against in its `saveAs` description.
 - Chromium `upload_files` on a button that opens the file chooser, with no file input in the page, sets the files on the input the chooser opens.
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
+- A listed Chromium profile's `extensionWindows` and the session's `executionPolicy.extensionWindows` let a session read and press the approval window an extension opens on its own action, with field values withheld.
 
 ### Fixed
 

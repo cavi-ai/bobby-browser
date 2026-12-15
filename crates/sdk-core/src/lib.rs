@@ -956,6 +956,7 @@ impl RuntimeService {
             fingerprint: policy.fingerprint,
             humanize: policy.humanize,
             collect_training_data: self.collect_training_data,
+            extension_windows: policy.extension_windows,
             vision_node,
         };
         enum PageLifecycleSync {

@@ -3478,6 +3478,20 @@ mod tests {
     }
 
     #[test]
+    fn every_password_manager_prompt_is_refused_as_an_extension_window() {
+        for frame in super::PASSWORD_MANAGER_PROMPT_FRAMES {
+            let id = frame
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.split('/').next())
+                .expect("a password manager prompt is an extension page");
+            assert!(
+                config::PASSWORD_MANAGER_EXTENSION_IDS.contains(&id),
+                "{id} may be listed in extensionWindows"
+            );
+        }
+    }
+
+    #[test]
     fn frame_points_apply_scale_rotation_and_nested_origins() {
         let scaled = super::frame_point(
             chromiumoxide::layout::Point { x: 40., y: 20. },

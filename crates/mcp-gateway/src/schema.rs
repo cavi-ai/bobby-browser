@@ -588,6 +588,7 @@ pub(crate) fn session_create_schema() -> (Value, Vec<&'static str>) {
                     "fingerprint":{"type":"boolean"},
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
+                    "extensionWindows":{"type":"boolean"},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),
@@ -701,6 +702,7 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
                     "fingerprint":{"type":"boolean"},
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
+                    "extensionWindows":{"type":"boolean"},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),
@@ -2944,6 +2946,7 @@ fn session_state() -> Value {
                     "fingerprint":{"type":"boolean"},
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
+                    "extensionWindows":{"type":"boolean"},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),
