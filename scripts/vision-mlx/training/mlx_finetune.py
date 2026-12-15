@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+from adapter_artifacts import PromotionError, adapter_digest, stage_selector_adapter
 from corpus import (
     corpus_privacy_errors, label_exclusion, model_response, normalize_corpus_example,
     selected_index, supervised_examples,
@@ -411,6 +412,21 @@ def run_mlx_finetune(config: MLXFineTuneConfig, *, preflight_sha256=None) -> dic
 
 
 def _fit(config: MLXFineTuneConfig, inputs: TrainingInputs):
+    output = Path(config.output_dir) / f"mlx-lora-bobby-{config.schema}"
+    if config.schema == "v1":
+        if config.snapshot and output.resolve().is_relative_to(config.snapshot.resolve()):
+            raise PromotionError("choose an --output directory outside the model snapshot")
+        with stage_selector_adapter(output) as work:
+            metadata = _train(config, inputs, work)
+        print(f"Adapter SHA-256: {adapter_digest(output)}")
+    else:
+        metadata = _train(config, inputs, output)
+    print(f"Adapter saved: {output / 'adapters.safetensors'}")
+    print(f"Metadata saved: {output / 'metadata.json'}")
+    return metadata
+
+
+def _train(config: MLXFineTuneConfig, inputs: TrainingInputs, output_path: Path):
     import mlx.optimizers as optim
     from mlx_lm.tuner import TrainingArgs, train
     from mlx_lm.tuner.utils import linear_to_lora_layers
@@ -437,7 +453,6 @@ def _fit(config: MLXFineTuneConfig, inputs: TrainingInputs):
     }
     linear_to_lora_layers(model, config.num_layers, lora_config)
 
-    output_path = Path(config.output_dir) / f"mlx-lora-bobby-{config.schema}"
     output_path.mkdir(parents=True, exist_ok=True)
     adapter_file = str(output_path / "adapters.safetensors")
     args = TrainingArgs(
@@ -481,8 +496,6 @@ def _fit(config: MLXFineTuneConfig, inputs: TrainingInputs):
         },
     }
     (output_path / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
-    print(f"\nAdapter saved: {adapter_file}")
-    print(f"Metadata saved: {output_path / 'metadata.json'}")
     return metadata
 
 
@@ -546,7 +559,7 @@ def main():
         parser.exit(2, f"{error}\n")
     try:
         _fit(config, inputs)
-    except SelectorTokenError as error:
+    except (SelectorTokenError, PromotionError) as error:
         parser.exit(2, f"{error}\n")
 
 

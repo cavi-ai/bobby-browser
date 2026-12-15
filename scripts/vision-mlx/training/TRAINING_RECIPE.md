@@ -72,7 +72,20 @@ training preflight with the local snapshot. Expect one target and one absence
 in training and one target in validation. The fixture decodes the actual MLX
 batches and checks every answer against the reviewed decisions. It rejects a
 one-iteration budget, a changed budget under the same digest and a 32-token
-limit. The test discards the files without fitting or activating an adapter.
+limit. By default the test discards the files without fitting an adapter.
+
+For an approved local fit, run the fixture with the extra flag below. It
+uses two training steps and makes ten offline calls, scoring the same five
+held-out decisions with the base model and the reloaded adapter. It verifies
+that the weights changed, checks the artifact digests, and removes the
+disposable adapter. No serving model changes. This small run checks the
+training and reload path. It cannot establish a quality gain.
+
+```sh
+HF_HUB_OFFLINE=1 BOBBY_SELECTOR_FIT=1 \
+  BOBBY_SELECTOR_PYTHON="$PYTHON" BOBBY_SELECTOR_MODEL="$SNAPSHOT" \
+  cargo test --locked -p runtime-tests --test selector_capture verified_selector_capture -- --ignored --nocapture
+```
 
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
@@ -200,8 +213,13 @@ Proceed only if the runtime still needs assistance and the approved compute
 budget permits training. Passing the reviewed digest makes training reject
 changes before loading MLX or writing an adapter. Omitting it keeps the input
 checks but skips comparison with the earlier run. Site training records the
-computed digest in `metadata.json`. Store the adapter digest separately for
-the comparison.
+computed digest in `metadata.json`.
+
+Choose a fresh output directory outside the snapshot for each V1 run.
+Training refuses an existing `mlx-lora-bobby-v1` destination. It keeps
+checkpoints in a private staging directory and moves the final weights,
+adapter configuration and metadata into place together after the snapshot
+check.
 
 ```sh
 python training/mlx_finetune.py --schema v1 --model "$MODEL" --snapshot "$SNAPSHOT" \
@@ -209,10 +227,10 @@ python training/mlx_finetune.py --schema v1 --model "$MODEL" --snapshot "$SNAPSH
   --input "$PRIVATE/layout/oos_train.jsonl" --output "$PRIVATE/models" \
   --batch-size 1 --iters "$ITERS" --preflight-sha256 "$PREFLIGHT_SHA"
 ADAPTER="$PRIVATE/models/mlx-lora-bobby-v1"
-python -c 'import sys; sys.path.insert(0,"training"); from model_promotion import adapter_digest; print(adapter_digest(sys.argv[1]))' "$ADAPTER"
 ```
 
-Use the stored digest for `ADAPTER_SHA`.
+Set `ADAPTER_SHA` to the trainer's printed adapter SHA-256. This digest
+covers the saved files. Keep it separate from the input `PREFLIGHT_SHA`.
 
 ```sh
 python training/site_shadow.py --model "$MODEL" --snapshot "$SNAPSHOT" \

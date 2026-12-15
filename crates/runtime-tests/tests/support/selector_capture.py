@@ -3,11 +3,14 @@
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from subprocess import PIPE, run
 
+from adapter_artifacts import adapter_digest, sha256_file
 from corpus_split import layout
 from mlx_finetune import MLXFineTuneConfig, check_training_inputs, read_scope, site_datasets
+from selector_metrics import validate_metrics
 from site_shadow import score_indices, trained_layouts
 
 
@@ -23,14 +26,18 @@ def check_pair(pair):
     assert target["target_index"] > 0, "fixture no longer challenges first-candidate selection"
 
 
-def check_preflight(config, sha):
-    # Run the public command without site packages, even in an MLX environment.
-    args = [
+def training_args(config, output):
+    return [
         "mlx_finetune.py", "--schema", "v1",
         "--profile-id", config.profile_id, "--site-id", config.site_id,
         "--snapshot", config.snapshot, "--input", config.input_path,
-        "--output", config.output_dir, "--batch-size", "1",
+        "--output", output, "--batch-size", str(config.batch_size),
     ]
+
+
+def check_preflight(config, sha):
+    # Run the public command without site packages, even in an MLX environment.
+    args = training_args(config, config.output_dir)
     command = [sys.executable, "-S", *args]
     result = run([*command, "--preflight", "--iters", str(config.iters)],
                  check=True, stdout=PIPE, text=True)
@@ -76,6 +83,62 @@ def check_batches(config, inputs):
         assert sorted(answers) == sorted(expected)
     assert not config.output_dir.exists()
     print(f"MLX batches verified: {len(train)} training, {len(valid)} validation, longest={longest} tokens")
+
+
+def fit_and_compare(root, config, inputs, later, unseen):
+    import mlx.core as mx
+
+    assert config.iters == 2 and config.batch_size == 1
+    suites = {"later": (root / "later_test.jsonl", later), "unseen": (root / "oos_test.jsonl", unseen)}
+    assert len(later) + len(unseen) == 5
+    with tempfile.TemporaryDirectory(dir=root) as output:
+        command = [*training_args(config, output), "--iters", "2",
+                   "--preflight-sha256", inputs.preflight_sha256]
+        fit = run([sys.executable, *command], stdout=PIPE, text=True)
+        print(fit.stdout, end="", flush=True)
+        fit.check_returncode()
+        adapter = Path(output) / "mlx-lora-bobby-v1"
+        assert set(p.name for p in adapter.iterdir()) == {
+            "metadata.json", "adapters.safetensors", "adapter_config.json",
+        }
+        digest = adapter_digest(adapter)
+        assert f"Adapter SHA-256: {digest}" in fit.stdout
+        metadata = json.loads((adapter / "metadata.json").read_text())
+        assert metadata["iters"] == 2 and metadata["preflight_sha256"] == inputs.preflight_sha256
+        # MLX initializes LoRA B matrices to zero. Verify a real update.
+        weights = mx.load(str(adapter / "adapters.safetensors"))
+        assert all(mx.all(mx.isfinite(w)).item() for w in weights.values())
+        assert any(mx.any(w != 0).item() for key, w in weights.items() if key.endswith(".lora_b"))
+        del weights
+
+        replay = run([
+            sys.executable, "site_shadow.py", "--model", config.model_name,
+            "--snapshot", config.snapshot, "--adapter", adapter, "--adapter-sha256", digest,
+            "--profile-id", config.profile_id, "--site-id", config.site_id,
+            "--corpus", config.input_path, "--later", suites["later"][0],
+            "--unseen", suites["unseen"][0], "--max-calls", "10",
+        ], stdout=PIPE, text=True)
+        print(replay.stdout, file=sys.stderr, end="")
+        replay.check_returncode()
+        report = json.loads(replay.stdout)
+        assert report["mode"] == "offline"
+        assert report["sha256"] == {
+            "adapter": digest, "snapshot": inputs.snapshot_sha256,
+            "training": inputs.manifest["sha256"],
+            **{k: sha256_file(path) for k, (path, _) in suites.items()},
+        }
+        for name in ("base", "adapted"):
+            for suite, (_, rows) in suites.items():
+                result = report[name][suite]
+                assert result["model_calls"] == len(rows)
+                assert result["eligible_actions"] == (2 if suite == "later" else 0)
+                metrics = result["metrics"]
+                validate_metrics(metrics, rows)
+                print(name, suite, "correct targets", metrics["correct"], "correct abstentions",
+                      metrics["negative_abstentions"], "false selections", metrics["false_selections"])
+        assert adapter_digest(adapter) == digest
+    assert not Path(output).exists()
+    print("two-step adapter verified, ten offline calls, weights discarded")
 
 
 def verify(root, profile, site, expected):
@@ -130,6 +193,8 @@ def verify(root, profile, site, expected):
     print("reviewed=8 targets=5 absent=3 train=2 validation=1 unseen=2 later=3")
     print("validation revisit:", result["metrics"]["correct"], "correct,",
           result["eligible_actions"], "eligible, fallbacks:", result["fallback_reasons"])
+    if os.environ.get("BOBBY_SELECTOR_FIT") == "1":
+        fit_and_compare(root, config, inputs, later, unseen)
 
 
 if __name__ == "__main__":
