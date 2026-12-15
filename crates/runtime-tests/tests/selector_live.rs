@@ -68,6 +68,45 @@ fn ranked_link<'a>(start: &'a Value, case: &Visit) -> Result<(&'a Value, usize),
     Ok((selected, inventory.len()))
 }
 
+// Snapshot URLs are absolute. The DOM resolver checks the literal attribute,
+// which can be relative. Constrain the click itself to the reviewed link.
+async fn follow_hints(
+    rig: &Rig,
+    handle: &Value,
+    target: &Value,
+    case: &Visit,
+) -> Result<Value, &'static str> {
+    let read = rig
+        .tool(
+            "intent_extract",
+            json!({
+                "workflowHandle": handle, "purpose": "Read the selected link destination",
+                "fields": [{
+                    "name": "destination", "purpose": case.purpose,
+                    "hints": target, "value": {"kind":"href"}
+                }]
+            }),
+        )
+        .await;
+    let href = read["evidence"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["kind"] == "extraction" && item["field"] == "destination")
+        })
+        .and_then(|item| item["value"].as_str())
+        .ok_or("missing DOM link destination")?;
+    if read["status"] != "completed"
+        || https(&case.source).join(href).ok() != Some(https(&case.href))
+    {
+        return Err("DOM link does not match the reviewed URL");
+    }
+    let mut hints = target.clone();
+    hints["attributes"]["href"] = json!(href);
+    Ok(hints)
+}
+
 async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<usize, &'static str> {
     if start["status"] != "completed"
         || start["page"]["url"] != case.source
@@ -79,27 +118,35 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<usize, &'sta
     let (selected, count) = ranked_link(start, case)?;
     let handle = &start["workflowHandle"];
     let outcome = match case.method {
-        Method::Follow => rig
-            .tool(
+        Method::Follow => {
+            let hints = follow_hints(rig, handle, &selected["target"], case).await?;
+            rig.tool(
                 "intent_follow",
                 json!({
-                    "workflowHandle": handle, "purpose": case.purpose,
-                    "hints": selected["target"], "targetWaitMs": 0,
+                    "workflowHandle": handle,
+                    "purpose": case.purpose,
+                    "hints": hints,
+                    "targetWaitMs": 0,
                     "expectedState": {
-                        "condition": {"kind":"url","matcher":{"kind":"contains","value":case.destination}},
+                        "condition": {
+                            "kind": "url",
+                            "matcher": {"kind": "contains", "value": case.destination}
+                        },
                         "timeoutMs": 10000
                     }
                 }),
             )
-            .await,
-        Method::Navigate => rig
-            .tool(
+            .await
+        }
+        Method::Navigate => {
+            rig.tool(
                 "navigate",
                 json!({
                     "workflowHandle": handle, "url": selected["url"], "includePostState": true
                 }),
             )
-            .await,
+            .await
+        }
     };
     if outcome["status"] != "completed" {
         return Err("navigation did not complete");
