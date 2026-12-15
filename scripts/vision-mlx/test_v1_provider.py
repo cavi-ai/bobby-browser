@@ -46,6 +46,17 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Save draft", "Discard changes"),
             ("Keep my changes without publishing", "Preview draft"),
             ("Save changes", "Preview changes"),
+            ("Save a PDF copy of the receipt", "Preview receipt"),
+            ("Remove the red pen from my cart", "Remove blue pen"),
+            ("Take the 250 ml bottle out of my basket", "Remove bottle, 500 ml"),
+            ("Delete the wool cap from my cart", "Save wool cap to favorites"),
+            ("Remove the ring in size 6.5", "Remove ring size 6"),
+            ("Remove the strap for the Trail camera", "Remove Trail camera"),
+            ("Remove the Trail camera", "Remove strap for Trail camera"),
+            ("Delete the stand for the Page X007 reader", "Remove Page X7 reader replacement stand"),
+            ("Remove the two packs of pencils from my cart", "Remove one pack of pencils"),
+            ("Remove the six-ounce jar from my cart", "Remove jar, 4 oz"),
+            ("Remove the size eight narrow skates", "Remove skates size 8 wide"),
             ("Disable email notifications", "Edit email frequency"),
             ("Turn on push alerts", "Adjust push cadence"),
         ):
@@ -72,6 +83,25 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Keep changes without publishing", "Save draft"),
             ("Save changes", "Preview and save changes"),
             ("Save draft preview", "Preview draft"),
+            ("Save a PDF copy", "Preview and download PDF"),
+            ("Remove the grey hat from my cart", "Remove gray hat"),
+            ("Remove mint tea from cart", "Remove mint"),
+            ("Remove the 1 kg bag from my cart", "Remove bag 1000 g"),
+            ("Remove the 1.5 kg bag from my cart", "Remove bag 1.50kg"),
+            ("Remove the size 4 to 6 shirt", "Remove shirt size 6"),
+            ("Remove the replacement strap for the Trail camera", "Remove Trail camera spare strap"),
+            ("Take the spare Trail camera strap out of my cart", "Remove strap for Trail camera"),
+            ("Remove the case for a Page X7 or X8 reader", "Remove case for Page X8 reader"),
+            ("Remove the stand for Page X-7 reader", "Remove Page X7 reader replacement stand"),
+            ("Remove the two-pack of cables", "Remove one pack of cables"),
+            ("Delete both packs of pencils from my cart", "Remove 2 packs of pencils"),
+            ("Remove the four-ounce jar from my cart", "Remove jar, 4.0 oz"),
+            ("Remove the 08 oz jar from my basket", "Remove jar, 8 oz"),
+            ("Remove the 8 oz and 16 oz jars", "Remove 16 oz jar"),
+            ("Remove the size eight skates", "Remove skates size 8 wide"),
+            ("Remove red or blue pens from cart", "Remove blue pens"),
+            ("Delete the red scarf from my cart", "Remove red and blue scarf"),
+            ("Remove blue highlights", "Remove red highlights"),
             ("Turn on push alerts", "Edit frequency and enable push alerts"),
             ("Edit email frequency", "Change email frequency"),
             ("View disabled alerts", "Open disabled alerts"),
@@ -88,6 +118,79 @@ class MlxV1ProviderTests(unittest.TestCase):
                 result = provider._response_for_index(req, 1)
                 self.assertEqual(result.confidence, 0.95)
                 self.assertEqual(result.action, {"kind": "clickCandidate", "index": 1})
+
+    def test_item_substitution_requires_evidence_in_the_current_window(self):
+        req = request("follow")
+        req.purpose = "Remove the lemon cookies from my basket."
+        provider = MlxV1Provider()
+        for names, expected in (
+            (["Remove lemon cookies", "Remove lemon bars"], [0.95, 0]),
+            (["Remove lemon bars", "Remove oat cookies", "Remove lemon cake"], [0, 0.95, 0]),
+            (["Remove lemon biscuits", "Remove lemon cake"], [0.95, 0.95]),
+        ):
+            req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in names])
+            self.assertEqual([provider._response_for_index(req, i).confidence for i in range(len(names))],
+                             expected)
+
+    def test_variant_checks_follow_meaning_across_word_order_and_missing_items(self):
+        provider = MlxV1Provider()
+        req = request("follow")
+        for task, right, wrong in (
+            ("Take out the matte oval oak tray.", "Remove oval matte oak tray",
+             ["Remove round matte oak tray", "Remove oval glossy oak tray", "Remove oval matte maple tray"]),
+            ("Drop the stool with a circular seat from my cart", "Remove round stool",
+             ["Remove square stool", "Remove oval stool"]),
+            ("Take the pack of six clips out of the basket", "Remove 6-pack of clips",
+             ["Remove 8-pack of clips", "Remove 16-pack of clips"]),
+            ("Take out the green cover that fits recorder model V700.", "Remove green cover for V700 recorder",
+             ["Remove V700 recorder", "Remove green cover for V70 recorder", "Remove red cover for V700 recorder"]),
+            ("Remove the recorder model V700 from my basket", "Remove V700 recorder",
+             ["Remove cover for V700 recorder", "Remove V700 recorder case", "Remove V70 recorder"]),
+        ):
+            req.purpose = task
+            for labels in (wrong, [right, *wrong], [*reversed(wrong), right]):
+                req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in labels])
+                for index, name in enumerate(labels):
+                    with self.subTest(task=task, label=name):
+                        response = provider._response_for_index(req, index)
+                        self.assertEqual(response.confidence, 0.95 if name == right else 0)
+
+    def test_variant_checks_leave_ambiguous_or_incomparable_details_alone(self):
+        provider = MlxV1Provider()
+        for task, label in (
+            ("Remove the walnut bench", "Remove wooden bench"),
+            ("Remove the 3-pack of bowls", "Remove 3 packs of bowls"),
+            ("Remove a pack of 12 oz cans", "Remove 6-pack of cans"),
+            ("Take the pack of six pins out of my cart", "Remove one pack of pins"),
+            ("Remove the circular tray", "Remove round tray"),
+            ("Remove a round or oval tray", "Remove oval tray"),
+            ("Remove the stool with a round seat and square frame", "Remove square stool"),
+            ("Remove the white cover for a black phone", "Remove white phone cover"),
+            ("Remove the white cover for the phone", "Remove cover for black phone"),
+            ("Remove the 15 cm strap for the speaker", "Remove strap for the 20 cm speaker"),
+            ("Take out the cover for model G004", "Remove cover for G004"),
+            ("Drop the round vase into my cart", "Remove square vase"),
+            ("Remove blue highlights", "Remove red highlights"),
+        ):
+            req = request("follow")
+            req.purpose = task
+            req.context.candidates[1].name = label
+            with self.subTest(task=task, label=label):
+                self.assertEqual(provider._response_for_index(req, 1).confidence, 0.95)
+
+    def test_crossed_accessories_do_not_invent_a_match(self):
+        provider = MlxV1Provider()
+        req = request("follow")
+        req.purpose = "Remove the replacement handle for the Coast pan."
+        wrong = ["Remove handle for Coast pot", "Remove lid for Coast pan", "Remove Coast pan"]
+        right = "Remove Coast pan replacement handle"
+        for labels in (wrong, [right, *wrong], [*reversed(wrong), right]):
+            req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in labels])
+            for index, name in enumerate(labels):
+                response = provider._response_for_index(req, index)
+                self.assertEqual(response.confidence, 0.95 if name == right else 0, name)
+                if name == right:
+                    self.assertEqual(response.action, {"kind": "clickCandidate", "index": index})
 
     def test_follow_checks_do_not_change_other_intents(self):
         for intent in ("locate", "fill", "extract", "submitAndVerify"):

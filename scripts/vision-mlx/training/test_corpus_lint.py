@@ -42,6 +42,19 @@ def negative(purpose, **overrides):
 
 
 class CorpusLintTests(unittest.TestCase):
+    def test_reordered_controls_alone_cannot_establish_diversity(self):
+        scope = dict(site_id="site", profile_id="profile", timestamp="2026-01-01T00:00:00Z")
+        first = record(run_id="first", **scope)
+        second = negative("Other action", run_id="second",
+                          context_candidates=first["context_candidates"][::-1], **scope)
+        lines = [json.dumps(row).encode() for row in (first, second)]
+        report = summarize(lines, lines[1:])
+        self.assertEqual(report["eligible"]["layouts"], 2)
+        self.assertEqual(report["eligible"]["inventories"], 1)
+        self.assertTrue(report["insufficient_evidence"])
+        overlap = summarize(lines[:1], lines[1:])["eligible_overlap"]
+        self.assertEqual((overlap["layouts"], overlap["inventories"]), (0, 1))
+
     def test_aggregate_summary_deduplicates_aliases_without_exposing_source_fields(self):
         row = record(site_id="secret-site", run_id="run", profile_id="test", timestamp="2026-01-01T00:00:00Z")
         replay = row.copy()

@@ -9,7 +9,7 @@ import unittest
 SCRIPT = pathlib.Path(__file__).with_name("oos_split.py")
 sys.path.insert(0, str(SCRIPT.parent))
 
-from corpus_split import grouped_split, split_manifest
+from corpus_split import grouped_split, inventory, split_manifest
 
 
 def example(day, control):
@@ -32,6 +32,29 @@ def example(day, control):
 
 
 class OutOfSampleSplitTests(unittest.TestCase):
+    def test_reordered_controls_share_a_partition_but_keep_their_indices(self):
+        first, second = example(1, "Next"), example(2, "Next")
+        first["context_candidates"].append({"role": "link", "name": "Back"})
+        second.update(target_index=1, context_candidates=[
+            {"role": "link", "name": "  BACK "}, {"role": "button", "name": "Next"},
+        ])
+        for goal in ("unseen-layout", "validation"):
+            with self.assertRaisesRegex(ValueError, "reordered"):
+                split_manifest([first], [second], goal)
+        later = split_manifest([first], [second], "later-visit")
+        self.assertEqual(later["overlap"]["layouts"], 0)
+        bridge = example(2, "Skip")
+        rows = [first, second, bridge]
+        with self.assertRaisesRegex(ValueError, "independent"):
+            grouped_split(rows, 0.5, 42, "v1")
+        extra = example(3, "Next")
+        extra["context_candidates"] = [*first["context_candidates"], first["context_candidates"][1]]
+        self.assertNotEqual(inventory(first), inventory(extra))
+        train, valid, _ = grouped_split([*rows, extra], 0.5, 42, "v1")
+        joined = next(side for side in (train, valid) if len(side) == 3)
+        self.assertEqual([row["target_index"] for row in joined], [0, 1, 0])
+        self.assertEqual([row["purpose"] for row in joined], ["Select Next", "Select Next", "Select Skip"])
+
     def test_disjoint_journeys_are_not_enough(self):
         first, later = example(1, "Next"), example(2, "Next")
         with self.assertRaisesRegex(ValueError, "shared layout"):

@@ -20,6 +20,11 @@ def layout(row):
     )
 
 
+def inventory(row):
+    """Order-independent split key. Repeated controls still count separately."""
+    return tuple(sorted(layout(row)))
+
+
 def task(row):
     # Port, screenshot, journey name and recording time do not change the decision.
     return " ".join(row["purpose"].casefold().split()), layout(row)
@@ -97,8 +102,10 @@ def split_manifest(train, test, goal, schema="v1"):
         if max(map(timestamp, train)) >= min(map(timestamp, test)):
             raise ValueError("later visits must start after the training visits")
     elif goal in ("unseen-layout", "validation"):
-        if overlap["layouts"]:
-            raise ValueError("shared layout across partitions")
+        # Preserve ordered layout counts and manifest digests for existing
+        # independent splits. A different ranking is not independent evidence.
+        if overlap["layouts"] or not set(map(inventory, train)).isdisjoint(map(inventory, test)):
+            raise ValueError("shared layout across partitions, including reordered controls")
         if goal == "unseen-layout":
             if any(not r.get("journey") for r in rows):
                 raise ValueError("unnamed journey")
@@ -123,7 +130,7 @@ def grouped_split(rows, ratio, seed, schema):
         return key
 
     for row in rows:
-        parents[root(row["run_id"])] = root(layout(row))
+        parents[root(row["run_id"])] = root(inventory(row))
     components = defaultdict(list)
     for row in rows:
         components[root(row["run_id"])].append(row)

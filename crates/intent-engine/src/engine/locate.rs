@@ -348,6 +348,7 @@ pub(super) async fn locate(
             }),
         _ => decision,
     };
+    let mut follow_candidates = Vec::new();
     let (kind, candidates, verification) = match decision {
         ResolutionDecision::Resolved {
             candidate,
@@ -380,9 +381,7 @@ pub(super) async fn locate(
                 && vision.capability_ok
                 && vision.assist.is_some()
                 && !vision.defer_escalation
-                && request.target.ordinal.is_none()
-                && request.target.frame_path.is_empty()
-                && request.target.shadow_path.is_empty()
+                && !constrained_follow(request.target)
             {
                 // Give assisted navigation a bounded window from the existing
                 // census. Candidate clicks re-resolve by role and name at the
@@ -396,6 +395,7 @@ pub(super) async fn locate(
                 })
                 .into_iter()
                 .filter(|(candidate, _)| unique_follow_control(candidate, &census))
+                .inspect(|(candidate, _)| follow_candidates.push(*candidate))
                 .map(|(_, row)| row)
                 .collect()
             } else {
@@ -448,6 +448,7 @@ pub(super) async fn locate(
             action_context: ActionContext {
                 fill: action.filter(|action| !matches!(action, ControlAction::Activate)),
                 follow,
+                follow_candidates,
             },
             prefill_key,
         },

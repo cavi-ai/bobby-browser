@@ -2,6 +2,8 @@
 
 import re
 
+from selector_items import item_conflict
+
 
 _FORMATS = frozenset("csv pdf xlsx json xml zip".split())
 _MONTHS = frozenset(
@@ -59,7 +61,7 @@ def _command(text):
     return text
 
 
-def follow_conflict(purpose: str, label: str) -> bool:
+def follow_conflict(purpose: str, label: str, names=()) -> bool:
     task, choice = _command(purpose), _command(label)
     if task == choice:
         return False
@@ -69,6 +71,8 @@ def follow_conflict(purpose: str, label: str) -> bool:
         return True
 
     action, proposed = task.partition(" ")[0], choice.partition(" ")[0]
+    if action in {"remove", "delete", "take", "drop"}:
+        return item_conflict(task, choice, (_command(name) for name in names))
     if action in {"open", "view"} and proposed in {"cancel", "delete", "copy"}:
         return True
     if action in {"save", "keep"}:
@@ -80,7 +84,8 @@ def follow_conflict(purpose: str, label: str) -> bool:
     left, right = set(re.findall(r"\w+", task)), set(re.findall(r"\w+", choice))
     # A preview alone doesn't persist changes. Leave compound actions alone.
     if action in {"save", "keep"} and proposed == "preview":
-        return bool(left & {"draft", "changes"}) and "preview" not in left and not right & {"save", "keep"}
+        persist = left & {"draft", "changes"} or ("copy" in left and left & _FORMATS)
+        return bool(persist) and "preview" not in left and not right & {"save", "keep", "download", "export"}
     if action in _REPORT and proposed in _REPORT:
         return (
             (action == "preview") != (proposed == "preview")

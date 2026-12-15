@@ -178,14 +178,14 @@ def read_holdout(path, digest):
     return cases
 
 
-def verify_holdout(path, digest):
+def verify_holdout(path, digest, *, suite):
     cases = read_holdout(path, digest)
     provider = MlxV1Provider()
     checks = [blocked_indices(provider, row) for row in cases]
     assert provider._model is None
     report = {"windows_sha256": digest, "model_calls": 0, "groups": {}}
     predictions = None
-    if os.environ.get("BOBBY_SELECTOR_HOLDOUT") == "base":
+    if suite == "holdout" and os.environ.get("BOBBY_SELECTOR_HOLDOUT") == "base":
         snapshot = Path(os.environ["BOBBY_SELECTOR_MODEL"])
         report["snapshot_sha256"] = snapshot_digest(snapshot)
         base = challenge_results(cases, snapshot, report["snapshot_sha256"])
@@ -194,9 +194,16 @@ def verify_holdout(path, digest):
         report.update(base)
 
     decisions = []
+    by_wording = {}
     for i, (row, blocked) in enumerate(zip(cases, checks, strict=True)):
         result = {k: row[k] for k in ("id", "wording", "refreshed", "expected")}
         result["blocked"] = blocked
+        # Rewording can change the ranked indices. Compare the actual controls
+        # still available for the same page, including its absent version.
+        key = row["id"], row["refreshed"], row["expected"] >= 0
+        by_wording.setdefault(key, {})[row["wording"]] = {
+            control for slot, control in enumerate(layout(row)) if slot not in blocked
+        }
         if predictions is not None:
             prediction = predictions[i]
             assert (prediction["id"], prediction["expected"]) == (row["id"], row["expected"])
@@ -205,18 +212,28 @@ def verify_holdout(path, digest):
             result.update(prediction)
         decisions.append(result)
 
+    report["wording_agreement"] = sum(
+        pair["direct"] == pair["paraphrase"] for pair in by_wording.values()
+    )
     for refreshed in (False, True):
         for wording in ("direct", "paraphrase"):
             group = [d for d in decisions if d["refreshed"] == refreshed and d["wording"] == wording]
             lost = sum(d["expected"] in d["blocked"] for d in group)
-            counts = {"targets_retained": 4 - lost,
-                      "distractors_blocked": sum(len(d["blocked"]) for d in group) - lost}
+            counts = {
+                "targets_retained": 4 - lost,
+                "distractors_blocked": sum(len(d["blocked"]) for d in group) - lost,
+                "targets_isolated": sum(
+                    d["expected"] >= 0 and d["expected"] not in d["blocked"] and len(d["blocked"]) == 3
+                    for d in group
+                ),
+                "absences_fully_blocked": sum(d["expected"] == -1 and len(d["blocked"]) == 4 for d in group),
+            }
             if predictions is not None:
                 counts.update(challenge_counts(group))
             name = "refreshed" if refreshed else "static"
             report["groups"][f"{name}_{wording}"] = counts
     report["decisions"] = decisions
-    print("holdout", json.dumps(report, separators=(",", ":")))
+    print(suite, json.dumps(report, separators=(",", ":")))
 
 
 def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
@@ -402,7 +419,7 @@ if __name__ == "__main__":
         raise RuntimeError("the selector fixture requires Python assertions")
     if sys.argv[1] == "--policy":
         verify_policy(Path(sys.argv[2]))
-    elif sys.argv[1] == "--holdout":
-        verify_holdout(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] in ("--holdout", "--cart-holdout", "--variant-holdout"):
+        verify_holdout(Path(sys.argv[2]), sys.argv[3], suite=sys.argv[1][2:])
     else:
         verify(Path(sys.argv[1]), *sys.argv[2:])

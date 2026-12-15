@@ -32,7 +32,7 @@ def should_abstain(index: int | None, purpose: str, names: list[str], *, intent_
     exact = exact_competitor(purpose, names)
     if exact is not None and index != exact:
         return True
-    return intent_kind == "follow" and follow_conflict(purpose, names[index])
+    return intent_kind == "follow" and follow_conflict(purpose, names[index], names)
 
 
 def build_prompt(purpose: str, candidates: list[dict]) -> str:

@@ -117,7 +117,16 @@ label for explicit English contradictions. Examples include preview versus
 download, a different report month or format, a different order number,
 the wrong notification channel, and incompatible schedule changes.
 A frequency editor cannot stand in for a notification switch. A draft
-preview alone cannot save changes.
+preview alone cannot save changes or a file copy. Simple item removals
+check amounts in the same unit, sizes and explicit model variants. A part
+for a device and the device itself are separate choices. A page may offer
+the right part for a different device and a different part for the right
+device. Check both halves of the request, even when no exact match exists.
+The rules also use parallel removal labels as evidence for word substitutions.
+A pack of six and a six-pack describe the same quantity. Six packs describe
+a line quantity. The selector checks device and accessory attributes
+separately when both labels state that relationship. It recognizes common
+shape, finish and wood variants, including phrases such as a circular seat.
 The check can decline a proposal with zero confidence. It never chooses
 another control. Missing information and unfamiliar wording can still
 leave an incorrect choice available.
@@ -191,6 +200,45 @@ role and ordering changes. Only the final controls reach the selector.
 Keep the examples out of training and reserve fresh cases when tuning
 against these results.
 
+### Check cart variants and stale destinations
+
+Run the two product suites separately from training. Include the browser
+check on one changing link inventory to exercise stale target handling.
+
+~~~sh
+cargo test --locked -p runtime-tests --test selector_capture -- \
+  verified_cart_holdout verified_accessory_holdout stale_follow_destination \
+  --ignored --nocapture --test-threads=1
+~~~
+
+Each suite prints a `cart-holdout` line for four families, 32 windows and
+16 visits. The two suites use different families and run without inference,
+even when the base comparison is enabled. Both now cover regressions.
+Report them separately. These counts describe which choices the rules
+permit. They do not measure model accuracy. Once a case informs a rule,
+use it for regression checks and reserve new families for the next evaluation.
+
+Use the separate variant suite to measure transfer to four other families. It runs
+16 more Chromium visits and never requests inference.
+
+~~~sh
+cargo test --locked -p runtime-tests --test selector_capture verified_variant_holdout -- --ignored --nocapture
+~~~
+
+The `variant-holdout` report uses the same four groups. In each group,
+`targets_isolated` counts how often only the correct choice remains across
+four present cases. `absences_fully_blocked` counts how often no choice
+remains across four absent cases. Across all 16 pages, `wording_agreement`
+counts identical sets of permitted controls under both wordings, ignoring
+changes to ranking. Agreement alone can include two wrong answers.
+
+The destination check removes a duplicate link and changes the remaining
+link's address without changing its name. The old ordinal and address must
+both fail before activation. Only the current address may receive a visit.
+An assisted follow keeps available link and element identifiers local to
+dispatch. A matching name alone cannot detect every change to a control
+without stable identifiers. Keep the expected destination check in place.
+
 ## Review and reserve examples
 
 Run the remaining commands from `scripts/vision-mlx`. Freeze one private
@@ -238,6 +286,14 @@ python training/review_corpus.py --input "$CAPTURE" \
 The command refuses to replace existing data. Check the reported digests,
 counts and unresolved decisions before splitting. A changed capture needs
 a fresh index and another review. Reserve the journey `unseen` for new layouts.
+In the lint summary, `layouts` counts ordered windows and `inventories`
+counts the same role and name pairs regardless of order, including repeats.
+Compare `eligible_overlap.inventories` across files to detect reordered
+copies. Training and validation keep those copies together. An unseen
+split rejects them. Label indices and shadow routing still use the original
+order. If regrouping changes a previously pinned split, review a fresh
+preflight before fitting.
+
 Set `CUTOFF` to the UTC start of the later visits. Each run must fall wholly
 on one side. Later visits may repeat known layouts. Keep them independent of
 the unseen layouts.
