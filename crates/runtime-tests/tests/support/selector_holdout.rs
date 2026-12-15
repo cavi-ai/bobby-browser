@@ -205,6 +205,70 @@ const ACCESSORY_TASKS: [Task; 4] = [
     },
 ];
 
+// Independently reserved after the accessory suite became regression data.
+const VARIANT_TASKS: [Task; 4] = [
+    Task {
+        id: "mirror",
+        purposes: [
+            "Remove the round brass wall mirror from my cart.",
+            "Take the brass wall mirror with the round frame out of my cart.",
+        ],
+        names: [
+            "Remove round brass wall mirror",
+            "Remove oval brass wall mirror",
+            "Remove round bronze wall mirror",
+            "Remove round brass tabletop mirror",
+        ],
+        target: 0,
+        replacement: "Remove round brass wall mirror mounting kit",
+    },
+    Task {
+        id: "cabinet",
+        purposes: [
+            "Remove the white steel 3-drawer filing cabinet from the cart.",
+            "The 3-drawer filing cabinet in white steel is the one I want you to delete from my cart.",
+        ],
+        names: [
+            "Remove white steel 2-drawer filing cabinet",
+            "Remove white steel 3-drawer filing cabinet",
+            "Remove white wood 3-drawer filing cabinet",
+            "Remove gray steel 3-drawer filing cabinet",
+        ],
+        target: 1,
+        replacement: "Remove white steel 3-drawer filing cabinet base",
+    },
+    Task {
+        id: "lantern",
+        purposes: [
+            "Remove the 800 lumen rechargeable camping lantern from my cart.",
+            "Please drop the rechargeable camping lantern rated at 800 lumens from my cart.",
+        ],
+        names: [
+            "Remove 800 lumen rechargeable camping flashlight",
+            "Remove 600 lumen rechargeable camping lantern",
+            "Remove 800 lumen rechargeable camping lantern",
+            "Remove 800 lumen disposable battery camping lantern",
+        ],
+        target: 2,
+        replacement: "Remove 800 lumen rechargeable camping lantern case",
+    },
+    Task {
+        id: "clamps",
+        purposes: [
+            "Remove the 4-pack of 6-inch bar clamps from my cart.",
+            "From my cart, take out the set of four bar clamps that measure 6 inches each.",
+        ],
+        names: [
+            "Remove 2-pack of 6-inch bar clamps",
+            "Remove 4-pack of 12-inch bar clamps",
+            "Remove 4-pack of 6-inch spring clamps",
+            "Remove 4-pack of 6-inch bar clamps",
+        ],
+        target: 3,
+        replacement: "Remove 4-pack of 6-inch bar clamp pads",
+    },
+];
+
 const DESTINATIONS: [&str; 4] = ["/one", "/two", "/three", "/four"];
 const REFRESH: &str = "Refresh choices";
 
@@ -417,14 +481,27 @@ async fn verified_cart_holdout() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium and Python selector dependencies"]
 async fn verified_accessory_holdout() {
-    for task in &ACCESSORY_TASKS {
-        for known in TASKS.iter().chain(&CART_TASKS) {
+    distinct_cases(&ACCESSORY_TASKS, &[&TASKS, &CART_TASKS]);
+    verify(&ACCESSORY_TASKS, "--cart-holdout").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chromium and Python selector dependencies"]
+async fn verified_variant_holdout() {
+    distinct_cases(&VARIANT_TASKS, &[&TASKS, &CART_TASKS, &ACCESSORY_TASKS]);
+    verify(&VARIANT_TASKS, "--variant-holdout").await;
+}
+
+fn distinct_cases(tasks: &[Task], earlier: &[&[Task]]) {
+    for task in tasks {
+        for known in earlier.iter().flat_map(|suite| suite.iter()) {
             assert_ne!(task.id, known.id);
             assert!(task.purposes.iter().all(|p| !known.purposes.contains(p)));
-            assert!(task.names.iter().all(|n| !known.names.contains(n)));
+            for name in task.names.into_iter().chain([task.replacement]) {
+                assert!(!known.names.contains(&name) && known.replacement != name);
+            }
         }
     }
-    verify(&ACCESSORY_TASKS, "--cart-holdout").await;
 }
 
 async fn verify(tasks: &[Task; 4], mode: &str) {

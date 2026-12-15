@@ -71,7 +71,7 @@ def follow_conflict(purpose: str, label: str, names=()) -> bool:
         return True
 
     action, proposed = task.partition(" ")[0], choice.partition(" ")[0]
-    if action in {"remove", "delete", "take"}:
+    if action in {"remove", "delete", "take", "drop"}:
         return item_conflict(task, choice, (_command(name) for name in names))
     if action in {"open", "view"} and proposed in {"cancel", "delete", "copy"}:
         return True

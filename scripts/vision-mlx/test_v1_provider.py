@@ -132,6 +132,52 @@ class MlxV1ProviderTests(unittest.TestCase):
             self.assertEqual([provider._response_for_index(req, i).confidence for i in range(len(names))],
                              expected)
 
+    def test_variant_checks_follow_meaning_across_word_order_and_missing_items(self):
+        provider = MlxV1Provider()
+        req = request("follow")
+        for task, right, wrong in (
+            ("Take out the matte oval oak tray.", "Remove oval matte oak tray",
+             ["Remove round matte oak tray", "Remove oval glossy oak tray", "Remove oval matte maple tray"]),
+            ("Drop the stool with a circular seat from my cart", "Remove round stool",
+             ["Remove square stool", "Remove oval stool"]),
+            ("Take the pack of six clips out of the basket", "Remove 6-pack of clips",
+             ["Remove 8-pack of clips", "Remove 16-pack of clips"]),
+            ("Take out the green cover that fits recorder model V700.", "Remove green cover for V700 recorder",
+             ["Remove V700 recorder", "Remove green cover for V70 recorder", "Remove red cover for V700 recorder"]),
+            ("Remove the recorder model V700 from my basket", "Remove V700 recorder",
+             ["Remove cover for V700 recorder", "Remove V700 recorder case", "Remove V70 recorder"]),
+        ):
+            req.purpose = task
+            for labels in (wrong, [right, *wrong], [*reversed(wrong), right]):
+                req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in labels])
+                for index, name in enumerate(labels):
+                    with self.subTest(task=task, label=name):
+                        response = provider._response_for_index(req, index)
+                        self.assertEqual(response.confidence, 0.95 if name == right else 0)
+
+    def test_variant_checks_leave_ambiguous_or_incomparable_details_alone(self):
+        provider = MlxV1Provider()
+        for task, label in (
+            ("Remove the walnut bench", "Remove wooden bench"),
+            ("Remove the 3-pack of bowls", "Remove 3 packs of bowls"),
+            ("Remove a pack of 12 oz cans", "Remove 6-pack of cans"),
+            ("Take the pack of six pins out of my cart", "Remove one pack of pins"),
+            ("Remove the circular tray", "Remove round tray"),
+            ("Remove a round or oval tray", "Remove oval tray"),
+            ("Remove the stool with a round seat and square frame", "Remove square stool"),
+            ("Remove the white cover for a black phone", "Remove white phone cover"),
+            ("Remove the white cover for the phone", "Remove cover for black phone"),
+            ("Remove the 15 cm strap for the speaker", "Remove strap for the 20 cm speaker"),
+            ("Take out the cover for model G004", "Remove cover for G004"),
+            ("Drop the round vase into my cart", "Remove square vase"),
+            ("Remove blue highlights", "Remove red highlights"),
+        ):
+            req = request("follow")
+            req.purpose = task
+            req.context.candidates[1].name = label
+            with self.subTest(task=task, label=label):
+                self.assertEqual(provider._response_for_index(req, 1).confidence, 0.95)
+
     def test_crossed_accessories_do_not_invent_a_match(self):
         provider = MlxV1Provider()
         req = request("follow")

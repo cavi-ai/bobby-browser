@@ -123,6 +123,10 @@ for a device and the device itself are separate choices. A page may offer
 the right part for a different device and a different part for the right
 device. Check both halves of the request, even when no exact match exists.
 The rules also use parallel removal labels as evidence for word substitutions.
+A pack of six and a six-pack describe the same quantity. Six packs describe
+a line quantity. The selector checks device and accessory attributes
+separately when both labels state that relationship. It recognizes common
+shape, finish and wood variants, including phrases such as a circular seat.
 The check can decline a proposal with zero confidence. It never chooses
 another control. Missing information and unfamiliar wording can still
 leave an incorrect choice available.
@@ -209,11 +213,24 @@ cargo test --locked -p runtime-tests --test selector_capture -- \
 
 Each suite prints a `cart-holdout` line for four families, 32 windows and
 16 visits. The two suites use different families and run without inference,
-even when the base comparison is enabled. The cart suite covers known
-regressions. The accessory suite measures transfer to a separately reserved
-set. Report them separately. These counts describe which choices the rules
+even when the base comparison is enabled. Both now cover regressions.
+Report them separately. These counts describe which choices the rules
 permit. They do not measure model accuracy. Once a case informs a rule,
 use it for regression checks and reserve new families for the next evaluation.
+
+Use the separate variant suite to measure transfer to four other families. It runs
+16 more Chromium visits and never requests inference.
+
+~~~sh
+cargo test --locked -p runtime-tests --test selector_capture verified_variant_holdout -- --ignored --nocapture
+~~~
+
+The `variant-holdout` report uses the same four groups. In each group,
+`targets_isolated` counts how often only the correct choice remains across
+four present cases. `absences_fully_blocked` counts how often no choice
+remains across four absent cases. Across all 16 pages, `wording_agreement`
+counts identical sets of permitted controls under both wordings, ignoring
+changes to ranking. Agreement alone can include two wrong answers.
 
 The destination check removes a duplicate link and changes the remaining
 link's address without changing its name. The old ordinal and address must
