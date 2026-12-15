@@ -223,7 +223,9 @@ def build_training_metadata(config: MLXFineTuneConfig, manifest: dict) -> dict:
 
 def snapshot_digest(root: Path) -> str:
     """Bind local MLX weights, config, tokenizer and chat template by content."""
-    if not root.is_dir() or not (root / "config.json").is_file() or not any(root.glob("*.safetensors")):
+    if not (root / "config.json").is_file() or not any(
+        p.is_file() and p.stat().st_size for p in root.glob("*.safetensors")
+    ):
         raise ValueError("expected a local MLX model snapshot")
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
@@ -236,9 +238,9 @@ def snapshot_digest(root: Path) -> str:
 
 
 def read_scope(path, profile_id, site_id):
-    rows, sha = load_snapshot(path)
     if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (profile_id, site_id)):
         raise ValueError("expected trusted profile and origin digests")
+    rows, sha = load_snapshot(path)
     if not rows or len(supervised_examples(rows, "v1")) != len(rows):
         raise ValueError("expected independently labelled selector decisions")
     for row in rows:
@@ -258,6 +260,8 @@ def prepare_training(config: MLXFineTuneConfig):
     # MLX or touching the output directory. General corpora remain supported.
     if config.profile_id is None and config.site_id is None:
         rows, sha256 = load_snapshot(config.input_path)
+        if any(row.get("corpus_schema") == "selector/1" for row in rows):
+            raise ValueError("selector/1 requires --profile-id and --site-id")
     else:
         if config.schema != "v1" or config.snapshot is None:
             raise ValueError("site training requires v1 and a pinned snapshot")
@@ -265,11 +269,49 @@ def prepare_training(config: MLXFineTuneConfig):
     return training_manifest(rows, sha256, config.schema, config.train_ratio, config.seed)
 
 
-def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
+def label_counts(rows):
+    # The split manifest also counts repeated visits. Only selected rows reach MLX.
+    targets = sum(row["label_evidence"] == "verifiedTarget" for row in rows)
+    return {"targets": targets, "absent": len(rows) - targets}
+
+
+def check_training_inputs(config: MLXFineTuneConfig):
     training, validation, manifest = prepare_training(config)
+    maximum = min(len(training), len(validation))
+    if config.iters < 1:
+        raise ValueError("training iterations must be positive")
+    if config.site_id is not None:
+        counts = label_counts(training)
+        if not all(counts.values()):
+            raise ValueError(
+                "site training needs both verified targets and confirmed absences after splitting "
+                f"(targets={counts['targets']}, absent={counts['absent']})"
+            )
+    if not 1 <= config.batch_size <= maximum:
+        raise ValueError(f"batch size must fit both partitions after deduplication (1 to {maximum})")
+    pinned = snapshot_digest(config.snapshot) if config.snapshot else None
+    return training, validation, manifest, pinned
+
+
+def site_preflight(config: MLXFineTuneConfig) -> dict:
+    if config.profile_id is None or config.site_id is None:
+        raise ValueError("site preflight requires --profile-id and --site-id")
+    training, validation, manifest, pinned = check_training_inputs(config)
+    return {
+        "corpus_sha256": manifest["sha256"],
+        "snapshot_sha256": pinned,
+        "prompt_version": manifest["prompt_version"],
+        "records": manifest["records"],
+        "duplicates": manifest["records"] - len(training) - len(validation),
+        "train": label_counts(training),
+        "validation": label_counts(validation),
+        "max_batch_size": min(len(training), len(validation)),
+    }
+
+
+def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
+    training, validation, manifest, pinned = check_training_inputs(config)
     print("Excluded diagnostics:", manifest["excluded"])
-    if not 1 <= config.batch_size <= min(len(training), len(validation)):
-        raise ValueError("batch size must fit both training and validation partitions")
 
     import types
 
@@ -288,7 +330,6 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
         print(f"Dataset: {len(training)} train, {len(validation)} valid")
 
         print(f"Loading model: {config.model_name}")
-        pinned = snapshot_digest(config.snapshot) if config.snapshot else None
         model, tokenizer = load(str(config.snapshot or config.model_name))
 
         model.freeze()
@@ -361,6 +402,8 @@ def run_mlx_finetune(config: MLXFineTuneConfig) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="Bobby MLX LoRA fine-tuning")
+    parser.add_argument("--preflight", action="store_true",
+                        help="Check scoped v1 inputs and print JSON without loading MLX or training")
     parser.add_argument("--snapshot", type=Path, help="Pinned local MLX snapshot for offline shadow evaluation")
     parser.add_argument("--profile-id", help="Trusted profile digest for a site selector, paired with --site-id")
     parser.add_argument("--site-id", help="Trusted origin digest for a site selector, paired with --profile-id")
@@ -397,7 +440,18 @@ def main():
         seed=args.seed,
         schema=args.schema,
     )
-    run_mlx_finetune(config)
+    if args.preflight:
+        try:
+            report = site_preflight(config)
+        except OSError:
+            parser.exit(2, "Unable to read the training corpus or local snapshot\n")
+        except (UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
+            parser.exit(2, "Invalid training record\n")
+        except ValueError as error:
+            parser.exit(2, f"{error}\n")
+        print(json.dumps(report))
+    else:
+        run_mlx_finetune(config)
 
 
 if __name__ == "__main__":
