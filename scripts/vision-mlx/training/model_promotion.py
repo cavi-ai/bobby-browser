@@ -2,7 +2,6 @@
 """Promote a measured Bobby vision adapter into an immutable local release."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -10,6 +9,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from adapter_artifacts import PromotionError, adapter_digest, adapter_files, sha256_file
 from corpus_lint import lint
 from selector_metrics import validate_metrics
 from mlx_finetune import check_site_batches, load_snapshot, training_manifest
@@ -39,46 +39,6 @@ PROMOTION_FLOORS = {
         "answer_coverage": 0.98, "abstain_recall": 1.0, "abstain_precision": 0.95,
     },
 }
-
-
-class PromotionError(ValueError):
-    pass
-
-
-def sha256_file(path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _adapter_files(adapter_dir: Path) -> list[Path]:
-    if not adapter_dir.is_dir():
-        raise PromotionError(f"adapter directory does not exist: {adapter_dir}")
-    files = []
-    for path in adapter_dir.rglob("*"):
-        if path.is_symlink():
-            raise PromotionError(f"adapter contains a symlink: {path.relative_to(adapter_dir)}")
-        if path.is_file() and path.name not in {"assessment.json", "promotion.json"}:
-            files.append(path)
-    required = {"adapters.safetensors", "adapter_config.json", "metadata.json"}
-    missing = required.difference(path.name for path in files)
-    if missing:
-        raise PromotionError(f"adapter is missing required files: {', '.join(sorted(missing))}")
-    return sorted(files, key=lambda path: path.relative_to(adapter_dir).as_posix())
-
-
-def adapter_digest(adapter_dir) -> str:
-    adapter_dir = Path(adapter_dir)
-    digest = hashlib.sha256()
-    for path in _adapter_files(adapter_dir):
-        relative = path.relative_to(adapter_dir).as_posix().encode()
-        payload_digest = bytes.fromhex(sha256_file(path))
-        digest.update(len(relative).to_bytes(4, "big"))
-        digest.update(relative)
-        digest.update(payload_digest)
-    return digest.hexdigest()
 
 
 def _load_corpus(corpus_path: Path, label: str = "corpus"):
@@ -344,7 +304,7 @@ def promote_adapter(
     stage = Path(tempfile.mkdtemp(prefix=".promotion-", dir=releases))
     try:
         os.chmod(stage, 0o700)
-        for source in _adapter_files(adapter_dir):
+        for source in adapter_files(adapter_dir):
             relative = source.relative_to(adapter_dir)
             destination = stage / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
