@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
+from adapter_artifacts import stage_selector_adapter
 from model_promotion import (
     PromotionError, PROMOTION_FLOORS,
     activate_release,
@@ -86,6 +87,55 @@ class ModelPromotionTests(unittest.TestCase):
             cases = heldout if name == "heldout" else probe
             predictions = [{"prediction": {"action": {"index": r.get("target_index", -1)}}} for r in cases]
             self.suites[name] = {"metrics": v1_metrics(predictions, cases), "floors": dict(floors)}
+
+    def test_selector_fit_discards_interrupted_checkpoints_and_incomplete_artifacts(self):
+        target = self.root / "candidate"
+        with self.assertRaises(InterruptedError):
+            with stage_selector_adapter(target) as work:
+                (work / "adapters.safetensors").write_bytes(b"checkpoint")
+                self.assertFalse(target.exists())
+                raise InterruptedError
+        self.assertFalse(work.exists())
+        self.assertFalse(target.exists())
+        for invalid in ("empty", "nested", "symlink"):
+            with self.subTest(invalid=invalid), self.assertRaises(PromotionError):
+                with stage_selector_adapter(target) as work:
+                    for path in self.adapter.iterdir():
+                        (work / path.name).write_bytes(path.read_bytes())
+                    weights = work / "adapters.safetensors"
+                    if invalid == "empty":
+                        weights.write_bytes(b"")
+                    elif invalid == "nested":
+                        (work / "old").mkdir()
+                        weights.rename(work / "old" / weights.name)
+                    else:
+                        weights.unlink()
+                        weights.symlink_to(self.adapter / weights.name)
+            self.assertFalse(work.exists())
+            self.assertFalse(target.exists())
+
+    def test_selector_fit_preserves_the_first_complete_adapter(self):
+        target = self.root / "candidate"
+        with self.assertRaisesRegex(PromotionError, "already exists"):
+            with stage_selector_adapter(target) as slower:
+                with stage_selector_adapter(target) as first:
+                    for path in self.adapter.iterdir():
+                        (slower / path.name).write_bytes(b"other")
+                        (first / path.name).write_bytes(path.read_bytes())
+                    (first / "0000100_adapters.safetensors").write_bytes(b"checkpoint")
+        self.assertFalse(first.exists() or slower.exists())
+        self.assertEqual(adapter_digest(target), adapter_digest(self.adapter))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        for path in target.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "missing")
+        for occupied in (target, dangling):
+            with self.assertRaisesRegex(PromotionError, "already exists"):
+                with stage_selector_adapter(occupied):
+                    self.fail("training started at an occupied destination")
+        self.assertTrue(dangling.is_symlink())
+        self.assertEqual(adapter_digest(target), adapter_digest(self.adapter))
 
     def test_shadow_requires_pinned_model_bytes_and_selector_schema(self):
         from site_shadow import check_identity, snapshot_digest
