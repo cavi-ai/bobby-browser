@@ -70,6 +70,8 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("View order history", "View order 241"),
             ("Open invoice 10 for order 15", "View invoice 10"),
             ("Select ticket 004 or ticket 005", "View ticket #005"),
+            ("Open order 4172 or 4173", "View order 4173"),
+            ("Open order 4173", "View order #4172 / #4173"),
         ):
             with self.subTest(purpose=purpose, label=label):
                 req = request("follow")
