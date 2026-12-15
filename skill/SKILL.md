@@ -141,6 +141,13 @@ calls. Rules that govern every call:
   the field, and it never comes back. `invalidRequest` lists the names
   configured for the page's origin; `policyDenied` means that name belongs to
   another origin.
+- **An extension's approval window** (a wallet asking to connect or sign):
+  with the extension listed on the Chromium profile and
+  `executionPolicy: {extensionWindows: true}`, `click_and_wait_for_popup` on
+  the page's request button returns the window; read it and press its button
+  like any page. Its fields are withheld and never typed into: a locked window
+  is for the person to unlock. A window that opened while another session was
+  acting stays hidden and the wait says why.
 - **A control the accessibility tree does not name** (a button drawn on a
   canvas): with `visionAssist` and a detector configured, the vision window of
   an intent that clicks also offers detected on-screen controls, and a picked

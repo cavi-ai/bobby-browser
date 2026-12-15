@@ -1191,6 +1191,10 @@ pub struct ExecutionPolicy {
     /// manager for this session. Off by default; the agent never sees a value.
     #[serde(default)]
     pub password_manager: bool,
+    /// Whether this session may read and press the windows opened by the
+    /// extensions the operator listed for its browser. Off by default.
+    #[serde(default)]
+    pub extension_windows: bool,
     /// Name of the registered vision node this session escalates to.
     ///
     /// `None` means no escalation, and naming an unconfigured node declines, so

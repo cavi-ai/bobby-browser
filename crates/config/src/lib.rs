@@ -112,6 +112,39 @@ pub struct ChromiumProfileConfig {
     /// of the mock keychain. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub system_keychain: bool,
+    /// Ids of installed extensions whose own windows (connect, sign, approve)
+    /// sessions on this profile may drive once their `executionPolicy` opts in.
+    /// Empty by default. Password manager extensions are refused.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "extension_window_ids"
+    )]
+    pub extension_windows: Vec<String>,
+}
+
+/// Extensions that keep their own sign-in path; their windows are never driven.
+pub const PASSWORD_MANAGER_EXTENSION_IDS: &[&str] = &["aeblfdkhhhdcdjpifhhbdiojplfjncoa"];
+
+fn extension_window_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let ids = Vec::<String>::deserialize(deserializer)?;
+    for id in &ids {
+        if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
+            return Err(D::Error::custom(format!(
+                "extensionWindows entry {id:?} is not an extension id (32 letters a-p)"
+            )));
+        }
+        if PASSWORD_MANAGER_EXTENSION_IDS.contains(&id.as_str()) {
+            return Err(D::Error::custom(format!(
+                "extensionWindows entry {id} is a password manager, which keeps its own sign-in path"
+            )));
+        }
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,6 +970,29 @@ scheduler_journal_path = "s"
         assert!(!serde_json::to_string(&without)
             .unwrap()
             .contains("chromium"));
+    }
+
+    #[test]
+    fn a_chromium_profile_lists_only_real_non_password_manager_extensions() {
+        let profile = |ids: serde_json::Value| {
+            serde_json::from_value::<BrowserSelectionConfig>(serde_json::json!({
+                "chromium": [{ "profileId": "p", "profileDir": "/p", "extensionWindows": ids }]
+            }))
+        };
+        let listed = profile(serde_json::json!(["mgkhaghdpkjmppcmnkfdedceidnbemnm"])).unwrap();
+        assert_eq!(
+            listed.chromium[0].extension_windows,
+            vec!["mgkhaghdpkjmppcmnkfdedceidnbemnm"]
+        );
+        let unlisted = profile(serde_json::json!([])).unwrap();
+        assert!(!serde_json::to_string(&unlisted)
+            .unwrap()
+            .contains("extensionWindows"));
+        let not_an_id = profile(serde_json::json!(["Wallet"])).unwrap_err();
+        assert!(not_an_id.to_string().contains("not an extension id"));
+        let manager =
+            profile(serde_json::json!(crate::PASSWORD_MANAGER_EXTENSION_IDS)).unwrap_err();
+        assert!(manager.to_string().contains("password manager"));
     }
 
     #[test]

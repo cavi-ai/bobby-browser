@@ -4,6 +4,7 @@ pub mod control_action_fill;
 pub mod credentials;
 mod engine;
 mod engine_features;
+mod extension_windows;
 mod page_behavior;
 mod worker_failure;
 pub use engine::*;

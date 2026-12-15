@@ -2673,19 +2673,51 @@ async fn collect_candidates_merged(
     };
 
     let mut owners = HashMap::new();
-    if !options.pierce_roots {
-        return Ok((candidates, owners));
-    }
-    let closed_roots = discover_closed_shadow_roots(page, scope, shadow_hosts).await?;
-    for root in closed_roots {
-        let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-        let mut nested = collect_candidates_within(&root, &[], nested_scope, options).await?;
-        for candidate in &nested {
-            owners.insert(candidate.id.clone(), Arc::clone(&root));
+    if options.pierce_roots {
+        let closed_roots = discover_closed_shadow_roots(page, scope, shadow_hosts).await?;
+        for root in closed_roots {
+            let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
+            let mut nested = collect_candidates_within(&root, &[], nested_scope, options).await?;
+            for candidate in &nested {
+                owners.insert(candidate.id.clone(), Arc::clone(&root));
+            }
+            candidates.append(&mut nested);
         }
-        candidates.append(&mut nested);
+    }
+    if crate::chromium::is_extension_page(page).await {
+        candidates.iter_mut().for_each(withhold_field_contents);
     }
     Ok((candidates, owners))
+}
+
+/// An extension window's text field keeps its label but not its value, nor a
+/// name read from the text inside it.
+fn withhold_field_contents(candidate: &mut BrowserCandidate) {
+    let field = match candidate.tag.as_deref() {
+        Some("textarea") => true,
+        Some("input") => !matches!(
+            candidate.attributes.get("type").map(String::as_str),
+            Some("button" | "submit" | "reset" | "image" | "file" | "checkbox" | "radio")
+        ),
+        _ => matches!(
+            candidate.role.as_deref(),
+            Some("textbox" | "searchbox" | "spinbutton")
+        ),
+    };
+    if !field {
+        return;
+    }
+    candidate.text.clear();
+    candidate.name = [
+        candidate.label.as_deref(),
+        candidate.attributes.get("aria-label").map(String::as_str),
+        candidate.attributes.get("placeholder").map(String::as_str),
+        candidate.attributes.get("title").map(String::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| !name.trim().is_empty())
+    .map(str::to_owned);
 }
 
 /// Discovers every closed shadow root reachable within the given scope.
@@ -3551,6 +3583,20 @@ mod tests {
         ));
         assert!(!super::is_sign_in_control("button", "Dismiss banner"));
         assert!(!super::is_sign_in_control("StaticText", "Sign in"));
+    }
+
+    #[test]
+    fn every_password_manager_prompt_is_refused_as_an_extension_window() {
+        for frame in super::PASSWORD_MANAGER_PROMPT_FRAMES {
+            let id = frame
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.split('/').next())
+                .expect("a password manager prompt is an extension page");
+            assert!(
+                config::PASSWORD_MANAGER_EXTENSION_IDS.contains(&id),
+                "{id} may be listed in extensionWindows"
+            );
+        }
     }
 
     #[test]
