@@ -246,6 +246,9 @@ impl crate::InputEngine for ChromiumWorker {
         command: &TypeTextCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "type into").await);
+        }
         if let Some(expected) = &command.expected_url {
             let current = page
                 .url()
@@ -389,6 +392,10 @@ impl crate::InputEngine for ChromiumWorker {
         page_id: &PageId,
         command: &UploadFilesCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
+        let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "upload files to").await);
+        }
         let resolved_uploads = crate::upload::resolve_upload_sources(
             &command.paths,
             &self.upload_roots,
@@ -397,7 +404,6 @@ impl crate::InputEngine for ChromiumWorker {
             Some(&self.download_dir),
         )
         .await?;
-        let page = self.page_handle(page_id).await?;
         let browser = self.browser_handle().await?;
         let resolved = resolve_target_with_visibility(
             page_id,
@@ -436,6 +442,19 @@ impl crate::InputEngine for ChromiumWorker {
         page_id: &PageId,
         command: &ControlActionCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
+        let enters_text = !matches!(
+            command.action,
+            types::ControlAction::SetChecked { .. }
+                | types::ControlAction::SelectOne { .. }
+                | types::ControlAction::SelectMany { .. }
+                | types::ControlAction::Activate
+        );
+        if enters_text {
+            let page = self.page_handle(page_id).await?;
+            if is_extension_page(&page).await {
+                return Err(extension_page_refusal(&page, "type into").await);
+            }
+        }
         crate::control_action_fill::run(self, page_id, command).await
     }
 }

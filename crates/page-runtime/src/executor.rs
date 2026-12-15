@@ -227,6 +227,15 @@ impl PageRuntime {
                 .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
                 .await;
         }
+        if let Err(error) =
+            worker_pool::session_settings_or_default(lease.worker().session_settings())
+                .set_extension_windows_enabled(gate.extension_windows)
+                .await
+        {
+            return self
+                .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
+                .await;
+        }
         let page_state = match envelope.page_id.as_ref() {
             Some(page_id) => match self.get(page_id).await {
                 Ok(page) => Some(page),
@@ -272,10 +281,17 @@ impl PageRuntime {
             _ => None,
         };
         let pre_url = page_state.as_ref().and_then(|page| page.url.clone());
-        let (mut execution, lease_slot) = match self
+        // Every session's page commands count, opted in or not, so a window an
+        // extension opens is never credited to a session while another acts.
+        let activity = envelope
+            .page_id
+            .is_some()
+            .then(|| worker_pool::PageActivity::begin(Arc::clone(lease.worker())));
+        let ran = self
             .run_with_deadline(&envelope, &gate, workers, lease, page_state)
-            .await
-        {
+            .await;
+        drop(activity);
+        let (mut execution, lease_slot) = match ran {
             Ok(execution) => execution,
             Err(outcome) => return outcome,
         };

@@ -26,6 +26,9 @@ impl ExecutionContext<'_> {
         let _ = worker_pool::session_settings_or_default(revived.worker().session_settings())
             .set_humanization_enabled(self.gate.humanize)
             .await;
+        let _ = worker_pool::session_settings_or_default(revived.worker().session_settings())
+            .set_extension_windows_enabled(self.gate.extension_windows)
+            .await;
         if worker_pool::tabs_or_default(revived.worker().tabs())
             .open_page(page.id.clone())
             .await
