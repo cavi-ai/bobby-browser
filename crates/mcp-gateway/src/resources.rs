@@ -1206,10 +1206,11 @@ Chromium also searches one level of frames for unscoped intents. Use a
 control's zero-based `ordinal` only for a known occurrence on an unchanged page.
 
 For `intent_follow` on managed Chromium, if the intended link has a known
-destination, keep `role`, `accessibleName` and any frame path. Copy the
-node's full absolute HTTP or HTTPS `url` into `hints.attributes.href`,
-including the query and fragment. Omit the control's `ordinal` and leave
-`allowBestMatch` off. Chromium resolves relative links against the document
+destination, keep `role`, `accessibleName` and any frame path. Use only
+an HTTP or HTTPS URL without embedded credentials or private tokens.
+Copy the node's absolute `url` into `hints.attributes.href`, including the
+query and fragment. Keep URLs out of `purpose`. Omit the control's `ordinal`
+and leave `allowBestMatch` off. Chromium resolves relative links against the document
 base again before clicking. Keep `expectedState` for the final destination,
 which may differ after a redirect. If the link is still ambiguous, observe
 again before choosing an occurrence.
