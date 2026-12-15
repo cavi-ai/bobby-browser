@@ -207,19 +207,36 @@ fn ranked_link<'a>(
     if omitted > 0 {
         println!("options_omitted={omitted}");
     }
-    let inventory: Vec<_> = observed
+    // Rank the entire observation before consulting the reviewed answer.
+    // Duplicate names and links without URLs still occupy their original slots.
+    let rows: Vec<_> = observed
         .iter()
-        .copied()
-        .filter(|node| node["target"]["role"] == "link")
+        .map(|node| {
+            let target = &node["target"];
+            (target["role"].as_str(), target["accessibleName"].as_str())
+        })
         .collect();
-    // Keep duplicates and links without URLs. Only consult the reviewed answer
-    // after ranking the observed names in their original order.
-    let rows: Vec<_> = inventory
-        .iter()
-        .map(|n| (Some("link"), n["target"]["accessibleName"].as_str()))
-        .collect();
-    let order = intent_engine::near_miss_order(Some(&case.purpose), &rows);
-    let selected = inventory[*order.first().ok_or("no named links")?];
+    let purpose = Some(case.purpose.as_str());
+    // Check role filtering and original indices against the generic ranking
+    // on this same inventory, including controls beyond the prompt limit.
+    let generic = intent_engine::near_miss_order(purpose, &rows);
+    let checked_order = |role| -> Result<Vec<usize>, &'static str> {
+        let order = intent_engine::follow_order(purpose, role, &rows);
+        let expected = generic.iter().copied().filter(|&i| {
+            let (actual, name) = rows[i];
+            matches!(actual, Some("button" | "link"))
+                && (role.is_none() || actual == role)
+                && name.is_some_and(|s| !s.trim().is_empty())
+        });
+        if order.iter().copied().ne(expected) {
+            return Err("navigation ranking changed identity or role");
+        }
+        Ok(order)
+    };
+    checked_order(Some("button"))?;
+    checked_order(None)?;
+    let order = checked_order(Some("link"))?;
+    let selected = observed[*order.first().ok_or("no named links")?];
     if selected["target"]["accessibleName"] != case.label || selected["url"] != case.href {
         return Err("first-ranked link did not match the reviewed label and URL");
     }
@@ -228,9 +245,9 @@ fn ranked_link<'a>(
         &observed,
         &case.purpose,
         &selected["target"],
-        order.iter().map(|&index| inventory[index]),
+        order.iter().map(|&index| observed[index]),
     )?;
-    Ok((selected, inventory.len(), quality))
+    Ok((selected, order.len(), quality))
 }
 
 // Snapshot URLs are absolute. The DOM resolver checks the literal attribute,

@@ -18,8 +18,9 @@ pub use corpus::{
     ResolvedElement, VisionCorpus,
 };
 pub use engine::{
-    near_miss_order, submit_settlement, vision_gate_closed, IntentBrowser, IntentEngine,
-    IntentOutcome, VisionContext, VISION_CAPABILITY_GATE_MESSAGE, VISION_SESSION_GATE_MESSAGE,
+    follow_order, near_miss_order, submit_settlement, vision_gate_closed, IntentBrowser,
+    IntentEngine, IntentOutcome, VisionContext, VISION_CAPABILITY_GATE_MESSAGE,
+    VISION_SESSION_GATE_MESSAGE,
 };
 pub use http_vision::{
     HttpVisionAssist, StructuredExtractRequest, StructuredExtractor, VISION_TEXT_TIER_HEADER,
