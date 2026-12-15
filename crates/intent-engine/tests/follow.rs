@@ -486,8 +486,13 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
             candidates_after_click: blocked.then(|| vec![dialog("Existing"), dialog("Sign in")]),
             ..CallLog::default()
         }));
+        let mut details = link("Details");
+        details.attributes.insert("href".into(), "/details".into());
+        details
+            .attributes
+            .insert("aria-expanded".into(), "true".into());
         let browser = FakeBrowser {
-            candidates: Arc::new(vec![link("Details"), dialog("Existing")]),
+            candidates: Arc::new(vec![details, dialog("Existing")]),
             calls: calls.clone(),
             click_evidence: Vec::new(),
             wait_evidence: vec![Evidence::Wait {
@@ -516,6 +521,18 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
         assert_eq!(log.clicks.len(), 1);
         assert!(log.clicks[0].boundary);
         assert_eq!(log.clicks[0].expected_url.as_deref(), Some(url));
+        let selected = log.clicks[0].target.as_ref().unwrap();
+        assert_eq!(selected.ordinal, None);
+        assert_eq!(
+            selected.attributes,
+            BTreeMap::from([("href".into(), "/details".into())])
+        );
+        let mut changed = link("Details");
+        changed.attributes.insert("href".into(), "/other".into());
+        assert!(matches!(
+            dom_engine::resolve_candidates(selected, &[changed], &Default::default()).unwrap(),
+            dom_engine::ResolutionDecision::NotFound
+        ));
         assert_eq!(log.waits, std::slice::from_ref(&destination));
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.vision.accepted, u64::from(!blocked));
@@ -549,6 +566,47 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
             assert_eq!(record.wait_elapsed_ms, Some(84));
         }
     }
+}
+
+#[tokio::test]
+async fn stale_follow_constraints_do_not_fall_back_to_the_remaining_link() {
+    let browser = FakeBrowser {
+        candidates: Arc::new(vec![link("Details")]),
+        calls: Default::default(),
+        click_evidence: Vec::new(),
+        wait_evidence: Vec::new(),
+        wait_error: None,
+    };
+    let vision = VisionContext {
+        session_ok: true,
+        capability_ok: true,
+        assist: Some(Arc::new(Selector(Default::default()))),
+        ..VisionContext::default()
+    };
+    for ordinal in [None, Some(1)] {
+        let mut hints = IntentHints {
+            role: Some("link".into()),
+            accessible_name: Some("Details".into()),
+            ordinal,
+            ..Default::default()
+        };
+        if ordinal.is_none() {
+            hints.attributes.insert("href".into(), "/gone".into());
+        }
+        let command = IntentCommand::Follow(FollowIntent {
+            target_wait_ms: Some(0),
+            purpose: "Details".into(),
+            hints,
+            expected_destination: details_wait(),
+            boundary: false,
+        });
+        let result = IntentEngine::execute(&command, &PageId::new(), &browser, &vision).await;
+        let IntentOutcome::Failed { error, .. } = result else {
+            panic!("unexpected activation: {result:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TargetNotFound);
+    }
+    assert!(browser.calls.lock().unwrap().clicks.is_empty());
 }
 
 #[tokio::test]

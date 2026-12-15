@@ -178,14 +178,14 @@ def read_holdout(path, digest):
     return cases
 
 
-def verify_holdout(path, digest):
+def verify_holdout(path, digest, *, cart=False):
     cases = read_holdout(path, digest)
     provider = MlxV1Provider()
     checks = [blocked_indices(provider, row) for row in cases]
     assert provider._model is None
     report = {"windows_sha256": digest, "model_calls": 0, "groups": {}}
     predictions = None
-    if os.environ.get("BOBBY_SELECTOR_HOLDOUT") == "base":
+    if not cart and os.environ.get("BOBBY_SELECTOR_HOLDOUT") == "base":
         snapshot = Path(os.environ["BOBBY_SELECTOR_MODEL"])
         report["snapshot_sha256"] = snapshot_digest(snapshot)
         base = challenge_results(cases, snapshot, report["snapshot_sha256"])
@@ -216,7 +216,7 @@ def verify_holdout(path, digest):
             name = "refreshed" if refreshed else "static"
             report["groups"][f"{name}_{wording}"] = counts
     report["decisions"] = decisions
-    print("holdout", json.dumps(report, separators=(",", ":")))
+    print("cart-holdout" if cart else "holdout", json.dumps(report, separators=(",", ":")))
 
 
 def challenge_results(cases, snapshot, snapshot_sha, adapter=None, digest=None):
@@ -402,7 +402,7 @@ if __name__ == "__main__":
         raise RuntimeError("the selector fixture requires Python assertions")
     if sys.argv[1] == "--policy":
         verify_policy(Path(sys.argv[2]))
-    elif sys.argv[1] == "--holdout":
-        verify_holdout(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] in ("--holdout", "--cart-holdout"):
+        verify_holdout(Path(sys.argv[2]), sys.argv[3], cart=sys.argv[1] == "--cart-holdout")
     else:
         verify(Path(sys.argv[1]), *sys.argv[2:])

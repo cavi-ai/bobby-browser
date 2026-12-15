@@ -46,6 +46,11 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Save draft", "Discard changes"),
             ("Keep my changes without publishing", "Preview draft"),
             ("Save changes", "Preview changes"),
+            ("Save a PDF copy of the receipt", "Preview receipt"),
+            ("Remove the red pen from my cart", "Remove blue pen"),
+            ("Take the 250 ml bottle out of my basket", "Remove bottle, 500 ml"),
+            ("Delete the wool cap from my cart", "Save wool cap to favorites"),
+            ("Remove the ring in size 6.5", "Remove ring size 6"),
             ("Disable email notifications", "Edit email frequency"),
             ("Turn on push alerts", "Adjust push cadence"),
         ):
@@ -72,6 +77,15 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Keep changes without publishing", "Save draft"),
             ("Save changes", "Preview and save changes"),
             ("Save draft preview", "Preview draft"),
+            ("Save a PDF copy", "Preview and download PDF"),
+            ("Remove the grey hat from my cart", "Remove gray hat"),
+            ("Remove mint tea from cart", "Remove mint"),
+            ("Remove the 1 kg bag from my cart", "Remove bag 1000 g"),
+            ("Remove the 1.5 kg bag from my cart", "Remove bag 1.50kg"),
+            ("Remove the size 4 to 6 shirt", "Remove shirt size 6"),
+            ("Remove red or blue pens from cart", "Remove blue pens"),
+            ("Delete the red scarf from my cart", "Remove red and blue scarf"),
+            ("Remove blue highlights", "Remove red highlights"),
             ("Turn on push alerts", "Edit frequency and enable push alerts"),
             ("Edit email frequency", "Change email frequency"),
             ("View disabled alerts", "Open disabled alerts"),
@@ -88,6 +102,19 @@ class MlxV1ProviderTests(unittest.TestCase):
                 result = provider._response_for_index(req, 1)
                 self.assertEqual(result.confidence, 0.95)
                 self.assertEqual(result.action, {"kind": "clickCandidate", "index": 1})
+
+    def test_item_substitution_requires_evidence_in_the_current_window(self):
+        req = request("follow")
+        req.purpose = "Remove the lemon cookies from my basket."
+        provider = MlxV1Provider()
+        for names, expected in (
+            (["Remove lemon cookies", "Remove lemon bars"], [0.95, 0]),
+            (["Remove lemon bars", "Remove oat cookies", "Remove lemon cake"], [0, 0.95, 0]),
+            (["Remove lemon biscuits", "Remove lemon cake"], [0.95, 0.95]),
+        ):
+            req.context = VisionContext(candidates=[VisionContextCandidate("button", n) for n in names])
+            self.assertEqual([provider._response_for_index(req, i).confidence for i in range(len(names))],
+                             expected)
 
     def test_follow_checks_do_not_change_other_intents(self):
         for intent in ("locate", "fill", "extract", "submitAndVerify"):

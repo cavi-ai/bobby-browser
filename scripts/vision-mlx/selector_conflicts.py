@@ -18,6 +18,11 @@ _MINUTES = {"minute": 1, "hour": 60, "day": 1440, "week": 10080}
 _SCHEDULE = {"move", "reschedule", "shift", "delay", "postpone", "advance"}
 _DIRECTION = {"earlier": -1, "advance": -1, "later": 1, "delay": 1, "postpone": 1}
 _REPORT = {"download", "export", "preview"}
+_CART_END = re.compile(r" (?:from|out of) (?:(?:my|the|your) )?(?:shopping )?(?:cart|basket)$")
+_COLORS = frozenset("red orange yellow green blue purple pink black white brown gray".split())
+_COMPOUND = re.compile(r"\b(?:and|or|except|not|without|instead|but|then|unless|either|plus)\b|[/&;]")
+_MEASURE = re.compile(r"(?<![\w.,-])(\d+(?:\.\d+)?)[ -]?(ml|oz|kg|g|lb|cm|mm|pack|count)\b")
+_SIZE = re.compile(r"\bsize (\d+(?:\.\d+)?)(?= |$)")
 
 
 def _reference(text):
@@ -59,7 +64,61 @@ def _command(text):
     return text
 
 
-def follow_conflict(purpose: str, label: str) -> bool:
+def _item(text):
+    action, _, item = text.rstrip(".").partition(" ")
+    if action not in {"remove", "delete", "take"} or _COMPOUND.search(item) or " to " in item:
+        return None
+    if action == "take" and " out of " not in item:
+        return None
+    item = _CART_END.sub("", item).removeprefix("the ")
+    if not item or not re.fullmatch(r"[\w .,-]+", item):
+        return None
+    return re.sub(r"\bgrey\b", "gray", item).replace(", ", " ")
+
+
+def _measurements(item):
+    return [(float(n), unit) for n, unit in _MEASURE.findall(item)] + [
+        (float(n), "size") for n in _SIZE.findall(item)
+    ]
+
+
+def _cart_conflict(task, choice, names):
+    wanted = _item(task)
+    if not wanted:
+        return False
+    cart = _CART_END.search(task.rstrip("."))
+    if cart and re.fullmatch(r"save [\w -]+ to (?:my )?favorites", choice) and not _COMPOUND.search(choice):
+        return True
+    selected = _item(choice)
+    if not selected:
+        return False
+    # Compare a single measurement only within the same unit. Do not infer
+    # equivalence or disagreement from bare numbers or mixed dimensions.
+    a, b = _measurements(wanted), _measurements(selected)
+    if len(a) == len(b) == 1 and a[0][1] == b[0][1] and a != b:
+        return True
+    if not cart:
+        return False
+    left, right = set(wanted.split()), set(selected.split())
+    if _different(left & _COLORS, right & _COLORS):
+        return True
+    if a != b:
+        return False
+
+    # Require a parallel label confirming the variable word. A shorter name,
+    # a lone synonym or an omitted detail is not enough to veto a proposal.
+    common = left & right
+    if not common or len(left - right) != 1 or len(right - left) != 1:
+        return False
+    if not all(word.isalpha() for word in left ^ right):
+        return False
+    peers = [set(item.split()) for name in names if (item := _item(_command(name)))]
+    return any(left - right <= peer for peer in peers) and any(
+        peer & right == common and len(peer - common) == 1 for peer in peers
+    )
+
+
+def follow_conflict(purpose: str, label: str, names=()) -> bool:
     task, choice = _command(purpose), _command(label)
     if task == choice:
         return False
@@ -69,6 +128,8 @@ def follow_conflict(purpose: str, label: str) -> bool:
         return True
 
     action, proposed = task.partition(" ")[0], choice.partition(" ")[0]
+    if action in {"remove", "delete", "take"}:
+        return _cart_conflict(task, choice, names)
     if action in {"open", "view"} and proposed in {"cancel", "delete", "copy"}:
         return True
     if action in {"save", "keep"}:
@@ -80,7 +141,8 @@ def follow_conflict(purpose: str, label: str) -> bool:
     left, right = set(re.findall(r"\w+", task)), set(re.findall(r"\w+", choice))
     # A preview alone doesn't persist changes. Leave compound actions alone.
     if action in {"save", "keep"} and proposed == "preview":
-        return bool(left & {"draft", "changes"}) and "preview" not in left and not right & {"save", "keep"}
+        persist = left & {"draft", "changes"} or ("copy" in left and left & _FORMATS)
+        return bool(persist) and "preview" not in left and not right & {"save", "keep", "download", "export"}
     if action in _REPORT and proposed in _REPORT:
         return (
             (action == "preview") != (proposed == "preview")
