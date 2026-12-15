@@ -260,7 +260,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_fill_schema, args: IntentFillArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("Fill", "Reconciliable"), hints: (false, false, false, false) }
-    intent_follow { order: 16, title: "Follow link", description: "Prefer over click + wait_for. For unknown text use networkQuiet. On failure read postState if available. On targetAmbiguous check candidate ordinals. Vision can add outcomeReading. On needsReconciliation do not retry. Call recovery_status. Requires browser:mutate and intent:execute.",
+    intent_follow { order: 16, title: "Follow link", description: "Prefer over click + wait_for. For unknown text use networkQuiet. On failure read postState if available. For duplicate named Chromium links prefer a known public snapshot URL in hints.attributes.href without ordinal. Vision can add outcomeReading. On needsReconciliation do not retry. Call recovery_status. Requires browser:mutate and intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
