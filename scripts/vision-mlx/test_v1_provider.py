@@ -44,6 +44,10 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Delay pickup by 3 hours", "Move pickup 3 hours earlier"),
             ("Keep changes without publishing", "Publish draft"),
             ("Save draft", "Discard changes"),
+            ("Keep my changes without publishing", "Preview draft"),
+            ("Save changes", "Preview changes"),
+            ("Disable email notifications", "Edit email frequency"),
+            ("Turn on push alerts", "Adjust push cadence"),
         ):
             with self.subTest(purpose=purpose, label=label):
                 req = request("follow")
@@ -66,6 +70,10 @@ class MlxV1ProviderTests(unittest.TestCase):
             ("Move check-in one day later", "Delay check-in by 24 hours"),
             ("Move delivery 2 weeks later", "Postpone delivery by 14 days"),
             ("Keep changes without publishing", "Save draft"),
+            ("Save changes", "Preview and save changes"),
+            ("Save draft preview", "Preview draft"),
+            ("Turn on push alerts", "Edit frequency and enable push alerts"),
+            ("Edit email frequency", "Change email frequency"),
             ("View disabled alerts", "Open disabled alerts"),
             ("View order history", "View order 241"),
             ("Open invoice 10 for order 15", "View invoice 10"),

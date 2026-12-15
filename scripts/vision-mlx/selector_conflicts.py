@@ -8,6 +8,8 @@ _MONTHS = frozenset(
     "january february march april may june july august september october november december".split()
 )
 _CHANNELS = frozenset({"email", "push", "sms", "phone"})
+_ALERTS = {"alert", "alerts", "notification", "notifications"}
+_FREQUENCY = {"frequency", "cadence"}
 _REFERENCE = re.compile(
     r"\b(order|ticket|invoice|issue)(?: (?:number )?|(?=#))#? ?([a-z0-9]+(?:-[a-z0-9]+)*)\b"
 )
@@ -76,17 +78,24 @@ def follow_conflict(purpose: str, label: str) -> bool:
             return True
 
     left, right = set(re.findall(r"\w+", task)), set(re.findall(r"\w+", choice))
+    # A preview alone doesn't persist changes. Leave compound actions alone.
+    if action in {"save", "keep"} and proposed == "preview":
+        return bool(left & {"draft", "changes"}) and "preview" not in left and not right & {"save", "keep"}
     if action in _REPORT and proposed in _REPORT:
         return (
             (action == "preview") != (proposed == "preview")
             or _different(left & _FORMATS, right & _FORMATS)
             or _different(left & _MONTHS, right & _MONTHS)
         )
-    if action in {"enable", "disable"} and proposed in {"enable", "disable"}:
-        if action != proposed:
-            return True
-        if left & {"alert", "alerts", "notification", "notifications"}:
-            return _different(_channels(left), _channels(right))
+    if action in {"enable", "disable"}:
+        if proposed in {"enable", "disable"}:
+            if action != proposed:
+                return True
+            if left & _ALERTS:
+                return _different(_channels(left), _channels(right))
+        # Changing delivery frequency does not switch the notification on or off.
+        if proposed in {"edit", "change", "adjust"} and left & _ALERTS and not left & _FREQUENCY:
+            return bool(right & _FREQUENCY) and not right & {"enable", "disable", "on", "off"}
     if action in _SCHEDULE and proposed in _SCHEDULE:
         if _different(_durations(task), _durations(choice)):
             return True
