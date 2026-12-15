@@ -19,15 +19,28 @@ BOBBY_CHECK_SELECTOR_CORPUS=1 cargo test --locked -p runtime-tests \
   --test selector_live public_navigation -- --ignored --nocapture
 ~~~
 
-After destination verification, the check passes only the observed control
-labels, roles, ordinals, task and selection metadata to a local Python process
-in memory. It writes no corpus and makes no model calls. `corpus_quality`
-counts unique, ambiguous and missing targets separately. `vocabulary_ready`
-requires every displayed label and the task to survive the structural
-allowlist. `label_and_vocabulary_ready` also requires a usable index and a
-privacy check. These counts describe the projected observations only.
-Truncated snapshots and omitted options limit coverage. Training still
-requires independent review, site and visit evidence, and a held-out split.
+The Rust writer and the Python reviewer share `scripts/vision-mlx/selector_labels.json`.
+The writer trims each phrase and matches the entire string ignoring ASCII case.
+The `common` group preserves the original vocabulary. Additional phrases apply
+only to the declared link, button or task role. The writer emits canonical
+spelling or `[redacted]`. Review requires the exact canonical phrase in its
+allowed role. Keep the list limited to generic public interface text.
+
+After destination verification, the check sends the projected phrases, roles,
+ordinals and selection metadata to a local Python process in memory. Unknown
+labels keep their original positions. It writes no corpus and makes no model
+calls. Compare the two reports separately for the same visits.
+
+- `corpus_quality` measures the semantic selector's original five choices.
+- `corpus_link_quality` measures up to five ranked links from the navigation
+  check. This comparison leaves the runtime's semantic choices unchanged.
+
+Both reports count unique, ambiguous and missing targets separately.
+`vocabulary_ready` requires every displayed label and the task to survive
+redaction. `label_and_vocabulary_ready` also requires a usable index and a
+privacy check. Count a visit only once. Truncated observations and omitted
+options limit coverage. Training still requires independent review, site
+and visit evidence, and a held-out split.
 
 An ordinal or repeated role and name can identify a collision beyond the
 five displayed choices. The collector keeps the diagnostic
