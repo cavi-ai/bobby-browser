@@ -26,6 +26,68 @@ def request(intent_kind: str) -> ProposeRequest:
 
 
 class MlxV1ProviderTests(unittest.TestCase):
+    def test_follow_declines_explicit_conflicts_even_without_a_better_choice(self):
+        provider = MlxV1Provider()
+        for purpose, label in (
+            ("Download the July report as CSV", "Preview July CSV report"),
+            ("Download July CSV", "Download July PDF"),
+            ("Download July CSV", "Download June CSV"),
+            ("Disable email notifications", "Disable push notifications"),
+            ("Enable SMS alerts", "Turn off text alerts"),
+            ("Open order 4172", "View order #04172"),
+            ("Open order 4172", "Open order 14172"),
+            ("View ticket #AB-19", "Open ticket AB-91"),
+            ("Please click issue #72", "Open issue#27"),
+            ("Open order 4172", "Cancel order 4172"),
+            ("Move check-in one day later", "Move check-in one week later"),
+            ("Move check-in one day later", "Move check-out one day later"),
+            ("Delay pickup by 3 hours", "Move pickup 3 hours earlier"),
+            ("Keep changes without publishing", "Publish draft"),
+            ("Save draft", "Discard changes"),
+        ):
+            with self.subTest(purpose=purpose, label=label):
+                req = request("follow")
+                req.purpose = purpose
+                req.context = VisionContext(candidates=[VisionContextCandidate("button", label)])
+                result = provider._response_for_index(req, 0)
+                result.validate()
+                self.assertEqual(result.confidence, 0)
+                self.assertEqual(result.action["kind"], "clickCandidate")
+
+    def test_follow_preserves_equivalent_and_unspecified_details(self):
+        provider = MlxV1Provider()
+        for purpose, label in (
+            ("Open order 4172", "View order #4172"),
+            ("Download CSV", "Download July CSV"),
+            ("Download PDF or CSV", "Download CSV"),
+            ("Download the preview", "Download preview"),
+            ("Disable email notifications", "Turn off email alerts"),
+            ("Turn on SMS alerts", "Enable text notifications"),
+            ("Move check-in one day later", "Delay check-in by 24 hours"),
+            ("Move delivery 2 weeks later", "Postpone delivery by 14 days"),
+            ("Keep changes without publishing", "Save draft"),
+            ("View disabled alerts", "Open disabled alerts"),
+            ("View order history", "View order 241"),
+            ("Open invoice 10 for order 15", "View invoice 10"),
+            ("Select ticket 004 or ticket 005", "View ticket #005"),
+            ("Open order 4172 or 4173", "View order 4173"),
+            ("Open order 4173", "View order #4172 / #4173"),
+        ):
+            with self.subTest(purpose=purpose, label=label):
+                req = request("follow")
+                req.purpose = purpose
+                req.context.candidates[1].name = label
+                result = provider._response_for_index(req, 1)
+                self.assertEqual(result.confidence, 0.95)
+                self.assertEqual(result.action, {"kind": "clickCandidate", "index": 1})
+
+    def test_follow_checks_do_not_change_other_intents(self):
+        for intent in ("locate", "fill", "extract", "submitAndVerify"):
+            req = request(intent)
+            req.purpose = "Download CSV"
+            req.context.candidates[1].name = "Preview CSV"
+            self.assertEqual(MlxV1Provider()._response_for_index(req, 1).confidence, 0.95)
+
     def test_exact_action_conflict_preserves_order_and_declines_the_other_action(self):
         sys.path.insert(0, str(pathlib.Path(__file__).parent / "training"))
         from mlx_finetune import build_v1_prompt
