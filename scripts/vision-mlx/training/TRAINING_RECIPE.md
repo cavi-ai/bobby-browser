@@ -69,9 +69,10 @@ scores the selector's original answers separately from the receipts. A correct
 answer on the validation layout counts toward accuracy on the return visit,
 but that layout remains ineligible for routing. The fixture also runs the
 training preflight with the local snapshot. Expect one target and one absence
-in training and one target in validation. Changing the iteration count while
-reusing that preflight digest must stop the training command before MLX loads.
-The test discards the files without fitting or activating an adapter.
+in training and one target in validation. The fixture decodes the actual MLX
+batches and checks every answer against the reviewed decisions. It rejects a
+one-iteration budget, a changed budget under the same digest and a 32-token
+limit. The test discards the files without fitting or activating an adapter.
 
 The V1 prompt version `BOBBY-VISION/1-structural-2` clarifies the requested
 name when one exact label also starts a longer action. A conflicting
@@ -141,8 +142,15 @@ python training/corpus_lint.py --input "$PRIVATE/layout/oos_train.jsonl"
 
 The input needs at least two independent run and layout groups. After the
 split and deduplication, training must still contain a verified target and
-a confirmed absence. Validation can contain just one class. A batch must fit
-both partitions. Keep reserved visits and unseen layouts out of this input.
+a confirmed absence. Validation can contain just one class. Keep reserved
+visits and unseen layouts out of this input.
+
+MLX drops incomplete batches. Choose a batch size that divides both selected
+counts exactly. For example, six training rows and four validation rows allow
+batch sizes one and two. At size two, budget at least three iterations for
+one pass over training. Site training and shadow evaluation reject settings
+that cannot cover the selected training rows. Validation loss can still sample
+the available batches according to `val_batches`.
 
 Supply the trusted profile and origin
 digests from the authorized runtime scope, never a page or model response.
@@ -160,12 +168,21 @@ python training/mlx_finetune.py --preflight --schema v1 --model "$MODEL" --snaps
 ```
 
 Check `train` and `validation` for the selected counts, `duplicates` for
-removed repeats and `max_batch_size` for the smaller partition size.
-Review the requested `iters`, `batch_size` and split `seed`.
+removed repeats and `max_batch_size` for the largest common divisor.
+Check `min_iters` for the requested `batch_size` against the approved budget.
+Review the requested `iters` and split `seed`.
 The command hashes the input and local snapshot without importing MLX,
 loading the model or writing an adapter. A successful check confirms input
 support only. It cannot establish model compatibility or a quality gain.
 If training lacks either class, collect and review more independent examples.
+
+In the MLX environment, use `--preflight-tokens` in place of `--preflight`
+to check the actual chat template, prompt mask and answers. This loads the
+local tokenizer and reports `longest_sequence` and `max_seq_length` without
+loading model weights or fitting an adapter. If the limit would truncate a
+row, the command reports the minimum required length. Review the memory
+budget before increasing `--max-seq-length`. Site training runs the same
+checks and reuses the tokenized batches in memory.
 
 Save the reviewed `preflight_sha256` as `PREFLIGHT_SHA`. It covers the profile
 and origin, exact corpus bytes, ordered split, prompt version, model identifier,

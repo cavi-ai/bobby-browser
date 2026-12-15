@@ -12,7 +12,7 @@ from pathlib import Path
 
 from corpus_lint import lint
 from selector_metrics import validate_metrics
-from mlx_finetune import load_snapshot, training_manifest
+from mlx_finetune import check_site_batches, load_snapshot, training_manifest
 from corpus_split import split_manifest
 
 
@@ -112,6 +112,11 @@ def check_training(metadata, rows, digest):
             or metadata.get("train_examples") != len(train)
             or metadata.get("valid_examples") != len(valid)):
         raise PromotionError("training selection does not match adapter metadata")
+    if any(row.get("corpus_schema") == "selector/1" for row in train + valid):
+        try:
+            check_site_batches(len(train), len(valid), metadata.get("batch_size"), metadata.get("iters"))
+        except ValueError as error:
+            raise PromotionError(str(error)) from error
     return train
 
 
