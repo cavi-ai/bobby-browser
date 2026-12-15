@@ -20,8 +20,13 @@ _REPORT = {"download", "export", "preview"}
 
 def _reference(text):
     # Compare IDs as strings, including leading zeroes, only for the same object.
-    refs = [(kind, value) for kind, value in _REFERENCE.findall(text) if any(c.isdigit() for c in value)]
-    return refs[0] if len(refs) == 1 else None
+    match = _REFERENCE.search(text)
+    if not match or not any(c.isdigit() for c in match[2]):
+        return None
+    # Another number can be an alternative without the noun ("order 7 or 8").
+    if re.search(r"\d", text[:match.start()]) or re.search(r"\d", text[match.end():]):
+        return None
+    return match.groups()
 
 
 def _durations(text):
