@@ -213,43 +213,65 @@ fn known<'a>(value: &str, vocabulary: &[&'a str]) -> &'a str {
         .unwrap_or("[redacted]")
 }
 
-// Match entire phrases. Never echo an untrusted suffix or let a sequence of
-// individually permitted words reconstruct arbitrary page text.
-const LABELS: &[&str] = &[
-    "Continue",
-    "Cancel",
-    "Save",
-    "Next",
-    "Back",
-    "Submit",
-    "Close",
-    "Open",
-    "Search",
-    "Settings",
-    "Account",
-    "Profile",
-    "Home",
-    "Menu",
-    "Help",
-    "Done",
-    "Email",
-    "Name",
-    "First name",
-    "Last name",
-    "Address",
-    "City",
-    "Country",
-    "Sign in",
-    "Sign out",
-    "Create account",
-    "Add to cart",
-    "Checkout",
-    "Apply",
-    "Click Continue",
-    "Continue to checkout",
-    "Proceed to checkout",
-    "Open settings",
-];
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectorLabels {
+    common: Vec<String>,
+    link: Vec<String>,
+    button: Vec<String>,
+    purpose: Vec<String>,
+}
+
+impl SelectorLabels {
+    fn load() -> Self {
+        let labels: Self = serde_json::from_str(include_str!(
+            "../../../scripts/vision-mlx/selector_labels.json"
+        ))
+        .expect("invalid embedded selector vocabulary");
+        let mut seen = std::collections::HashSet::new();
+        for label in labels
+            .common
+            .iter()
+            .chain(&labels.link)
+            .chain(&labels.button)
+            .chain(&labels.purpose)
+        {
+            assert!(
+                !label.is_empty()
+                    && label.len() <= 64
+                    && label.trim() == label
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'&'))
+                    && seen.insert(label.to_ascii_lowercase()),
+                "invalid or repeated selector phrase"
+            );
+        }
+        labels
+    }
+}
+
+/// Canonical label written to structural captures. A missing role denotes a
+/// task description. New navigation phrases are limited to their declared use.
+/// Match whole phrases only. Never echo a suffix or assemble arbitrary text.
+pub fn selector_label(value: &str, role: Option<&str>) -> &'static str {
+    static LABELS: std::sync::OnceLock<SelectorLabels> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(SelectorLabels::load);
+    let scoped = match role {
+        None => labels.purpose.as_slice(),
+        Some("link") => labels.link.as_slice(),
+        Some("button") => labels.button.as_slice(),
+        _ => &[],
+    };
+    let phrase = value.trim();
+    labels
+        .common
+        .iter()
+        .chain(scoped)
+        .find(|label| label.eq_ignore_ascii_case(phrase))
+        .map(String::as_str)
+        .unwrap_or("[redacted]")
+}
 
 impl SelectorScope {
     fn project(&self, record: &CorpusRecord) -> Value {
@@ -270,7 +292,10 @@ impl SelectorScope {
         let candidates: Vec<_> = record
             .context_candidates
             .iter()
-            .map(|c| json!({"role": known(&c.role, &roles), "name": known(&c.name, LABELS)}))
+            .map(|c| {
+                let role = known(&c.role, &roles);
+                json!({"role":role, "name":selector_label(&c.name, Some(role))})
+            })
             .collect();
         let intent = if types::candidate_action_kinds_for_intent(&record.intent_kind).is_some() {
             &record.intent_kind
@@ -283,7 +308,7 @@ impl SelectorScope {
             "privacyVersion": 1,
             "runId": self.run,
             "timestamp": types::WireTimestamp::now().rfc3339_millis(),
-            "purpose": known(&record.purpose, LABELS),
+            "purpose": selector_label(&record.purpose, None),
             "intentKind": intent,
             "stuck": known(&record.stuck, &["targetMissing", "targetAmbiguous", "obstructionSuspected", "verifyNoDomSignal", "challengePresent"]),
             "contextCandidates": candidates,
@@ -742,6 +767,28 @@ mod tests {
         assert!(!health.torn_tail);
         assert_eq!(health.corrupt_line, None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn selector_vocabulary_preserves_phrase_scope() {
+        let labels = SelectorLabels::load();
+        for (scope, phrases) in [
+            (Some("link"), labels.link),
+            (Some("button"), labels.button),
+            (None, labels.purpose),
+        ] {
+            assert!(!phrases.is_empty());
+            for phrase in phrases {
+                for role in [Some("link"), Some("button"), Some("textbox"), None] {
+                    let expected = if role == scope {
+                        phrase.as_str()
+                    } else {
+                        "[redacted]"
+                    };
+                    assert_eq!(selector_label(&phrase.to_ascii_lowercase(), role), expected);
+                }
+            }
+        }
     }
 
     #[test]

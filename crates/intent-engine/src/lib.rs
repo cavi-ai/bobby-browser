@@ -14,8 +14,8 @@ mod vision;
 pub use compiler::{compile_intent, CompileError, ExtractFieldPlan, IntentPlan};
 pub use corpus::{
     sanitize_corpus_action, sanitize_corpus_label, sanitize_corpus_model, sanitize_corpus_url,
-    selector_target_exclusion, CorpusCandidate, CorpusHealth, CorpusRecord, ResolvedElement,
-    VisionCorpus,
+    selector_label, selector_target_exclusion, CorpusCandidate, CorpusHealth, CorpusRecord,
+    ResolvedElement, VisionCorpus,
 };
 pub use engine::{
     near_miss_order, submit_settlement, vision_gate_closed, IntentBrowser, IntentEngine,
