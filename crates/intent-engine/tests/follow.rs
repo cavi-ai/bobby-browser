@@ -221,6 +221,58 @@ async fn follow_clicks_target_then_waits_for_destination_without_boundary() {
 }
 
 #[tokio::test]
+async fn follow_numbers_only_unfiltered_exact_duplicates_without_clicking() {
+    for (other, filtered, enabled, expected) in [
+        ("Details", false, true, [Some(0), Some(1)]),
+        ("Details", true, true, [None, None]),
+        ("Details", false, false, [None, None]),
+        ("Details ", false, true, [None, None]),
+    ] {
+        let mut candidates = vec![link("Details"), link(other)];
+        candidates[1].id = "second".into();
+        candidates[1].state.enabled = enabled;
+        let mut command = follow("Details", Some("link"), details_wait(), false);
+        if filtered {
+            let IntentCommand::Follow(intent) = &mut command else {
+                unreachable!()
+            };
+            intent.hints.accessible_name = Some("Details".into());
+            intent
+                .hints
+                .attributes
+                .insert("title".into(), "Item".into());
+            for candidate in &mut candidates {
+                candidate.attributes = intent.hints.attributes.clone();
+            }
+        }
+        let browser = FakeBrowser {
+            candidates: Arc::new(candidates),
+            calls: Arc::default(),
+            click_evidence: vec![],
+            wait_evidence: vec![],
+            wait_error: None,
+        };
+        let outcome = IntentEngine::execute(
+            &command,
+            &PageId::new(),
+            &browser,
+            &VisionContext::default(),
+        )
+        .await;
+        let IntentOutcome::Failed { error, evidence } = outcome else {
+            panic!("expected ambiguity, got {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TargetAmbiguous);
+        let Some(Evidence::IntentExecution { record }) = evidence.last() else {
+            panic!("missing resolution evidence {evidence:?}");
+        };
+        let ordinals: Vec<_> = record.candidates.iter().map(|row| row.ordinal).collect();
+        assert_eq!(ordinals, expected);
+        assert!(browser.calls.lock().unwrap().clicks.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn follow_keeps_the_ordinal_for_a_candidate_without_a_css_identity() {
     let calls = Arc::new(Mutex::new(CallLog::default()));
     let expected_destination = details_wait();

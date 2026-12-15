@@ -116,10 +116,10 @@ def follow_request(row):
 def verify_policy(root):
     # Enumerate possible indices after independent browser verification. Neither
     # the model nor its previous answers decide which choices get inspected.
-    cases = read_challenges(root, [], pairs=9)
+    cases = read_challenges(root, [], pairs=11)
     provider = MlxV1Provider()
     results = []
-    for i, row in enumerate(cases):
+    for row in cases:
         request = follow_request(row)
         expected = row["expected"]
         blocked = []
@@ -131,17 +131,7 @@ def verify_policy(root):
             else:
                 assert response.confidence == SELECTION_POLICY_SCORE
                 assert response.action == {"kind": "clickCandidate", "index": index}
-        if expected == -1:
-            # Each pair replaces its target with an explicit contradiction.
-            present = layout(cases[i - 1])
-            absent = layout(row)
-            replacement, = set(absent) - set(present)
-            assert absent.index(replacement) in blocked, row["id"]
-        else:
-            assert expected not in blocked, row["id"]
-        # All distractors in the four appended pairs are explicit conflicts.
-        if i >= 10:
-            assert len(blocked) == (5 if expected == -1 else 4), row["id"]
+        assert blocked == [i for i in range(len(request.context.candidates)) if i != expected], row["id"]
         results.append({"id": row["id"], "expected": expected, "blocked": blocked})
     assert provider._model is None
     print("policy", json.dumps(results, separators=(",", ":")))

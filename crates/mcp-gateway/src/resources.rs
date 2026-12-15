@@ -859,9 +859,12 @@ tools most likely to produce it.
   iframe, the intent tools cannot reach it -- intents resolve in the main
   frame only; use a primitive (`click`, `type_text`, `control_action`) with
   a `framePath` on the target instead.
-- `targetAmbiguous` -- the description or selector matched more than one
-  candidate. Repair: narrow the purpose or hints until exactly one candidate
-  matches, or explicitly allow best-match resolution.
+- `targetAmbiguous` -- narrow the hints. For identical links or buttons,
+  `intent_follow` can return zero-based ordinals in
+  `intentExecution.record.candidates`. If the page is unchanged and you
+  know which occurrence is intended, add its ordinal to the same hints
+  and keep the expected destination. Otherwise observe to disambiguate.
+  Never infer an ordinal from the position in a candidate list.
 - `frameNotFound` -- a step in the target's frame path didn't resolve to a
   child frame, including the page having no main frame at all. Repair:
   re-resolve the target from a fresh snapshot.
