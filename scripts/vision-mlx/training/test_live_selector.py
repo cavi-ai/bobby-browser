@@ -25,8 +25,10 @@ def check_visit(visit, source):
     recognized.extend(approved_label(c["name"], c["role"]) for c in controls)
     assert recognized[0] or visit["purpose"] == "[redacted]"
     assert all(ok or c["name"] == "[redacted]" for ok, c in zip(recognized[1:], controls))
+    distinct = {(c["role"], c["name"]) for c, ok in zip(controls, recognized[1:]) if ok}
     counts = Counter(
         visits=1, controls=len(controls), recognized_controls=sum(recognized[1:]),
+        distinct_recognized_controls=len(distinct),
         recognized_purposes=int(recognized[0]), vocabulary_ready=int(all(recognized)),
     )
     if target is None:
@@ -80,10 +82,32 @@ def main():
         raise RuntimeError("live checks require assertions")
     visits = json.load(sys.stdin)
     assert visits
-    for source, report in (("semantic", "corpus_quality"), ("links", "corpus_link_quality")):
+    inventory = Counter(visits=len(visits))
+    for visit in visits:
+        observed = visit["inventory"]
+        assert set(observed) == {"controls", "recognized_controls", "recognized_unique_controls"}
+        assert 0 <= observed["recognized_unique_controls"] <= observed["recognized_controls"] <= observed["controls"]
+        inventory.update(observed)
+        original, grouped = visit["semantic"], visit["grouped"]
+        if original["index"] is not None:
+            # A repeated label can move earlier but cannot acquire an identity.
+            assert grouped["identity"] == original["identity"]
+            assert grouped["index"] <= original["index"]
+            if original["identity"] == "unique":
+                selected = original["candidates"][original["index"]]
+                assert grouped["candidates"][grouped["index"]] == selected
+    print("corpus_inventory", json.dumps(inventory, sort_keys=True))
+    for source, report in (
+        ("semantic", "corpus_quality"),
+        ("grouped", "corpus_grouped_quality"),
+        ("links", "corpus_link_quality"),
+    ):
         totals = Counter(label_and_vocabulary_ready=0)
         for visit in visits:
-            totals.update(check_visit(visit, source))
+            counts = check_visit(visit, source)
+            assert counts["controls"] <= visit["inventory"]["controls"]
+            assert counts["recognized_controls"] <= visit["inventory"]["recognized_controls"]
+            totals.update(counts)
         print(report, json.dumps(totals, sort_keys=True))
 
 

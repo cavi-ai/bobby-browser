@@ -431,16 +431,15 @@ impl ContextGraph {
         }
     }
 
-    /// The observed controls a provider may choose among for `description`:
-    /// up to [`SEMANTIC_WINDOW`] named targets in near-miss order, with the
-    /// generation they were observed under. `None` when nothing current was
-    /// observed or no control qualifies.
+    /// The original near-miss ranking, including repeated occurrences.
+    /// For provider indices use [`SemanticWindow::capture`] and
+    /// [`SemanticWindow::resolve`] on the same window.
     pub fn semantic_window(
         &self,
         page: &PageId,
         description: &str,
     ) -> Option<(u64, Vec<AccessibilityTarget>)> {
-        let window = SemanticWindow::capture(self, page, description)?;
+        let window = SemanticWindow::rank(self, page, description, WindowOrder::Original)?;
         window
             .is_current()
             .then_some((window.generation, window.targets))
@@ -455,8 +454,13 @@ impl ContextGraph {
     }
 }
 
-/// A provider sees role and name only. Preserve its indices, but never turn
-/// an indistinguishable row into a bound target using hidden frame or ordinal data.
+enum WindowOrder {
+    Original,
+    DistinctLabels,
+}
+
+/// A provider sees role and name only. Give each label one prompt slot,
+/// but never bind a repeated label by its hidden frame or ordinal.
 pub struct SemanticWindow<'a> {
     graph: &'a ContextGraph,
     page: &'a PageId,
@@ -468,6 +472,15 @@ pub struct SemanticWindow<'a> {
 
 impl<'a> SemanticWindow<'a> {
     pub fn capture(graph: &'a ContextGraph, page: &'a PageId, description: &str) -> Option<Self> {
+        Self::rank(graph, page, description, WindowOrder::DistinctLabels)
+    }
+
+    fn rank(
+        graph: &'a ContextGraph,
+        page: &'a PageId,
+        description: &str,
+        order: WindowOrder,
+    ) -> Option<Self> {
         // Rank outside the graph-wide lock. Release the tree before awaiting a provider.
         let (generation, recorded_seq, nodes) = {
             let pages = graph.lock();
@@ -495,27 +508,41 @@ impl<'a> SemanticWindow<'a> {
             })
             .collect::<Vec<_>>();
         let mut selectable = [false; SEMANTIC_WINDOW];
-        let mut targets = Vec::with_capacity(SEMANTIC_WINDOW);
-        for index in intent_engine::near_miss_order(Some(description), &rows)
-            .into_iter()
-            .take(SEMANTIC_WINDOW)
-        {
+        let mut targets: Vec<AccessibilityTarget> = Vec::with_capacity(SEMANTIC_WINDOW);
+        for index in intent_engine::near_miss_order(Some(description), &rows) {
             let target = observed[index];
-            // Ordinals can indicate a duplicate outside a truncated observation.
-            // Separate frames can also contain identical, unnumbered controls.
-            selectable[targets.len()] = intent_engine::selector_target_exclusion(
-                &target.role,
-                &target.accessible_name,
-                observed.iter().map(|other| {
-                    (
-                        other.role.as_str(),
-                        other.accessible_name.as_str(),
-                        other.ordinal.is_some(),
+            // Group before truncation. Keep the first ranked spelling and
+            // backfill in order. Only the five retained labels need comparing.
+            if matches!(order, WindowOrder::DistinctLabels)
+                && targets.iter().any(|prior| {
+                    intent_engine::same_selector_label(
+                        (&prior.role, &prior.accessible_name),
+                        (&target.role, &target.accessible_name),
                     )
-                }),
-            )
-            .is_none();
+                })
+            {
+                continue;
+            }
+            // The raw diagnostic view never resolves indices. For the prompt,
+            // even an ordinal on a lone visible row can signal a hidden sibling.
+            if matches!(order, WindowOrder::DistinctLabels) && target.ordinal.is_none() {
+                selectable[targets.len()] = intent_engine::selector_target_exclusion(
+                    &target.role,
+                    &target.accessible_name,
+                    observed.iter().map(|other| {
+                        (
+                            other.role.as_str(),
+                            other.accessible_name.as_str(),
+                            other.ordinal.is_some(),
+                        )
+                    }),
+                )
+                .is_none();
+            }
             targets.push(target.clone());
+            if targets.len() == SEMANTIC_WINDOW {
+                break;
+            }
         }
         (!targets.is_empty()).then_some(Self {
             graph,
@@ -527,6 +554,8 @@ impl<'a> SemanticWindow<'a> {
         })
     }
 
+    /// Display order only. A repeated label occupies one blocked slot.
+    /// Only [`Self::resolve`] can turn a prompt index into an answer.
     pub fn targets(&self) -> &[AccessibilityTarget] {
         &self.targets
     }

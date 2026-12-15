@@ -26,16 +26,34 @@ only to the declared link, button or task role. The writer emits canonical
 spelling or `[redacted]`. Review requires the exact canonical phrase in its
 allowed role. Keep the list limited to generic public interface text.
 
-After destination verification, the check sends the projected phrases, roles,
-ordinals and selection metadata to a local Python process in memory. Unknown
-labels keep their original positions. It writes no corpus and makes no model
-calls. Compare the two reports separately for the same visits.
+After destination verification, the check sends aggregate counts and the
+three projected windows to a local Python process in memory. Unknown labels
+keep their original positions. It writes no corpus and makes no model calls.
+
+`corpus_inventory` counts all observed controls, including options present
+in the snapshot. `recognized_controls` counts approved labels in their
+declared roles. `recognized_unique_controls` counts the subset with no
+ordinal and no repeated role and name anywhere in that observation. Only
+counts cross the process boundary for controls outside the windows.
+
+Compare the three window reports separately for the same visits.
 
 - `corpus_quality` measures the semantic selector's original five choices.
+- `corpus_grouped_quality` measures the current semantic prompt. It keeps
+  the first ranked spelling of each role and name, ignoring case and
+  whitespace differences. Repeated labels occupy one blocked slot. Later
+  distinct labels fill the remaining slots. The selector checks the full
+  observation for ambiguity before accepting a choice.
 - `corpus_link_quality` measures up to five ranked links from the navigation
   check. This comparison leaves the runtime's semantic choices unchanged.
 
-Both reports count unique, ambiguous and missing targets separately.
+Each report uses its own indices. Never reuse a position from one window
+in another or group redacted labels together. A destination verified by
+the browser cannot disambiguate a text-only choice.
+
+Each window report counts unique, ambiguous and missing targets separately.
+`distinct_recognized_controls` counts each approved role and name once per
+window, even when repeated controls make that label ambiguous.
 `vocabulary_ready` requires every displayed label and the task to survive
 redaction. `label_and_vocabulary_ready` also requires a usable index and a
 privacy check. Count a visit only once. Truncated observations and omitted
