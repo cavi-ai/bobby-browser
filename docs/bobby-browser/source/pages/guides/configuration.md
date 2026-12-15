@@ -57,6 +57,16 @@ Start that Chrome with `--remote-debugging-port=0` to share it while it runs.
 
 Chrome launched by bobby uses a mock keychain and a basic password store by default. Set `"systemKeychain": true` on a listed profile to launch its Chrome with the system keychain and password store, so passwords and cookies the profile encrypted with them stay readable. The setting applies only to a Chrome bobby launches; disposable profiles always use the mock keychain.
 
+An installed extension can open its own window to approve a request, such as a wallet asking to connect, sign, add a network or send a transaction. List the extension ids whose windows sessions may drive on the listed profile:
+
+```json
+{"profileId": "signed-in", "profileDir": "/path/to/chrome-profile", "extensionWindows": ["<32-letter extension id>"]}
+```
+
+The list is empty by default and password manager ids are refused. A session also needs `executionPolicy.extensionWindows`. A listed extension window appears in `page_list` when Chromium reports a live opener tab owned by the session. `click_and_wait_for_popup` can return it when the clicked tab is its opener. Snapshots, intents, clicks and screenshots work on these windows. If Chromium supplies no opener, a person handles the window directly in Chrome.
+
+Field values in extension windows are never returned or typed into. Snapshots read `[redacted]`, extractions return no field text, and screenshots cover the fields. The runtime refuses `type_text`, text control actions, `evaluate_javascript`, `pdf`, `click_and_wait_for_download`, value waits and attribute reads. A window with a password field is reported as locked, for a person to unlock. `navigate` and `page_open` refuse `chrome-extension://` URLs.
+
 With `headless = true`, shared-profile attachment requires the browser process's first switch to be `--headless` or `--headless=new`, following an unambiguous executable path. Bobby places that switch first when launching a headless profile, including through a shell launcher. A headed browser, unavailable mode information or an ambiguous legacy/manual command line is refused before a page opens. The existing browser is left running. If no DevTools endpoint answers, Bobby launches Chrome only without ownership markers or after proving the local singleton owner is dead. Live, foreign-host and unverified owners are left untouched. Release the existing browser before starting the same profile headlessly; restarting Bobby alone does not change a shared browser's mode. A headed and headless browser cannot concurrently own the same profile directory.
 
 For headless Chromium work, check `runtime_info.capabilities` for `headless-chromium` before `workflow_start`. It is present only when the running default worker selection enforces headless Chromium for every candidate; headed, unknown or mixed-engine fallbacks do not advertise it. This reflects the running factory, not a later edit to `config.toml`. Completed workflow startup then proves the attachment check passed. The normal browser-selection precedence still applies, including `AUTOMATION_RUNTIME_BROWSER_SELECTION` overrides.

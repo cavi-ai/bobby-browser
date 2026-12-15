@@ -1768,7 +1768,8 @@ fn compose_worker_factory_inner(
         {
             Some(profile) => chromium_factory
                 .with_durable_profile_dir(profile.profile_dir.clone())
-                .with_system_keychain(profile.system_keychain),
+                .with_system_keychain(profile.system_keychain)
+                .with_extension_windows(profile.extension_windows.clone()),
             None => chromium_factory.with_durable_profile(profile_id),
         };
     }

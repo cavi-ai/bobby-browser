@@ -45,6 +45,9 @@ pub struct SessionGate {
     pub fingerprint: bool,
     pub humanize: bool,
     pub collect_training_data: bool,
+    /// The session may drive windows opened by the extensions the operator
+    /// listed for its browser.
+    pub extension_windows: bool,
     /// The outcome of resolving this session's named vision node.
     pub vision_node: NodeSelection,
 }
@@ -105,6 +108,7 @@ impl std::fmt::Debug for SessionGate {
             .field("fingerprint", &self.fingerprint)
             .field("humanize", &self.humanize)
             .field("collect_training_data", &self.collect_training_data)
+            .field("extension_windows", &self.extension_windows)
             .field("vision_node", &self.vision_node)
             .finish()
     }
