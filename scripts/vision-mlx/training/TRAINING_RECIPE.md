@@ -6,6 +6,50 @@ If those already finish the task reliably, keep the ordinary workflow.
 If the target is missing from the candidate window, improve retrieval first.
 An index selector can choose only a supplied control.
 
+## Check public navigation before collecting
+
+From the repository root, point `BOBBY_PUBLIC_NAVIGATION` at a private JSON
+array of approved public links. Each entry needs `source`, `purpose`, `label`,
+the exact observed `href`, `method` (`follow` or `navigate`), the final
+`destination` origin and path, and a `title` fragment. Use signed-out pages
+and keep the file outside Git.
+
+~~~sh
+BOBBY_CHECK_SELECTOR_CORPUS=1 cargo test --locked -p runtime-tests \
+  --test selector_live public_navigation -- --ignored --nocapture
+~~~
+
+The Rust writer and the Python reviewer share `scripts/vision-mlx/selector_labels.json`.
+The writer trims each phrase and matches the entire string ignoring ASCII case.
+The `common` group preserves the original vocabulary. Additional phrases apply
+only to the declared link, button or task role. The writer emits canonical
+spelling or `[redacted]`. Review requires the exact canonical phrase in its
+allowed role. Keep the list limited to generic public interface text.
+
+After destination verification, the check sends the projected phrases, roles,
+ordinals and selection metadata to a local Python process in memory. Unknown
+labels keep their original positions. It writes no corpus and makes no model
+calls. Compare the two reports separately for the same visits.
+
+- `corpus_quality` measures the semantic selector's original five choices.
+- `corpus_link_quality` measures up to five ranked links from the navigation
+  check. This comparison leaves the runtime's semantic choices unchanged.
+
+Both reports count unique, ambiguous and missing targets separately.
+`vocabulary_ready` requires every displayed label and the task to survive
+redaction. `label_and_vocabulary_ready` also requires a usable index and a
+privacy check. Count a visit only once. Truncated observations and omitted
+options limit coverage. Training still requires independent review, site
+and visit evidence, and a held-out split.
+
+An ordinal or repeated role and name can identify a collision beyond the
+five displayed choices. The collector keeps the diagnostic
+`visionTargetAmbiguous` without a target index. Exclude these decisions
+from both positive and absence examples. A legacy record with neither
+an ordinal nor a wider observation can only be checked within its window.
+The V1 filter also excludes `prompt_conflict` when a label contradicts
+the prompt's exact-name instruction.
+
 ## Capture an isolated run
 
 Use a dedicated test profile and a private directory outside the checkout.

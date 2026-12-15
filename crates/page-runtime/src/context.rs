@@ -95,7 +95,7 @@ struct PageContext {
     /// Kind names of those same commands, same order, same cap. Kinds are
     /// static strings ("fill", "click"), never values.
     command_kinds: Vec<&'static str>,
-    nodes: Vec<AccessibilityNode>,
+    nodes: Arc<Vec<AccessibilityNode>>,
     /// Vision proposals cached for this page, valid only while
     /// `proposals_at == generation`.
     proposals: Vec<CandidateProposal>,
@@ -136,7 +136,7 @@ impl ContextGraph {
         });
         entry.observed_at = entry.generation;
         entry.recorded_seq = seq;
-        entry.nodes = nodes;
+        entry.nodes = Arc::new(nodes);
     }
 
     /// Records that `command` produced evidence against `page`.
@@ -440,30 +440,10 @@ impl ContextGraph {
         page: &PageId,
         description: &str,
     ) -> Option<(u64, Vec<AccessibilityTarget>)> {
-        let pages = self.lock();
-        let entry = pages.get(page)?;
-        if entry.observed_at != entry.generation {
-            return None;
-        }
-        let targets = document_order(&entry.nodes)
-            .filter_map(|node| node.target.as_ref())
-            .filter(|target| !target.accessible_name.trim().is_empty())
-            .collect::<Vec<_>>();
-        let rows = targets
-            .iter()
-            .map(|target| {
-                (
-                    Some(target.role.as_str()),
-                    Some(target.accessible_name.as_str()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let window = intent_engine::near_miss_order(Some(description), &rows)
-            .into_iter()
-            .take(SEMANTIC_WINDOW)
-            .map(|index| targets[index].clone())
-            .collect::<Vec<_>>();
-        (!window.is_empty()).then_some((entry.generation, window))
+        let window = SemanticWindow::capture(self, page, description)?;
+        window
+            .is_current()
+            .then_some((window.generation, window.targets))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PageId, PageContext>> {
@@ -472,6 +452,99 @@ impl ContextGraph {
         self.pages
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A provider sees role and name only. Preserve its indices, but never turn
+/// an indistinguishable row into a bound target using hidden frame or ordinal data.
+pub struct SemanticWindow<'a> {
+    graph: &'a ContextGraph,
+    page: &'a PageId,
+    pub(crate) generation: u64,
+    recorded_seq: u64,
+    targets: Vec<AccessibilityTarget>,
+    selectable: [bool; SEMANTIC_WINDOW],
+}
+
+impl<'a> SemanticWindow<'a> {
+    pub fn capture(graph: &'a ContextGraph, page: &'a PageId, description: &str) -> Option<Self> {
+        // Rank outside the graph-wide lock. Release the tree before awaiting a provider.
+        let (generation, recorded_seq, nodes) = {
+            let pages = graph.lock();
+            let entry = pages.get(page)?;
+            if entry.observed_at != entry.generation {
+                return None;
+            }
+            (
+                entry.generation,
+                entry.recorded_seq,
+                Arc::clone(&entry.nodes),
+            )
+        };
+        let observed = document_order(&nodes)
+            .filter_map(|node| node.target.as_ref())
+            .filter(|target| !target.accessible_name.trim().is_empty())
+            .collect::<Vec<_>>();
+        let rows = observed
+            .iter()
+            .map(|target| {
+                (
+                    Some(target.role.as_str()),
+                    Some(target.accessible_name.as_str()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut selectable = [false; SEMANTIC_WINDOW];
+        let mut targets = Vec::with_capacity(SEMANTIC_WINDOW);
+        for index in intent_engine::near_miss_order(Some(description), &rows)
+            .into_iter()
+            .take(SEMANTIC_WINDOW)
+        {
+            let target = observed[index];
+            // Ordinals can indicate a duplicate outside a truncated observation.
+            // Separate frames can also contain identical, unnumbered controls.
+            selectable[targets.len()] = intent_engine::selector_target_exclusion(
+                &target.role,
+                &target.accessible_name,
+                observed.iter().map(|other| {
+                    (
+                        other.role.as_str(),
+                        other.accessible_name.as_str(),
+                        other.ordinal.is_some(),
+                    )
+                }),
+            )
+            .is_none();
+            targets.push(target.clone());
+        }
+        (!targets.is_empty()).then_some(Self {
+            graph,
+            page,
+            generation,
+            recorded_seq,
+            targets,
+            selectable,
+        })
+    }
+
+    pub fn targets(&self) -> &[AccessibilityTarget] {
+        &self.targets
+    }
+
+    pub fn can_propose(&self) -> bool {
+        self.selectable.contains(&true) && self.is_current()
+    }
+
+    pub fn resolve(&self, index: usize) -> Option<&AccessibilityTarget> {
+        let target = self.targets.get(index)?;
+        (self.selectable[index] && self.is_current()).then_some(target)
+    }
+
+    // Recording a new observation need not bump the navigation generation.
+    fn is_current(&self) -> bool {
+        self.graph.lock().get(self.page).is_some_and(|entry| {
+            entry.generation == self.generation && entry.recorded_seq == self.recorded_seq
+        })
     }
 }
 

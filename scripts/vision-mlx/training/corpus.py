@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from candidate_action_contract import CANDIDATE_ACTION_BY_INTENT
-from selector_contract import MAX_CANDIDATES
+from selector_contract import MAX_CANDIDATES, exact_competitor
 
 ACTIONABLE_ROLES = frozenset(
     [
@@ -190,6 +190,19 @@ def corpus_privacy_errors(example: dict) -> list[str]:
     return list(dict.fromkeys(errors))
 
 
+def ambiguous_target(controls, index, schema="v1"):
+    """A number can distinguish controls in the browser but is hidden from V1."""
+    target = controls[index]
+    if schema == "v1" and target.get("ordinal") is not None:
+        return True
+    name = " ".join(target["name"].casefold().split())
+    return not name or any(
+        i != index and c["role"] == target["role"]
+        and " ".join(c["name"].casefold().split()) == name
+        for i, c in enumerate(controls)
+    )
+
+
 def label_exclusion(row: dict, schema: str = "v1") -> str | None:
     """Check normalized labels. Neither an action nor a runtime failure is evidence."""
     controls = row.get("context_candidates")
@@ -206,31 +219,35 @@ def label_exclusion(row: dict, schema: str = "v1") -> str | None:
         return "off_route"
     if schema == "v1" and len(controls) > MAX_CANDIDATES:
         return "oversized"
-    keys = []
     for c in controls:
         if (not isinstance(c, dict) or not isinstance(c.get("role"), str)
                 or not isinstance(c.get("name"), str) or c["role"] not in ACTIONABLE_ROLES):
             return "invalid_control"
         if "[redacted]" in c["name"].casefold():
             return "redacted_control"
-        keys.append((c["role"], " ".join(c["name"].casefold().split())))
-    if row.get("outcome_stage") in ("scriptedAmbiguous", "visionPointAmbiguous"):
+    if row.get("outcome_stage") in ("scriptedAmbiguous", "visionPointAmbiguous", "visionTargetAmbiguous"):
         return "ambiguous"
     target = row.get("target_index")
     evidence = row.get("label_evidence")
     if evidence == "verifiedTarget":
         if row.get("success") is not True or row.get("negative"):
             return "inconsistent_label"
-        if type(target) is not int or not 0 <= target < len(keys):
+        if type(target) is not int or not 0 <= target < len(controls):
             return "invalid_target"
-        if not keys[target][1] or keys.count(keys[target]) != 1:
+        if ambiguous_target(controls, target, schema):
             return "ambiguous"
-        return None
-    if evidence == "confirmedAbsent":
+    elif evidence == "confirmedAbsent":
         if target is not None or row.get("success") is not False:
             return "inconsistent_label"
-        return None if schema == "v1" else "unsupported_absence"
-    return "unknown_outcome"
+        if schema != "v1":
+            return "unsupported_absence"
+    else:
+        return "unknown_outcome"
+    if schema == "v1":
+        exact = exact_competitor(row["purpose"], (c["name"] for c in controls))
+        if exact is not None and target != exact:
+            return "prompt_conflict"
+    return None
 
 
 def supervised_examples(examples, schema: str = "candidate", excluded=None) -> list:

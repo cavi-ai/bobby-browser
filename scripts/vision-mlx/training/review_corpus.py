@@ -23,14 +23,6 @@ CAPTURE_FIELDS = set("""
 RECEIPT_FIELDS = set("""
     captureSha256 line recordSha256 runId evidenceSha256 journey labelEvidence
 """.split())
-# Only canonical phrases from the selector/1 writer can enter a reviewed prompt.
-LABELS = {
-    "Continue", "Cancel", "Save", "Next", "Back", "Submit", "Close", "Open",
-    "Search", "Settings", "Account", "Profile", "Home", "Menu", "Help", "Done",
-    "Email", "Name", "First name", "Last name", "Address", "City", "Country",
-    "Sign in", "Sign out", "Create account", "Add to cart", "Checkout", "Apply",
-    "Click Continue", "Continue to checkout", "Proceed to checkout", "Open settings",
-}
 
 
 class ReviewError(ValueError):
@@ -46,6 +38,33 @@ def unique_object(pairs):
     obj = dict(pairs)
     require(len(obj) == len(pairs), "duplicate JSON key")
     return obj
+
+
+def load_vocabulary():
+    path = Path(__file__).resolve().parents[1] / "selector_labels.json"
+    groups = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    require(isinstance(groups, dict) and groups.keys() == {"common", "link", "button", "purpose"},
+            "invalid selector vocabulary groups")
+    seen = set()
+    for phrases in groups.values():
+        require(isinstance(phrases, list), "expected selector phrases")
+        for phrase in phrases:
+            require(isinstance(phrase, str) and re.fullmatch(r"[A-Za-z &]{1,64}", phrase)
+                    and phrase == phrase.strip() and phrase.lower() not in seen,
+                    "invalid or repeated selector phrase")
+            seen.add(phrase.lower())
+    return {group: frozenset(phrases) for group, phrases in groups.items()}
+
+
+VOCABULARY = load_vocabulary()
+LABELS = VOCABULARY["common"]
+
+
+def approved_label(value, role=None):
+    """Review accepts only canonical output from the structural writer."""
+    if role is not None and role not in ACTIONABLE_ROLES:
+        return False
+    return value in LABELS or value in VOCABULARY.get(role or "purpose", ())
 
 
 def records(path, digest):
@@ -90,9 +109,9 @@ def check_capture(row, profile, site):
 
 def attest(row, receipt):
     controls = row["contextCandidates"]
-    require(row["purpose"] in LABELS and all(
+    require(approved_label(row["purpose"]) and all(
         isinstance(c, dict) and c.keys() == {"role", "name"}
-        and c["role"] in ACTIONABLE_ROLES and c["name"] in LABELS for c in controls
+        and c["role"] in ACTIONABLE_ROLES and approved_label(c["name"], c["role"]) for c in controls
     ), "unknown or redacted control or purpose")
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,31}", receipt["journey"]),
             "expected a short journey identifier")
