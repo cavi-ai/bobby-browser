@@ -29,13 +29,22 @@ allowed role. Keep the list limited to generic public interface text.
 After destination verification, the check sends the projected phrases, roles,
 ordinals and selection metadata to a local Python process in memory. Unknown
 labels keep their original positions. It writes no corpus and makes no model
-calls. Compare the two reports separately for the same visits.
+calls. Compare the three reports separately for the same visits.
 
 - `corpus_quality` measures the semantic selector's original five choices.
+- `corpus_grouped_quality` measures the current semantic prompt. It keeps
+  the first ranked spelling of each role and name, ignoring case and
+  whitespace differences. Repeated labels occupy one blocked slot. Later
+  distinct labels fill the remaining slots. The selector checks the full
+  observation for ambiguity before accepting a choice.
 - `corpus_link_quality` measures up to five ranked links from the navigation
   check. This comparison leaves the runtime's semantic choices unchanged.
 
-Both reports count unique, ambiguous and missing targets separately.
+Each report uses its own indices. Never reuse a position from one window
+in another or group redacted labels together. A destination verified by
+the browser cannot disambiguate a text-only choice.
+
+All reports count unique, ambiguous and missing targets separately.
 `vocabulary_ready` requires every displayed label and the task to survive
 redaction. `label_and_vocabulary_ready` also requires a usable index and a
 privacy check. Count a visit only once. Truncated observations and omitted

@@ -574,6 +574,24 @@ fn has_credential_marker(text: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// Whether two controls have the same visible selector label. Sharing a
+/// label does not establish that the controls perform the same action.
+pub fn same_selector_label(
+    (role, name): (&str, &str),
+    (other_role, other_name): (&str, &str),
+) -> bool {
+    let mut words = other_name.split_whitespace();
+    role.eq_ignore_ascii_case(other_role)
+        && name.split_whitespace().all(|word| {
+            words.next().is_some_and(|other| {
+                word.eq_ignore_ascii_case(other)
+                    || (!(word.is_ascii() && other.is_ascii())
+                        && word.to_lowercase() == other.to_lowercase())
+            })
+        })
+        && words.next().is_none()
+}
+
 /// The text selector sees only role and name. A browser ordinal can expose
 /// another occurrence even if the observation ends before that control.
 pub fn selector_target_exclusion<'a>(
@@ -584,19 +602,9 @@ pub fn selector_target_exclusion<'a>(
     if name.trim().is_empty() {
         return Some("visionTargetAmbiguous");
     }
-    fn same_name(left: &str, right: &str) -> bool {
-        let mut words = right.split_whitespace();
-        left.split_whitespace().all(|word| {
-            words.next().is_some_and(|other| {
-                word.eq_ignore_ascii_case(other)
-                    || (!(word.is_ascii() && other.is_ascii())
-                        && word.to_lowercase() == other.to_lowercase())
-            })
-        }) && words.next().is_none()
-    }
     let mut seen = false;
     for (other_role, other_name, numbered) in observed {
-        if role.eq_ignore_ascii_case(other_role) && same_name(name, other_name) {
+        if same_selector_label((role, name), (other_role, other_name)) {
             if numbered || seen {
                 return Some("visionTargetAmbiguous");
             }
