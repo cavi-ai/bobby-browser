@@ -785,14 +785,55 @@ fn vision_window_eligible(role: Option<&str>, name: Option<&str>) -> bool {
 /// the target; this approximates that distribution without pretending to
 /// know it.
 pub fn near_miss_order(purpose: Option<&str>, rows: &[(Option<&str>, Option<&str>)]) -> Vec<usize> {
-    let tokens = near_miss_tokens(purpose);
-    let mut scored = rows
+    observation_order(purpose, rows, |_, _| true)
+}
+
+/// Rank navigation controls in a mixed observation. Indices address the
+/// original rows, including when the caller requests a particular role.
+/// Identity and destination checks still apply before acting on a row.
+pub fn follow_order(
+    purpose: Option<&str>,
+    required_role: Option<&str>,
+    rows: &[(Option<&str>, Option<&str>)],
+) -> Vec<usize> {
+    observation_order(purpose, rows, |role, name| {
+        follow_eligible(required_role, role, name)
+    })
+}
+
+fn follow_eligible(required_role: Option<&str>, role: &str, name: &str) -> bool {
+    matches!(role, "button" | "link")
+        && required_role.is_none_or(|wanted| wanted.eq_ignore_ascii_case(role))
+        && !name.trim().is_empty()
+}
+
+fn observation_order(
+    purpose: Option<&str>,
+    rows: &[(Option<&str>, Option<&str>)],
+    eligible: impl Fn(&str, &str) -> bool,
+) -> Vec<usize> {
+    let controls = rows
         .iter()
         .enumerate()
-        .filter(|(_, (role, name))| vision_window_eligible(*role, *name))
-        .map(|(index, (role, name))| {
-            let haystack =
-                format!("{} {}", role.unwrap_or_default(), name.unwrap_or_default()).to_lowercase();
+        .filter_map(|(index, &(role, name))| {
+            let (role, name) = (role?, name?);
+            (VISION_WINDOW_ROLES.contains(&role) && eligible(role, name))
+                .then_some((index, role, name, ""))
+        });
+    rank_controls(purpose, controls)
+        .into_iter()
+        .map(|(_, index)| index)
+        .collect()
+}
+
+fn rank_controls<'a>(
+    purpose: Option<&str>,
+    controls: impl Iterator<Item = (usize, &'a str, &'a str, &'a str)>,
+) -> Vec<(usize, usize)> {
+    let tokens = near_miss_tokens(purpose);
+    let mut scored = controls
+        .map(|(index, role, name, label)| {
+            let haystack = format!("{role} {name} {label}").to_lowercase();
             let score = tokens
                 .iter()
                 .filter(|token| haystack.contains(token.as_str()))
@@ -802,7 +843,7 @@ pub fn near_miss_order(purpose: Option<&str>, rows: &[(Option<&str>, Option<&str
         .collect::<Vec<_>>();
     // Stable sort: equal scores keep DOM order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, index)| index).collect()
+    scored
 }
 
 /// Purpose words the near-miss rankings match, lowercased.
@@ -828,7 +869,7 @@ fn ranked_near_miss_window<'a>(
     action: Option<&ControlAction>,
     purpose: Option<&str>,
 ) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
-    ranked_window_for(candidates, purpose, |candidate| {
+    ranked_window_for(candidates, purpose, |candidate, _, _| {
         action.is_none_or(|action| compatible(action, candidate))
     })
 }
@@ -838,38 +879,24 @@ fn ranked_near_miss_window<'a>(
 fn ranked_window_for<'a>(
     candidates: &'a [Candidate],
     purpose: Option<&str>,
-    eligible: impl Fn(&Candidate) -> bool,
+    eligible: impl Fn(&Candidate, &str, &str) -> bool,
 ) -> Vec<(&'a Candidate, types::CandidateEvidence)> {
-    let tokens = near_miss_tokens(purpose);
-    let mut scored = candidates
+    let controls = candidates
         .iter()
         .enumerate()
-        .filter(|(_, candidate)| {
-            vision_window_eligible(candidate.role.as_deref(), candidate.name.as_deref())
-                && eligible(candidate)
-        })
-        .map(|(index, candidate)| {
-            let haystack = format!(
-                "{} {} {}",
-                candidate.role.as_deref().unwrap_or_default(),
-                candidate.name.as_deref().unwrap_or_default(),
+        .filter_map(|(index, candidate)| {
+            let role = candidate.role.as_deref()?;
+            let name = candidate.name.as_deref()?;
+            (VISION_WINDOW_ROLES.contains(&role) && eligible(candidate, role, name)).then_some((
+                index,
+                role,
+                name,
                 candidate.label.as_deref().unwrap_or_default(),
-            )
-            .to_lowercase();
-            let overlap = tokens
-                .iter()
-                .filter(|token| haystack.contains(token.as_str()))
-                .count();
-            (overlap, index)
-        })
-        .collect::<Vec<_>>();
-    scored.sort_by_key(|(overlap, _)| std::cmp::Reverse(*overlap));
+            ))
+        });
+    let scored = rank_controls(purpose, controls);
     let best = scored.first().map_or(0, |(overlap, _)| *overlap);
-    let floor = scored
-        .iter()
-        .map(|(overlap, _)| *overlap)
-        .min()
-        .unwrap_or(0);
+    let floor = scored.last().map_or(0, |(overlap, _)| *overlap);
     scored
         .into_iter()
         .take(CONTEXT_RANK_CANDIDATE_LIMIT)
@@ -3058,6 +3085,16 @@ struct FollowCheck<'a> {
 }
 
 impl FollowCheck<'_> {
+    // Only an opted-in, non-boundary navigation can recover from a stale
+    // link/button hint. Other explicit roles must survive escalation.
+    fn required_role(&self) -> Option<&str> {
+        let role = self.target.role.as_deref()?;
+        if self.target.allow_best_match && !self.boundary && matches!(role, "button" | "link") {
+            return None;
+        }
+        Some(role)
+    }
+
     /// The activation already landed. A failed postcondition must never send
     /// the same action through another resolution path.
     async fn finish(
@@ -4616,6 +4653,13 @@ fn constrained_follow(target: &TargetSpec) -> bool {
 }
 
 impl ActionContext<'_> {
+    fn requires_follow_candidate(&self) -> bool {
+        // Best match may change the role, but still needs a named DOM control.
+        self.follow
+            .as_ref()
+            .is_some_and(|check| check.target.role.is_some())
+    }
+
     async fn finish(
         &self,
         page_id: &PageId,
@@ -4736,6 +4780,11 @@ async fn stuck_outcome_with_prior_evidence(
     if never_escalates(stuck_code)
         || !report.kind.may_escalate_to_vision()
         || vision.defer_escalation
+        // Do not fall through to a cached label, the generic prompt or a
+        // screenshot when the requested role has no unique DOM binding.
+        || (vision.session_ok && vision.capability_ok && vision.assist.is_some()
+            && report.action_context.requires_follow_candidate()
+            && report.action_context.follow_candidates.is_empty())
         || report
             .action_context
             .follow
@@ -5180,7 +5229,7 @@ async fn escalate_with_vision(
     // The window is the top 5 window-eligible candidates, less the slots
     // taken by on-screen controls the purpose names that no candidate does;
     // those follow the candidates, so an index past them clicks a screen control.
-    let screen = if clicks_candidates(intent_kind) {
+    let screen = if clicks_candidates(intent_kind) && !action_context.requires_follow_candidate() {
         screen_window(
             browser.screen_controls(page_id).await,
             purpose.as_deref(),
@@ -5648,6 +5697,19 @@ async fn execute_vision_action(
     screen: &[crate::ScreenControl],
     context: &ActionContext<'_>,
 ) -> Result<Vec<Evidence>, CommandError> {
+    // Provider answers, prefill and remembered labels all pass this gate.
+    // A coordinate or a stale index cannot establish a requested DOM role.
+    let unbound = || CommandError {
+        code: ErrorCode::VisionAssistFailed,
+        message: "follow requires a candidate from the current role-constrained window".into(),
+        layer: ErrorLayer::Page,
+        retryable: false,
+    };
+    if context.requires_follow_candidate()
+        && !matches!(action, VisionAction::ClickCandidate { index } if (*index as usize) < prompt_candidates.len())
+    {
+        return Err(unbound());
+    }
     match action {
         VisionAction::Click { x, y } => browser.click_xy(page_id, *x, *y).await,
         VisionAction::ClickCandidate { index }
@@ -5677,6 +5739,8 @@ async fn execute_vision_action(
                             target.attributes.insert(key.to_owned(), value.clone());
                         }
                     }
+                } else if context.requires_follow_candidate() {
+                    return Err(unbound());
                 }
             }
             browser
