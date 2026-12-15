@@ -250,45 +250,6 @@ fn ranked_link<'a>(
     Ok((selected, order.len(), quality))
 }
 
-// Snapshot URLs are absolute. The DOM resolver checks the literal attribute,
-// which can be relative. Constrain the click itself to the reviewed link.
-async fn follow_hints(
-    rig: &Rig,
-    handle: &Value,
-    target: &Value,
-    case: &Visit,
-) -> Result<Value, &'static str> {
-    let read = rig
-        .tool(
-            "intent_extract",
-            json!({
-                "workflowHandle": handle, "purpose": "Read the selected link destination",
-                "fields": [{
-                    "name": "destination", "purpose": case.purpose,
-                    "hints": target, "value": {"kind":"href"}
-                }]
-            }),
-        )
-        .await;
-    let href = read["evidence"]
-        .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item["kind"] == "extraction" && item["field"] == "destination")
-        })
-        .and_then(|item| item["value"].as_str())
-        .ok_or("missing DOM link destination")?;
-    if read["status"] != "completed"
-        || https(&case.source).join(href).ok() != Some(https(&case.href))
-    {
-        return Err("DOM link does not match the reviewed URL");
-    }
-    let mut hints = target.clone();
-    hints["attributes"]["href"] = json!(href);
-    Ok(hints)
-}
-
 async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Value), &'static str> {
     if start["status"] != "completed"
         || start["page"]["url"] != case.source
@@ -301,7 +262,15 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Valu
     let handle = &start["workflowHandle"];
     let outcome = match case.method {
         Method::Follow => {
-            let hints = follow_hints(rig, handle, &selected["target"], case).await?;
+            // The reviewed snapshot URL constrains the fresh DOM lookup and
+            // click. A stale occurrence must not choose between matching links.
+            // Keep the original ordinal in the independent corpus check above.
+            let mut hints = selected["target"].clone();
+            hints
+                .as_object_mut()
+                .ok_or("missing link target")?
+                .remove("ordinal");
+            hints["attributes"]["href"] = selected["url"].clone();
             rig.tool(
                 "intent_follow",
                 json!({
@@ -358,6 +327,12 @@ async fn navigate(rig: &Rig, start: &Value, case: &Visit) -> Result<(usize, Valu
             .contains(&case.title.to_lowercase())
     {
         return Err("destination origin, path or title mismatch");
+    }
+    if matches!(case.method, Method::Follow) {
+        println!(
+            "verified href-bound follow numbered_snapshot={}",
+            selected["target"]["ordinal"].is_number()
+        );
     }
     Ok((count, quality))
 }
