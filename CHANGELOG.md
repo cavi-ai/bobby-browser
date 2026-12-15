@@ -19,7 +19,7 @@
 - `download_url` advertises the downloads root that `saveAs` resolves against in its `saveAs` description.
 - Chromium `upload_files` on a button that opens the file chooser, with no file input in the page, sets the files on the input the chooser opens.
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
-- Chromium can expose listed extension approval windows to opted-in sessions when the browser identifies an opener tab owned by the session. Field values stay private.
+- Chromium exposes a listed extension's approval window to an opted-in session when the session owns its opener tab or the one open tab on the site the window names. Field values stay private.
 
 ### Fixed
 
