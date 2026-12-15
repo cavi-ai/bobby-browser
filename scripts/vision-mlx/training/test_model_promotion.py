@@ -149,7 +149,7 @@ class ModelPromotionTests(unittest.TestCase):
         (snapshot / "model.safetensors").write_bytes(b"weights")
         rows, sha = load_snapshot(self.corpus)
         selected, reserved, manifest = training_manifest(rows, sha, "v1", .5, 42)
-        config = MLXFineTuneConfig(model_name="local/base", schema="v1")
+        config = MLXFineTuneConfig(model_name="local/base", schema="v1", batch_size=1)
         meta = dict(build_training_metadata(config, manifest), snapshot_sha256=snapshot_digest(snapshot))
         (self.adapter / "metadata.json").write_text(json.dumps(meta))
         args = SimpleNamespace(corpus=self.corpus, later=self.root / "later.jsonl",
@@ -186,6 +186,22 @@ class ModelPromotionTests(unittest.TestCase):
         (self.adapter / "adapters.safetensors").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "adapter bytes"):
             prepare(args)
+
+    def test_shadow_rejects_claims_that_could_not_cover_the_training_rows(self):
+        from site_shadow import trained_layouts
+
+        rows, _ = load_snapshot(self.corpus)
+        for row in rows:
+            row["corpus_schema"] = "selector/1"
+            del row["context_url"]
+        self.corpus.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        rows, sha = load_snapshot(self.corpus)
+        _, _, manifest = training_manifest(rows, sha, "v1", .6, 42)
+        meta = build_training_metadata(MLXFineTuneConfig(schema="v1", batch_size=1), manifest)
+        self.assertEqual(len(trained_layouts(meta, rows, sha)), 3)
+        for change in ({"batch_size": 2}, {"iters": 2}, {"batch_size": True}, {"iters": None}):
+            with self.assertRaises(PromotionError):
+                trained_layouts({**meta, **change}, rows, sha)
 
     def test_shadow_fallback_reasons_preserve_raw_metrics(self):
         from corpus_split import layout
