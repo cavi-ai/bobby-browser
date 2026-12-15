@@ -3399,6 +3399,10 @@ impl crate::ObservationEngine for ChromiumWorker {
         attribute: &str,
     ) -> Result<Option<String>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        // A field's `value` attribute can mirror what was typed into it.
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "read element attributes in").await);
+        }
         let browser = self.browser_handle().await?;
         resolve_browser_target(page_id, &page, "", Some(target), Some(&browser))
             .await?
@@ -3472,9 +3476,15 @@ return [role, name.slice(0, 200)];
         if value.is_null() {
             return Ok(None);
         }
-        let pair: (String, String) = serde_json::from_value(value)
+        let (role, mut name): (String, String) = serde_json::from_value(value)
             .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
-        Ok(Some(pair))
+        // An unlabeled field is named by its value; an extension window's never is.
+        if matches!(role.as_str(), "textbox" | "searchbox" | "combobox")
+            && is_extension_page(&page).await
+        {
+            name.clear();
+        }
+        Ok(Some((role, name)))
     }
 
     async fn viewport_size(&self, page_id: &PageId) -> Result<(f64, f64), CommandError> {
@@ -4028,6 +4038,9 @@ impl crate::EventsEngine for ChromiumWorker {
         command: &ClickAndWaitForDownloadCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "download files from").await);
+        }
         let browser = self.browser_handle().await?;
         let _front = self.bring_page_to_front(&page).await;
         let resolved = self
@@ -4168,6 +4181,9 @@ impl crate::CaptureEngine for ChromiumWorker {
         command: &types::PrintToPdfCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "print").await);
+        }
         if let Some(scale) = command.scale {
             if !(0.1..=2.0).contains(&scale) {
                 return Err(driver_error(
@@ -4612,6 +4628,9 @@ impl WaitDom for ChromiumWaitDom<'_> {
 
     async fn text(&self, target: &TargetSpec, is_value: bool) -> Result<TextProbe, CommandError> {
         let page = self.page;
+        if is_value && is_extension_page(page).await {
+            return Err(extension_page_refusal(page, "wait on field values in").await);
+        }
         if !is_value && is_page_scoped_text_target(target) {
             let value = read_page_scoped_text(self.browser, self.page_id, page, target).await?;
             return Ok(TextProbe::Values(vec![value]));
