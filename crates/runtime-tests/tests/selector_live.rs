@@ -144,6 +144,24 @@ fn check_choices<'a>(
             )
         }),
     );
+    // Count the whole observation before dropping it. Only aggregate counts
+    // leave Rust for controls outside the three ranked windows.
+    let inventory = corpus_enabled().then(|| {
+        let mut recognized = 0;
+        let mut recognized_unique = 0;
+        for target in nodes.iter().filter_map(|node| node.target.as_ref()) {
+            if intent_engine::selector_label(&target.accessible_name, Some(&target.role))
+                != "[redacted]"
+            {
+                recognized += 1;
+                recognized_unique += usize::from(unique(target));
+            }
+        }
+        json!({
+            "controls":nodes.len(), "recognized_controls":recognized,
+            "recognized_unique_controls":recognized_unique
+        })
+    });
     graph.record(&page, nodes);
     if (0..size).any(|i| refreshed.resolve(i).is_some()) {
         return Err("stale answer after page replacement");
@@ -175,9 +193,9 @@ fn check_choices<'a>(
         "semantic candidates={size} original_unique={before} unique={allowed} ambiguous={} reviewed={status}",
         size - allowed
     );
-    if !corpus_enabled() {
+    let Some(inventory) = inventory else {
         return Ok(Value::Null);
-    }
+    };
     // Project before the Python boundary. Preserve every position, including
     // redactions. Link navigation used the first ranked link on this same page.
     let links = ranked_links
@@ -191,7 +209,7 @@ fn check_choices<'a>(
         "unique"
     };
     Ok(json!({
-        "purpose":purpose, "exclusion":exclusion,
+        "purpose":purpose, "exclusion":exclusion, "inventory":inventory,
         "semantic": {
             "candidates":projected_controls(&original), "index":original_index,
             "identity":if original_index.is_none() { "outside" } else { identity }
