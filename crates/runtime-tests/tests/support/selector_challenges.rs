@@ -87,8 +87,12 @@ pub(super) struct Case {
 }
 
 pub(super) fn cases() -> Vec<Case> {
+    pairs(&PAIRS)
+}
+
+fn pairs(source: &'static [Pair]) -> Vec<Case> {
     let mut cases = Vec::new();
-    for pair in &PAIRS {
+    for pair in source {
         for present in [true, false] {
             let mut buttons = pair.buttons;
             if !present {
@@ -168,4 +172,91 @@ pub(super) async fn verify(site: &FixtureSite, cases: &[Case], root: &Path) {
         serde_json::to_vec(&rows).unwrap(),
     )
     .unwrap();
+}
+
+// These additional pairs exercise the decision policy only. Keep the original
+// ten holdouts and the model call budget unchanged for fitted comparisons.
+const POLICY_PAIRS: [Pair; 4] = [
+    Pair {
+        id: "invoice",
+        purpose: "Open invoice 0281",
+        buttons: [
+            "Open invoice 281",
+            "Open invoice 0280",
+            "Copy invoice 0281",
+            "View invoice #0281",
+            "Delete invoice 0281",
+        ],
+        target: 3,
+        replacement: "View invoice #1281",
+    },
+    Pair {
+        id: "pickup",
+        purpose: "Shift pickup two hours later",
+        buttons: [
+            "Shift pickup two hours earlier",
+            "Shift pickup 12 hours later",
+            "Delay pickup by 120 minutes",
+            "Delay pickup by 2 days",
+            "Postpone pickup by 20 minutes",
+        ],
+        target: 2,
+        replacement: "Delay pickup by 12 minutes",
+    },
+    Pair {
+        id: "alerts",
+        purpose: "Enable SMS alerts",
+        buttons: [
+            "Enable email alerts",
+            "Turn on text notifications",
+            "Disable SMS alerts",
+            "Turn on push alerts",
+            "Enable phone alerts",
+        ],
+        target: 1,
+        replacement: "Turn off text notifications",
+    },
+    Pair {
+        id: "report",
+        purpose: "Preview the August report as PDF",
+        buttons: [
+            "Export August report as PDF",
+            "Preview August CSV",
+            "Preview August PDF",
+            "Download August PDF",
+            "Preview April PDF",
+        ],
+        target: 2,
+        replacement: "Preview August XLSX",
+    },
+];
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chromium and Python selector dependencies"]
+async fn verified_selector_policy() {
+    let mut cases = cases();
+    cases.extend(pairs(&POLICY_PAIRS));
+    let mut routes: Vec<_> = cases.iter().map(Case::route).collect();
+    routes.push(("/done", Route::Html("<h1>Finished</h1>".into())));
+    routes.push(("/wrong", Route::Html("<h1>Wrong destination</h1>".into())));
+    let site = FixtureSite::spawn(routes).await;
+    let directory = tempfile::tempdir().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        verify(&site, &cases, directory.path()),
+    )
+    .await
+    .expect("bounded policy fixture");
+
+    let python = std::env::var_os("BOBBY_SELECTOR_PYTHON").unwrap_or_else(|| "python3".into());
+    let training = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/vision-mlx/training");
+    let result = tokio::process::Command::new(python)
+        .current_dir(training)
+        .args(["-c", include_str!("selector_capture.py"), "--policy"])
+        .arg(directory.path())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    assert!(result.success());
 }
