@@ -853,14 +853,13 @@ tools most likely to produce it.
   inside `NeedsReconciliation`, not a plain failure -- see above). Repair:
   nothing caller-side to fix; treat as non-retryable and escalate if it
   recurs.
-- `targetNotFound` -- the described element no longer resolves to anything on
-  the page. Repair: take a fresh `a11y_snapshot` (or `form_snapshot` for
-  typed controls) and pass the new target. If the control lives inside an
-  iframe, the intent tools cannot reach it -- intents resolve in the main
-  frame only; use a primitive (`click`, `type_text`, `control_action`) with
-  a `framePath` on the target instead.
-- `targetAmbiguous` -- narrow the hints. For identical links or buttons,
-  `intent_follow` can return zero-based ordinals in
+- `targetNotFound` -- refresh the target with `a11y_snapshot` or
+  `form_snapshot`. For in-frame controls, see the Chromium and Firefox
+  targeting guidance in `bobby://intents`.
+- `targetAmbiguous` -- narrow the hints. For a named Chromium link with a
+  known destination, use the snapshot URL as `hints.attributes.href` and
+  omit `ordinal` as described in `bobby://intents`. For identical links
+  or buttons, `intent_follow` can return zero-based ordinals in
   `intentExecution.record.candidates`. If the page is unchanged and you
   know which occurrence is intended, add its ordinal to the same hints
   and keep the expected destination. Otherwise observe to disambiguate.
@@ -1158,9 +1157,8 @@ receives `notifications/tools/list_changed`, but no event frames at all
 
 const INTENTS_BODY: &str = r#"# Intent commands
 
-Eleven `IntentCommand` variants (`crates/types/src/commands.rs`) sit above the
-primitive browser actions. Each MCP `intent_*` tool wraps exactly one
-variant; `IntentCommand::class` fixes its recovery behavior.
+Each MCP `intent_*` tool wraps one `IntentCommand` variant.
+`IntentCommand::class` determines its recovery behavior.
 
 {{INTENT_TABLE}}
 
@@ -1184,24 +1182,6 @@ then call `intent_enter_code`. The code is never echoed in evidence, errors
 or the journal. It is `Boundary` when it submits (`submit`, default true)
 and `Reconciliable` otherwise.
 
-On managed Chromium, intent resolution auto-descends one level into
-iframes (the gather stamps each in-frame candidate with a re-resolvable
-hop), so a main-frame intent can find and act on in-frame controls.
-Snapshots still do not descend, and the Firefox companion resolves in
-the main frame only — there, drive in-frame controls with a primitive
-(`click`, `type_text`, `control_action`) whose target carries a
-`framePath` — each hop is a TargetSpec resolving the frame element
-itself, outermost first:
-
-    "target": {
-      "role": "button", "accessibleName": "Confirm preview",
-      "framePath": [{"css": "iframe#document-preview"}]
-    }
-
-Role matching is case-insensitive, so a snapshot's `Iframe` works as
-`iframe`. On Firefox each framePath hop must be an exact CSS or test-id
-segment (framePath entries like the example above, not role/name).
-
 ## Classes and recovery
 
 - **Replayable** -- never mutates the page. Safe to retry on its own; a
@@ -1221,10 +1201,25 @@ segment (framePath entries like the example above, not role/name).
 
 ## Targeting an intent
 
-Pass an `a11y_snapshot` node's `target` object straight into `hints`. It
-carries `{role, accessibleName, ordinal}` and every one of those is an
-`IntentHints` field, so no remapping is needed and `ordinal` keeps duplicate
-role/name pairs apart.
+Pass an `a11y_snapshot` node's `target` into `hints`. Keep its `framePath`
+in outermost-first order, including any ordinals on frame hops. Managed
+Chromium also searches one level of frames for unscoped intents. Use a
+control's zero-based `ordinal` only for a known occurrence on an unchanged page.
+
+On Firefox, intents resolve in the main frame. For controls inside frames,
+use a primitive such as `click`, `type_text`, or `control_action` with a
+`framePath` on its target. Each hop needs an exact CSS or test-id selector,
+for example `{"css":"iframe#document-preview"}`.
+
+For `intent_follow` on managed Chromium, if the intended link has a known
+destination, keep `role`, `accessibleName` and any frame path. Use only
+an HTTP or HTTPS URL without embedded credentials or private tokens.
+Copy the node's absolute `url` into `hints.attributes.href`, including the
+query and fragment. Keep URLs out of `purpose`. Omit the control's `ordinal`
+and leave `allowBestMatch` off. Chromium resolves relative links against the document
+base again before clicking. Keep `expectedState` for the final destination,
+which may differ after a redirect. If the link is still ambiguous, observe
+again before choosing an occurrence.
 
 `accessibleName` matches the control's accessible name exactly and is the
 same hint as `nearText: {"kind":"exact","value":...}`. Use `nearText` when
@@ -1233,8 +1228,8 @@ Setting `accessibleName` beside any `nearText` other than the same exact
 value is refused (`intentCompileFailed`) rather than resolved to one of
 them -- send one name.
 
-With no name hint at all, the intent falls back to matching on `purpose`,
-which is looser and more likely to go ambiguous.
+For an exact link name, supply `accessibleName` explicitly. A descriptive
+`purpose` alone can match several controls.
 
 `intent_complete_form`'s field `name`, and the `accessibleName` hint of
 `intent_fill` or of an `intent_complete_form` field, may instead be a
@@ -1486,7 +1481,7 @@ pub(crate) fn static_resources() -> &'static [(&'static str, &'static str, &'sta
         (
             INTENTS_URI,
             "Intents",
-            "The ten intent commands, their execution class, and when to reach for one over a primitive.",
+            "Intent targeting, execution classes, and when to use a primitive.",
         ),
         (
             PRIMITIVES_URI,

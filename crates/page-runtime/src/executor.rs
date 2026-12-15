@@ -281,17 +281,10 @@ impl PageRuntime {
             _ => None,
         };
         let pre_url = page_state.as_ref().and_then(|page| page.url.clone());
-        // Every session's page commands count, opted in or not, so a window an
-        // extension opens is never credited to a session while another acts.
-        let activity = envelope
-            .page_id
-            .is_some()
-            .then(|| worker_pool::PageActivity::begin(Arc::clone(lease.worker())));
-        let ran = self
+        let (mut execution, lease_slot) = match self
             .run_with_deadline(&envelope, &gate, workers, lease, page_state)
-            .await;
-        drop(activity);
-        let (mut execution, lease_slot) = match ran {
+            .await
+        {
             Ok(execution) => execution,
             Err(outcome) => return outcome,
         };
