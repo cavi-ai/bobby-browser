@@ -117,7 +117,10 @@ label for explicit English contradictions. Examples include preview versus
 download, a different report month or format, a different order number,
 the wrong notification channel, and incompatible schedule changes.
 A frequency editor cannot stand in for a notification switch. A draft
-preview alone cannot save changes.
+preview alone cannot save changes or a file copy. Simple item removals
+can conflict on size or amounts in the same unit. Cart removals also check
+for conflicting colors, saving to favorites and one-word substitutions
+supported by other removal labels in the current window.
 The check can decline a proposal with zero confidence. It never chooses
 another control. Missing information and unfamiliar wording can still
 leave an incorrect choice available.
@@ -190,6 +193,29 @@ These are paired observations of four tasks. Layout comparisons combine
 role and ordering changes. Only the final controls reach the selector.
 Keep the examples out of training and reserve fresh cases when tuning
 against these results.
+
+### Check cart variants and stale destinations
+
+Run a separate policy check on four product families and a browser check
+on one changing link inventory.
+
+~~~sh
+cargo test --locked -p runtime-tests --test selector_capture -- \
+  verified_cart_holdout stale_follow_destination --ignored --nocapture --test-threads=1
+~~~
+
+The `cart-holdout` line uses the same four groups and 32 windows across
+16 visits. It always runs without inference, even when the base comparison
+is enabled. Keep these cases separate from training and from the original
+transfer results. Once a case informs a rule, use it for regression checks
+and reserve new families for the next evaluation.
+
+The destination check removes a duplicate link and changes the remaining
+link's address without changing its name. The old ordinal and address must
+both fail before activation. Only the current address may receive a visit.
+An assisted follow keeps available link and element identifiers local to
+dispatch. A matching name alone cannot detect every change to a control
+without stable identifiers. Keep the expected destination check in place.
 
 ## Review and reserve examples
 

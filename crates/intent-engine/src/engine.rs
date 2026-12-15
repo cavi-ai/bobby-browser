@@ -4595,6 +4595,17 @@ async fn execute_detect_challenge(
 struct ActionContext<'a> {
     fill: Option<&'a ControlAction>,
     follow: Option<FollowCheck<'a>>,
+    // The shortlist stays local. Only role and name enter the selector prompt.
+    follow_candidates: Vec<&'a Candidate>,
+}
+
+// A fallback by name or coordinates cannot enforce an explicit occurrence,
+// attribute or scope. Keep the original resolution error for the caller.
+fn constrained_follow(target: &TargetSpec) -> bool {
+    target.ordinal.is_some()
+        || !target.attributes.is_empty()
+        || !target.frame_path.is_empty()
+        || !target.shadow_path.is_empty()
 }
 
 impl ActionContext<'_> {
@@ -4715,21 +4726,15 @@ async fn stuck_outcome_with_prior_evidence(
         verification,
     ));
 
-    if never_escalates(stuck_code) || !report.kind.may_escalate_to_vision() {
-        let mut evidence = prior_evidence;
-        evidence.push(stuck_evidence);
-        return IntentOutcome::Failed {
-            error: CommandError {
-                code: stuck_code,
-                message: verification.to_owned(),
-                layer: ErrorLayer::Page,
-                retryable: false,
-            },
-            evidence,
-        };
-    }
-
-    if vision.defer_escalation {
+    if never_escalates(stuck_code)
+        || !report.kind.may_escalate_to_vision()
+        || vision.defer_escalation
+        || report
+            .action_context
+            .follow
+            .as_ref()
+            .is_some_and(|check| constrained_follow(check.target))
+    {
         let mut evidence = prior_evidence;
         evidence.push(stuck_evidence);
         return IntentOutcome::Failed {
@@ -5646,8 +5651,19 @@ async fn execute_vision_action(
             // through the DOM path rather than by pixel.
             let mut target = prompt_candidate_target("clickCandidate", *index, prompt_candidates)?;
             if intent_kind == "follow" {
-                // Recheck uniqueness at dispatch if the page changed during inference.
+                // Context ranking can reorder the window. Bind by the original
+                // unique role/name, never by its rank or a positional selector.
                 target.ordinal = None;
+                if let Some(original) = context.follow_candidates.iter().find(|candidate| {
+                    candidate.role == target.role && candidate.name == target.accessible_name
+                }) {
+                    target.test_id = original.test_id.clone();
+                    for key in ["href", "id"] {
+                        if let Some(value) = original.attributes.get(key) {
+                            target.attributes.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                }
             }
             browser
                 .click(
