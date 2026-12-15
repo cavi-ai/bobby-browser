@@ -15,11 +15,13 @@ use sdk_core::RuntimeService;
 use test_site::{FixtureSite, Route};
 use types::{
     AccessibilitySnapshotCommand, AttemptId, CaptureScreenshotCommand, CheckpointId,
-    CheckpointInvariant, ClickAndWaitForPopupCommand, ClickCommand, CommandClass, CommandEnvelope,
-    CommandId, CommandOutcome, CreateSessionRequest, ErrorCode, EvaluateJavaScriptCommand,
-    Evidence, ExecutionPolicy, InspectCommand, IntentCommand, IntentHints, ListPagesCommand,
-    LocateIntent, NavigateCommand, OpenPageRequest, PageId, PrimitiveCommand, RuntimeCommand,
-    ScreenshotMode, SessionId, TypeTextCommand, WaitUntil, WorkflowCheckpoint, WorkflowId,
+    ClickAndWaitForDownloadCommand, ClickAndWaitForPopupCommand, ClickCommand, CommandClass,
+    CommandEnvelope, CommandId, CommandOutcome, CreateSessionRequest, ErrorCode,
+    EvaluateJavaScriptCommand, Evidence, ExecutionPolicy, ExtractField, ExtractIntent,
+    ExtractValueKind, InspectCommand, IntentCommand, IntentHints, ListPagesCommand, LocateIntent,
+    NavigateCommand, OpenPageRequest, PageId, PrimitiveCommand, PrintToPdfCommand, RuntimeCommand,
+    ScreenshotMode, SessionId, TargetSpec, TextMatch, TypeTextCommand, WaitCondition,
+    WaitForCommand, WaitUntil, WorkflowCheckpoint, WorkflowId,
 };
 use worker_pool::ChromiumWorkerFactory;
 
@@ -77,7 +79,8 @@ fn write_extension(dir: &Path) {
     std::fs::write(
         dir.join("approve.js"),
         format!(
-            "document.getElementById('password').value = '{PASSWORD}';\n\
+            "document.getElementById('password').setAttribute('value', '{PASSWORD}');\n\
+             document.getElementById('password').value = '{PASSWORD}';\n\
              document.getElementById('phrase').value = '{PHRASE}';\n\
              document.getElementById('approve').addEventListener('click', () => {{\n\
              const tab = Number(new URLSearchParams(location.search).get('tab'));\n\
@@ -264,9 +267,21 @@ impl<'a> Session<'a> {
         self.submit(page, RuntimeCommand::Primitive(command)).await
     }
 
-    /// Asks the extension for approval and waits for the window it opens,
-    /// behind the checkpoint a boundary command requires.
+    /// Asks the extension for approval and waits for the window it opens.
     async fn request(&self) -> CommandOutcome {
+        self.boundary(
+            &self.page,
+            PrimitiveCommand::ClickAndWaitForPopup(ClickAndWaitForPopupCommand {
+                selector: "#request".into(),
+                target: None,
+                timeout_ms: 3_000,
+            }),
+        )
+        .await
+    }
+
+    /// Runs a boundary `command` on `page` behind the checkpoint it requires.
+    async fn boundary(&self, page: &PageId, command: PrimitiveCommand) -> CommandOutcome {
         let workflow_id = WorkflowId::new();
         let attempt_id = AttemptId::new();
         let inspect_id = CommandId::new();
@@ -276,7 +291,7 @@ impl<'a> Session<'a> {
             workflow_id: workflow_id.clone(),
             attempt_id: attempt_id.clone(),
             session_id: self.id.clone(),
-            page_id: Some(self.page.clone()),
+            page_id: Some(page.clone()),
             deadline: types::WireTimestamp::now() + Duration::from_secs(30),
             command: RuntimeCommand::Primitive(command),
         };
@@ -303,13 +318,13 @@ impl<'a> Session<'a> {
                     workflow_id: workflow_id.clone(),
                     attempt_id: attempt_id.clone(),
                     session_id: self.id.clone(),
-                    page_id: self.page.clone(),
+                    page_id: page.clone(),
                     restart_url: url.clone(),
-                    current_url: url.clone(),
+                    current_url: url,
                     cursor: Some(inspect_id.clone()),
                     boundary_command_id: Some(command_id.clone()),
                     recovery_class: CommandClass::Boundary,
-                    invariants: vec![CheckpointInvariant::Url { value: url }],
+                    invariants: Vec::new(),
                     replayable_inputs: Vec::new(),
                     evidence: Vec::new(),
                     recovery_history: Vec::new(),
@@ -320,16 +335,7 @@ impl<'a> Session<'a> {
             )
             .await
             .unwrap();
-        self.runtime
-            .submit(envelope(
-                command_id,
-                PrimitiveCommand::ClickAndWaitForPopup(ClickAndWaitForPopupCommand {
-                    selector: "#request".into(),
-                    target: None,
-                    timeout_ms: 3_000,
-                }),
-            ))
-            .await
+        self.runtime.submit(envelope(command_id, command)).await
     }
 
     /// The approval window `request` returned.
@@ -599,4 +605,114 @@ async fn an_extension_window_never_returns_or_takes_field_contents() {
         !matches!(read, CommandOutcome::Completed { .. }),
         "script read the window: {read:?}"
     );
+
+    // No other read hands back a field's contents or a file from the window.
+    let mut leaks = Vec::new();
+    let phrase = Box::new(TargetSpec {
+        css: Some("#phrase".into()),
+        ..TargetSpec::default()
+    });
+    let refusals = [
+        (
+            "pdf",
+            session
+                .on(
+                    &window,
+                    PrimitiveCommand::PrintToPdf(PrintToPdfCommand {
+                        landscape: false,
+                        print_background: true,
+                        scale: None,
+                        page_ranges: None,
+                    }),
+                )
+                .await,
+        ),
+        (
+            "download",
+            session
+                .boundary(
+                    &window,
+                    PrimitiveCommand::ClickAndWaitForDownload(ClickAndWaitForDownloadCommand {
+                        selector: "h1".into(),
+                        target: None,
+                        timeout_ms: 1_000,
+                    }),
+                )
+                .await,
+        ),
+        (
+            "value wait",
+            session
+                .on(
+                    &window,
+                    PrimitiveCommand::WaitFor(WaitForCommand {
+                        condition: WaitCondition::Value {
+                            target: phrase.clone(),
+                            matcher: TextMatch::Exact(PHRASE.into()),
+                        },
+                        timeout_ms: 1_000,
+                    }),
+                )
+                .await,
+        ),
+    ];
+    for (read, outcome) in refusals {
+        match &outcome {
+            CommandOutcome::Failed { error, .. } | CommandOutcome::PolicyDenied { error, .. }
+                if error.code == ErrorCode::PolicyDenied => {}
+            outcome => leaks.push(format!("{read} was not refused: {outcome:?}")),
+        }
+    }
+    let text_wait = format!(
+        "{:?}",
+        session
+            .on(
+                &window,
+                PrimitiveCommand::WaitFor(WaitForCommand {
+                    condition: WaitCondition::Text {
+                        target: phrase,
+                        matcher: TextMatch::Exact(PHRASE.into()),
+                    },
+                    timeout_ms: 1_000,
+                }),
+            )
+            .await
+    );
+    let field = |name: &str, label: &str, value| ExtractField {
+        name: name.into(),
+        purpose: label.into(),
+        hints: IntentHints {
+            role: Some("textbox".into()),
+            accessible_name: Some(label.into()),
+            ..IntentHints::default()
+        },
+        value,
+    };
+    let extracted = text(evidence(
+        session
+            .submit(
+                &window,
+                RuntimeCommand::Intent(IntentCommand::Extract(ExtractIntent {
+                    purpose: "Read the window's fields".into(),
+                    fields: vec![
+                        field("password", "Password", ExtractValueKind::Text),
+                        field(
+                            "passwordAttribute",
+                            "Password",
+                            ExtractValueKind::Attribute {
+                                attribute: "value".into(),
+                            },
+                        ),
+                        field("phrase", "Recovery phrase", ExtractValueKind::Text),
+                    ],
+                })),
+            )
+            .await,
+    ));
+    for (read, output) in [("text wait", &text_wait), ("extraction", &extracted)] {
+        if output.contains(PASSWORD) || output.contains(PHRASE) {
+            leaks.push(format!("{read} returned field contents: {output}"));
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }
