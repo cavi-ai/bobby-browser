@@ -27,7 +27,7 @@ spelling or `[redacted]`. Review requires the exact canonical phrase in its
 allowed role. Keep the list limited to generic public interface text.
 
 After destination verification, the check sends aggregate counts and the
-three projected windows to a local Python process in memory. Unknown labels
+four projected windows to a local Python process in memory. Unknown labels
 keep their original positions. It writes no corpus and makes no model calls.
 
 `corpus_inventory` counts all observed controls, including options present
@@ -36,7 +36,7 @@ declared roles. `recognized_unique_controls` counts the subset with no
 ordinal and no repeated role and name anywhere in that observation. Only
 counts cross the process boundary for controls outside the windows.
 
-Compare the three window reports separately for the same visits.
+Compare the four window reports separately for the same visits.
 
 - `corpus_quality` measures the semantic selector's original five choices.
 - `corpus_grouped_quality` measures the current semantic prompt. It keeps
@@ -44,8 +44,20 @@ Compare the three window reports separately for the same visits.
   whitespace differences. Repeated labels occupy one blocked slot. Later
   distinct labels fill the remaining slots. The selector checks the full
   observation for ambiguity before accepting a choice.
-- `corpus_link_quality` measures up to five ranked links from the navigation
-  check. This comparison leaves the runtime's semantic choices unchanged.
+- `corpus_link_quality` measures the first five ranked links, including
+  links without URLs and repeated destinations.
+- `corpus_destination_quality` keeps the first enabled link for each distinct
+  absolute HTTPS URL without embedded credentials. It fills up to five slots
+  in the same ranking order. Queries and fragments remain part of the exact
+  match. No URL or URL hash enters the selector prompt or Python report.
+
+Both link reports count `distinct_destinations` under the same rules.
+The public check compares the first retained destination's name and exact
+URL with the reviewed entry before acting. It never searches for the answer
+to fill a slot. A link can fall outside the original five. A missing URL or
+duplicate destination can still hide a repeated name, so both reports use
+the entire observation for label ambiguity. This comparison leaves the
+serving selector unchanged.
 
 Each report uses its own indices. Never reuse a position from one window
 in another or group redacted labels together. A destination verified by

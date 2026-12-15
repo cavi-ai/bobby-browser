@@ -31,6 +31,9 @@ def check_visit(visit, source):
         distinct_recognized_controls=len(distinct),
         recognized_purposes=int(recognized[0]), vocabulary_ready=int(all(recognized)),
     )
+    if source in ("links", "destinations"):
+        assert all(c["role"] == "link" for c in controls)
+        counts["distinct_destinations"] = visit[source]["distinct_destinations"]
     if target is None:
         assert identity == "outside"
         counts["outside"] += 1
@@ -96,11 +99,24 @@ def main():
             if original["identity"] == "unique":
                 selected = original["candidates"][original["index"]]
                 assert grouped["candidates"][grouped["index"]] == selected
+        links, destinations = visit["links"], visit["destinations"]
+        assert 0 <= links["distinct_destinations"] <= len(links["candidates"])
+        assert links["distinct_destinations"] <= destinations["distinct_destinations"]
+        assert destinations["distinct_destinations"] == len(destinations["candidates"])
+        assert destinations["index"] == 0
+        if links["index"] is None:
+            assert links["distinct_destinations"] == 0
+        else:
+            # Removing a URL-less sibling must never remove its ambiguity.
+            assert links["distinct_destinations"] > 0
+            assert links["identity"] == destinations["identity"]
+            assert links["candidates"][links["index"]] == destinations["candidates"][0]
     print("corpus_inventory", json.dumps(inventory, sort_keys=True))
     for source, report in (
         ("semantic", "corpus_quality"),
         ("grouped", "corpus_grouped_quality"),
         ("links", "corpus_link_quality"),
+        ("destinations", "corpus_destination_quality"),
     ):
         totals = Counter(label_and_vocabulary_ready=0)
         for visit in visits:
