@@ -36,7 +36,8 @@ const PASSWORD: &str = "fixture-secret-value";
 const PHRASE: &str = "fixture recovery words";
 
 /// `?site=` names a site in place of the page's own; `?locked` asks for a
-/// window that wants a password.
+/// window that wants a password; `?reuse` asks the extension to show the
+/// request in its open window instead of opening another.
 const REQUEST_PAGE: &str = "<!doctype html><title>Request page</title>\
 <button id=request onclick=\"ask()\">Request approval</button>\
 <button id=opener-request onclick=\"window.postMessage({type:'fixture-opener-request'}, '*')\">Request approval in a linked window</button>\
@@ -44,13 +45,15 @@ const REQUEST_PAGE: &str = "<!doctype html><title>Request page</title>\
 <p id=status>Waiting</p>\
 <script>function ask() {\
   const query = new URLSearchParams(location.search);\
-  window.postMessage({type: 'fixture-request', site: query.get('site') ?? undefined, locked: query.has('locked')}, '*');\
+  window.postMessage({type: 'fixture-request', site: query.get('site') ?? undefined, locked: query.has('locked'), reuse: query.has('reuse')}, '*');\
 }</script>";
 
 /// The service worker opens the approval window with `chrome.windows.create`,
 /// so it has no opener, and the window names the requesting site. Approving a
-/// connection opens a signature window with no further click. The content
-/// script can also open a linked window with `window.open`.
+/// connection opens a signature window with no further click. A request that
+/// asks for reuse is shown in the open window, which is focused, and no window
+/// is created. The content script can also open a linked window with
+/// `window.open`.
 fn write_extension(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let pages = ["http://127.0.0.1/*", "http://localhost/*"];
@@ -66,10 +69,18 @@ fn write_extension(dir: &Path) {
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     std::fs::write(
         dir.join("background.js"),
-        "const open = (tab, site, step, locked) => chrome.windows.create({\n\
+        "let shown = null;\n\
+         chrome.windows.onRemoved.addListener((id) => { if (id === shown) shown = null; });\n\
+         const open = (tab, site, step, locked) => chrome.windows.create({\n\
            url: chrome.runtime.getURL('approve.html?' + new URLSearchParams({tab, site, step, locked: locked ? '1' : ''})),\n\
-           type: 'popup', width: 360, height: 600});\n\
+           type: 'popup', width: 360, height: 600}).then((window) => { shown = window.id; });\n\
          chrome.runtime.onMessage.addListener((message, sender, reply) => {\n\
+           if (message.type === 'open' && sender.tab && message.reuse && shown !== null) {\n\
+             chrome.windows.update(shown, {focused: true});\n\
+             chrome.runtime.sendMessage({type: 'show', tab: sender.tab.id, site: message.site});\n\
+             reply({});\n\
+             return;\n\
+           }\n\
            if (message.type === 'open' && sender.tab) {\n\
              open(sender.tab.id, message.site, 'connect', message.locked).then(() => reply({}));\n\
              return true;\n\
@@ -89,7 +100,7 @@ fn write_extension(dir: &Path) {
          window.addEventListener('message', (event) => {\n\
            if (!event.data) return;\n\
            if (event.source === window && event.data.type === 'fixture-request')\n\
-             chrome.runtime.sendMessage({type: 'open', site: event.data.site ?? location.hostname, locked: event.data.locked});\n\
+             chrome.runtime.sendMessage({type: 'open', site: event.data.site ?? location.hostname, locked: event.data.locked, reuse: event.data.reuse});\n\
            if (event.source === window && event.data.type === 'fixture-opener-request')\n\
              window.open(chrome.runtime.getURL('approve.html?site=' + location.hostname), '_blank', 'popup,width=360,height=600');\n\
            if (event.origin === panelOrigin && event.data.type === 'fixture-approved') status('Approved');\n\
@@ -104,6 +115,7 @@ fn write_extension(dir: &Path) {
         "<!doctype html><title>Approve request</title><h1 id=heading>Approve request</h1>\
          <p id=site></p><div id=fields></div>\
          <button id=approve>Approve</button><button id=reveal>Show recovery phrase</button>\
+         <button id=reveal-password>Ask for the password</button>\
          <script src=approve.js></script>",
     )
     .unwrap();
@@ -115,6 +127,11 @@ fn write_extension(dir: &Path) {
              const site = params.get('site') || '';\n\
              if (step === 'sign') document.getElementById('heading').textContent = 'Sign request';\n\
              document.getElementById('site').textContent = 'Request from ' + site;\n\
+             const revealPhrase = () => {{\n\
+               document.getElementById('fields').innerHTML =\n\
+                 '<label>Recovery phrase <textarea id=phrase></textarea></label>';\n\
+               document.getElementById('phrase').value = '{PHRASE}';\n\
+             }};\n\
              const reveal = () => {{\n\
                document.getElementById('fields').innerHTML =\n\
                  '<label>Password <input id=password type=password></label>' +\n\
@@ -124,7 +141,13 @@ fn write_extension(dir: &Path) {
                document.getElementById('phrase').value = '{PHRASE}';\n\
              }};\n\
              if (params.get('locked')) reveal();\n\
-             document.getElementById('reveal').addEventListener('click', reveal);\n\
+             document.getElementById('reveal-password').addEventListener('click', reveal);\n\
+             chrome.runtime.onMessage.addListener((message) => {{\n\
+               if (message.type !== 'show') return;\n\
+               params.set('tab', message.tab);\n\
+               document.getElementById('site').textContent = 'Request from ' + message.site;\n\
+             }});\n\
+             document.getElementById('reveal').addEventListener('click', revealPhrase);\n\
              document.getElementById('approve').addEventListener('click', () => {{\n\
                if (window.opener) {{\n\
                  window.opener.postMessage({{type: 'fixture-approved'}}, '*');\n\
@@ -345,18 +368,19 @@ impl<'a> Session<'a> {
     }
 
     async fn submit(&self, page: &PageId, command: RuntimeCommand) -> CommandOutcome {
-        self.runtime
-            .submit(CommandEnvelope {
-                schema_version: CommandEnvelope::SCHEMA_VERSION,
-                command_id: CommandId::new(),
-                workflow_id: WorkflowId::new(),
-                attempt_id: AttemptId::new(),
-                session_id: self.id.clone(),
-                page_id: Some(page.clone()),
-                deadline: types::WireTimestamp::now() + Duration::from_secs(30),
-                command,
-            })
-            .await
+        // Boxed: callers then hold a pointer instead of the runtime's whole
+        // call chain, which in a debug build outgrows a test thread's stack.
+        Box::pin(self.runtime.submit(CommandEnvelope {
+            schema_version: CommandEnvelope::SCHEMA_VERSION,
+            command_id: CommandId::new(),
+            workflow_id: WorkflowId::new(),
+            attempt_id: AttemptId::new(),
+            session_id: self.id.clone(),
+            page_id: Some(page.clone()),
+            deadline: types::WireTimestamp::now() + Duration::from_secs(30),
+            command,
+        }))
+        .await
     }
 
     async fn on(&self, page: &PageId, command: PrimitiveCommand) -> CommandOutcome {
@@ -435,7 +459,7 @@ impl<'a> Session<'a> {
             )
             .await
             .unwrap();
-        self.runtime.submit(envelope(command_id, command)).await
+        Box::pin(self.runtime.submit(envelope(command_id, command))).await
     }
 
     /// The approval window `selector` asks for.
@@ -483,6 +507,22 @@ impl<'a> Session<'a> {
             _ => None,
         })
         .expect("page listing")
+    }
+
+    /// Why each listed extension window `page_list` leaves out is hidden.
+    async fn hidden_windows(&self) -> Vec<String> {
+        evidence(
+            self.on(&self.page, PrimitiveCommand::ListPages(ListPagesCommand))
+                .await,
+        )
+        .into_iter()
+        .filter_map(|item| match item {
+            Evidence::Configuration { name, value } if name == "hiddenExtensionWindow" => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .collect()
     }
 
     async fn page_urls(&self) -> Vec<String> {
@@ -677,7 +717,11 @@ async fn a_window_naming_another_sessions_site_stays_hidden() {
     let _owner = Session::open(&runtime, &rig, opted_in()).await;
     let asking = Session::open_on_localhost(&runtime, &rig, "?site=127.0.0.1", opted_in()).await;
     let reason = asking.hidden_request().await;
-    assert!(reason.contains("no page on"), "{reason}");
+    assert!(
+        reason.contains("names 127.0.0.1, a site this session has no page on"),
+        "{reason}"
+    );
+    assert_eq!(asking.hidden_windows().await, vec![reason]);
 }
 
 #[tokio::test]
@@ -688,7 +732,11 @@ async fn a_window_naming_a_site_open_in_two_tabs_stays_hidden() {
     let asking = Session::open(&runtime, &rig, opted_in()).await;
     let other = Session::open(&runtime, &rig, opted_in()).await;
     let reason = asking.hidden_request().await;
-    assert!(reason.contains("several"), "{reason}");
+    assert!(
+        reason.contains("names 127.0.0.1, which is open in 2 tabs"),
+        "{reason}"
+    );
+    assert_eq!(asking.hidden_windows().await, vec![reason]);
     assert_eq!(other.page_urls().await, vec![rig.request_url()]);
 }
 
@@ -702,7 +750,11 @@ async fn a_window_naming_two_open_sites_stays_hidden() {
         Session::open_on_localhost(&runtime, &rig, "?site=localhost+and+127.0.0.1", opted_in())
             .await;
     let reason = asking.hidden_request().await;
-    assert!(reason.contains("several"), "{reason}");
+    assert!(
+        reason.contains("names several open sites: 127.0.0.1, localhost"),
+        "{reason}"
+    );
+    assert_eq!(asking.hidden_windows().await, vec![reason]);
     assert_eq!(other.page_urls().await, vec![rig.request_url()]);
 }
 
@@ -719,10 +771,14 @@ async fn a_window_naming_no_site_or_locked_stays_hidden() {
     .await;
     let reason = unnamed.hidden_request().await;
     assert!(reason.contains("names no site"), "{reason}");
+    assert_eq!(unnamed.hidden_windows().await, vec![reason]);
 
     let locked = Session::open_on_localhost(&runtime, &rig, "?locked", opted_in()).await;
     let reason = locked.hidden_request().await;
     assert!(reason.contains("locked"), "{reason}");
+    let hidden = locked.hidden_windows().await;
+    assert_eq!(hidden.len(), 2, "{hidden:?}");
+    assert!(hidden.contains(&reason), "{hidden:?}");
 }
 
 #[tokio::test]
@@ -737,6 +793,65 @@ async fn a_window_open_before_the_runtime_attached_stays_hidden() {
     let later = rig.runtime("later", &[EXTENSION_ID]).await;
     let session = Session::open(&later, &rig, opted_in()).await;
     assert_eq!(session.page_urls().await, vec![rig.request_url()]);
+    let hidden = session.hidden_windows().await;
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert!(
+        hidden[0].contains("already open before this runtime")
+            && hidden[0].contains("it names 127.0.0.1"),
+        "{hidden:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome for Testing"]
+async fn a_request_shown_in_a_window_open_before_the_attach_says_why_it_is_hidden() {
+    let rig = Rig::start().await;
+    let earlier = rig.runtime("earlier", &[EXTENSION_ID]).await;
+    let asking = Session::open_on_localhost(&earlier, &rig, "?site=127.0.0.1", opted_in()).await;
+    asking.hidden_request().await;
+
+    // The extension shows the next request in that window and opens none.
+    let later = rig.runtime("later", &[EXTENSION_ID]).await;
+    let session =
+        Session::open_at(&later, &format!("{}?reuse", rig.request_url()), opted_in()).await;
+    let reason = session.hidden_request().await;
+    assert!(
+        reason.contains("no new window opened")
+            && reason.contains("already open before this runtime")
+            && reason.contains("it names 127.0.0.1"),
+        "{reason}"
+    );
+    let hidden = session.hidden_windows().await;
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert!(reason.ends_with(&hidden[0]), "{reason} / {hidden:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome for Testing"]
+async fn a_popup_timeout_reports_an_open_window_still_awaiting_confirmation() {
+    let rig = Rig::start().await;
+    let runtime = rig.runtime("runtime", &[EXTENSION_ID]).await;
+    let asking = Session::open_on_localhost(&runtime, &rig, "?site=127.0.0.1", opted_in()).await;
+    asking.hidden_request().await;
+
+    let session = Session::open_at(
+        &runtime,
+        &format!("{}?reuse", rig.request_url()),
+        opted_in(),
+    )
+    .await;
+    let error = match session.request().await {
+        CommandOutcome::Failed { error, .. } | CommandOutcome::PolicyDenied { error, .. } => error,
+        outcome => panic!("expected a hidden window, got {outcome:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert!(
+        error.message.contains("no new window opened")
+            && error
+                .message
+                .contains("waiting for its tab to be confirmed"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -754,7 +869,7 @@ async fn an_extension_window_never_returns_or_takes_field_contents() {
     )
     .await;
     let window = session.approval_window().await;
-    // The window shows its secret fields only after a press.
+    // The window shows its recovery phrase only after a press.
     evidence(session.click(&window, "#reveal").await);
 
     let snapshot = session.snapshot(&window).await;
@@ -822,25 +937,6 @@ async fn an_extension_window_never_returns_or_takes_field_contents() {
             .await,
     );
 
-    match session
-        .on(
-            &window,
-            PrimitiveCommand::TypeText(TypeTextCommand {
-                selector: "#password".into(),
-                target: None,
-                value: "typed".into(),
-                clear_first: true,
-                expected_url: None,
-            }),
-        )
-        .await
-    {
-        CommandOutcome::Failed { error, .. } | CommandOutcome::PolicyDenied { error, .. } => {
-            assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
-            assert!(error.message.contains("locked"), "{}", error.message);
-        }
-        outcome => panic!("typing into the window was not refused: {outcome:?}"),
-    }
     let read = session
         .on(
             &window,
@@ -944,17 +1040,7 @@ async fn an_extension_window_never_returns_or_takes_field_contents() {
                 &window,
                 RuntimeCommand::Intent(IntentCommand::Extract(ExtractIntent {
                     purpose: "Read the window's fields".into(),
-                    fields: vec![
-                        field("password", "Password", ExtractValueKind::Text),
-                        field(
-                            "passwordAttribute",
-                            "Password",
-                            ExtractValueKind::Attribute {
-                                attribute: "value".into(),
-                            },
-                        ),
-                        field("phrase", "Recovery phrase", ExtractValueKind::Text),
-                    ],
+                    fields: vec![field("phrase", "Recovery phrase", ExtractValueKind::Text)],
                 })),
             )
             .await,
@@ -965,4 +1051,38 @@ async fn an_extension_window_never_returns_or_takes_field_contents() {
         }
     }
     assert!(leaks.is_empty(), "{leaks:#?}");
+
+    // Once the window asks for a password it is locked: nothing reads or types.
+    evidence(session.click(&window, "#reveal-password").await);
+    let typed = session
+        .on(
+            &window,
+            PrimitiveCommand::TypeText(TypeTextCommand {
+                selector: "#password".into(),
+                target: None,
+                value: "typed".into(),
+                clear_first: true,
+                expected_url: None,
+            }),
+        )
+        .await;
+    let read = session
+        .on(
+            &window,
+            PrimitiveCommand::Inspect(InspectCommand {
+                selector: None,
+                target: None,
+                include_html: true,
+            }),
+        )
+        .await;
+    for outcome in [typed, read] {
+        match outcome {
+            CommandOutcome::Failed { error, .. } | CommandOutcome::PolicyDenied { error, .. } => {
+                assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+                assert!(error.message.contains("locked"), "{}", error.message);
+            }
+            outcome => panic!("the locked window was not refused: {outcome:?}"),
+        }
+    }
 }
