@@ -95,6 +95,7 @@ impl Named {
 pub(crate) enum Hidden {
     OpenedBeforeAttach,
     NamesNoSite,
+    Unconfirmed,
     Locked,
     NotThisSession,
     Ambiguous,
@@ -149,6 +150,10 @@ impl HiddenWindow {
             (Hidden::NamesNoSite, _) => {
                 "the extension window names no site open in this browser, so it stays hidden".into()
             }
+            (Hidden::Unconfirmed, named) => format!(
+                "the extension window is still waiting for its tab to be confirmed{}",
+                named.suffix()
+            ),
             (Hidden::Locked, _) => {
                 "the extension window is locked: a person must unlock it in Chrome; bobby does not enter its password".into()
             }

@@ -352,6 +352,7 @@ async fn wait_for_page(
 
 /// How often an openerless extension window's text is read before it is bound.
 const EXTENSION_WINDOW_READ_INTERVAL: Duration = Duration::from_millis(100);
+const POPUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The open tab an extension window names by its site.
 enum SiteTab {
@@ -1490,6 +1491,20 @@ impl ChromiumWorker {
                     .unwrap_or_default();
                 return Ok(Some(HiddenWindow::new(Hidden::OpenedBeforeAttach, named)));
             }
+            Err(hidden) if hidden.reason == Hidden::NamesNoSite => {
+                let read = self.site_tab_named_by(page).await?;
+                let reason = match &read {
+                    SiteTab::Locked => Hidden::Locked,
+                    SiteTab::None => Hidden::NamesNoSite,
+                    SiteTab::Several(_) => Hidden::Ambiguous,
+                    SiteTab::Named { tabs, .. } => match tabs.as_slice() {
+                        [tab] if self.owns_live_page(tab).await => Hidden::Unconfirmed,
+                        [_] => Hidden::NotThisSession,
+                        _ => Hidden::Ambiguous,
+                    },
+                };
+                return Ok(Some(HiddenWindow::new(reason, read.named())));
+            }
             Err(hidden) => return Ok(Some(hidden)),
         };
         let read = self.site_tab_named_by(page).await?;
@@ -1514,7 +1529,7 @@ impl ChromiumWorker {
         &self,
         known: HashMap<TargetId, crate::extension_windows::HiddenWindow>,
     ) -> Vec<(TargetId, crate::extension_windows::HiddenWindow)> {
-        use crate::extension_windows::{Hidden, Window};
+        use crate::extension_windows::Hidden;
         let Some(windows) = self.driven_extension_windows() else {
             return Vec::new();
         };
@@ -1540,11 +1555,6 @@ impl ChromiumWorker {
                 (!self.owns_live_page(opener).await).then(|| Hidden::OpenerElsewhere.into())
             } else if let Some(found) = known.get(target) {
                 Some(found.clone())
-            } else if matches!(windows.window(target), Some(Window::Opened { .. })) {
-                self.bind_extension_window(page, Instant::now())
-                    .await
-                    .ok()
-                    .flatten()
             } else {
                 self.openerless_window_hidden(windows, page)
                     .await
@@ -4263,7 +4273,12 @@ impl crate::EventsEngine for ChromiumWorker {
                 if driven.is_none() || !self.shared_browser {
                     return Err(timeout_error(command.timeout_ms));
                 }
-                let open = self.hidden_extension_windows(HashMap::new()).await;
+                let open = tokio::time::timeout(
+                    POPUP_DIAGNOSTIC_TIMEOUT,
+                    self.hidden_extension_windows(HashMap::new()),
+                )
+                .await
+                .unwrap_or_default();
                 // The window the click opened, cut off while it was being read.
                 if let Some((_, reason)) = open
                     .iter()
