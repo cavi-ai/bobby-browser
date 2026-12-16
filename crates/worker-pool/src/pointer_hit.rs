@@ -43,7 +43,10 @@ if (!name && host.id) {{
 }}
 if (!name) name = host.getAttribute("placeholder") || "";
 if (!name) name = host.getAttribute("title") || "";
-if (!name) name = (host.innerText || host.value || "").trim();
+if (!name && host instanceof HTMLInputElement && ["button", "submit", "reset"].includes(host.type))
+  name = host.value.trim();
+if (!name && !(host instanceof HTMLInputElement || host instanceof HTMLTextAreaElement || host.isContentEditable))
+  name = (host.innerText || "").trim();
 if (!role && !name) return null;
 return [role, name.slice(0, 200)];
 }})()"#

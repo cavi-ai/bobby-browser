@@ -69,16 +69,6 @@ pub(crate) fn config(root: &std::path::Path, upload_roots: Vec<std::path::PathBu
     }
 }
 
-/// The vision node a rig escalates to at the loopback `endpoint`.
-fn vision_node(endpoint: &str) -> config::NodeConfig {
-    config::NodeConfig {
-        kind: config::NodeKind::Vision,
-        endpoint_url: endpoint.to_owned(),
-        token_env: None,
-        timeout_ms: 15_000,
-    }
-}
-
 impl Rig {
     /// Test-owned storage for corruption and materialization cleanup assertions.
     pub fn storage_root(&self) -> &std::path::Path {
@@ -226,9 +216,15 @@ impl Rig {
             config.browser.executable = Some(executable.into());
         }
         configure(&mut config);
-        config
-            .nodes
-            .insert("vision".to_owned(), vision_node(endpoint));
+        config.nodes.insert(
+            "vision".to_owned(),
+            config::NodeConfig {
+                kind: config::NodeKind::Vision,
+                endpoint_url: endpoint.to_owned(),
+                token_env: None,
+                timeout_ms: 15_000,
+            },
+        );
         let factory = worker_pool::ChromiumWorkerFactory::new(config.browser.clone());
         let factory = if pixel_ratio == 1.0 {
             factory
@@ -277,25 +273,6 @@ impl Rig {
     /// A Firefox rig whose `workflow_run` reads workflow files from `dirs`.
     pub async fn firefox_with_workflow_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
         Self::firefox_serving(|_| {}, all_capabilities().to_vec(), dirs).await
-    }
-
-    /// A Firefox rig whose only vision node is the loopback `endpoint`, with a
-    /// principal that also holds `vision:assist`.
-    pub async fn firefox_with_vision_node(endpoint: &str) -> Self {
-        let capabilities = all_capabilities()
-            .into_iter()
-            .chain([types::Capability::VisionAssist])
-            .collect();
-        Self::firefox_serving(
-            |config| {
-                config
-                    .nodes
-                    .insert("vision".to_owned(), vision_node(endpoint));
-            },
-            capabilities,
-            vec![],
-        )
-        .await
     }
 
     async fn isolated_firefox(

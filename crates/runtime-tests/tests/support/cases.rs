@@ -343,7 +343,8 @@ pub async fn plain_click_reports_a_completed_download(rig: &Rig) {
             "/exports",
             Route::Html(page(
                 "Exports",
-                r#"<a href="/export.txt" download="export.txt">Export notes</a>"#,
+                r#"<a href="/export.txt" download="export.txt">Export notes</a>
+                <a href="/revised.txt" download="export.txt">Export revised notes</a>"#,
             )),
         ),
         (
@@ -353,24 +354,36 @@ pub async fn plain_click_reports_a_completed_download(rig: &Rig) {
                 body: "saved notes".into(),
             },
         ),
+        (
+            "/revised.txt",
+            Route::Raw {
+                content_type: "text/plain",
+                body: "revised exported notes".into(),
+            },
+        ),
     ])
     .await;
     let live = Live::open(rig, &site.url("/exports")).await;
-    let result = live
-        .call(
-            "click",
-            json!({"target":{"role":"link","accessibleName":"Export notes"}}),
-        )
-        .await;
-    assert_eq!(result["status"], "completed", "{result}");
-    let download = result["evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["kind"] == "download")
-        .expect("completed download evidence");
-    assert_eq!(download["filename"], "export.txt");
-    assert_eq!(download["bytes"], 11);
+    for (name, content) in [
+        ("Export notes", "saved notes"),
+        ("Export revised notes", "revised exported notes"),
+    ] {
+        let result = live
+            .call(
+                "click",
+                json!({"target":{"role":"link","accessibleName":name}}),
+            )
+            .await;
+        assert_eq!(result["status"], "completed", "{result}");
+        let download = result["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "download")
+            .expect("completed download evidence");
+        assert_eq!(download["filename"], "export.txt");
+        assert_eq!(download["bytes"], content.len());
+    }
     live.close().await;
 }
 
