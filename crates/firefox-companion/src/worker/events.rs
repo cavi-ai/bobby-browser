@@ -149,7 +149,8 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })?;
-        let destination = root.join(session.0.to_string());
+        let directory = format!("download-{}", uuid::Uuid::new_v4());
+        let destination = worker_pool::session_download_dir(root, session).join(&directory);
         std::fs::create_dir_all(&destination).map_err(|_| {
             driver_error(
                 ErrorCode::PolicyDenied,
@@ -258,6 +259,11 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
             })?;
         let path = destination.join(safe_name);
         let partial = destination.join(format!("{safe_name}.part"));
+        let mut poll = tokio::time::interval_at(
+            tokio::time::Instant::now() + DOWNLOAD_FILE_POLL,
+            DOWNLOAD_FILE_POLL,
+        );
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::time::timeout(timeout, async {
             loop {
                 // Firefox does not always send `downloadEnd`; a download is also
@@ -270,7 +276,7 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                             false,
                         )
                     })?,
-                    () = tokio::time::sleep(DOWNLOAD_FILE_POLL) => {
+                    _ = poll.tick() => {
                         if path.is_file() && !partial.exists() {
                             return Ok(());
                         }
@@ -351,7 +357,7 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
             path: format!("artifact://{}", record.artifact_id),
             bytes: record.bytes,
             sha256: record.sha256,
-            saved_to: Some(safe_name.to_owned()),
+            saved_to: Some(format!("{directory}/{safe_name}")),
         }];
         evidence.extend(click_evidence);
         Ok(evidence)
