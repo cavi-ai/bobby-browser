@@ -175,7 +175,7 @@ pub trait ControlActionAdapter: Send + Sync {
 /// value of the other password field of a form holding exactly two, neither
 /// marked `current-password`, through the native setter with `input` and
 /// `change` events. The value stays in the page. Returns whether it was set.
-pub(crate) const PEER_NEW_PASSWORD_SCRIPT: &str = "\
+pub const PEER_NEW_PASSWORD_SCRIPT: &str = "\
     if (!(el instanceof HTMLInputElement) || el.type !== 'password' || el.value || \
         !el.form || !el.isConnected || el.readOnly || el.matches(':disabled')) return false; \
     const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(el.form); \

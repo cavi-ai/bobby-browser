@@ -11,6 +11,45 @@ pub enum PointerHit {
     Detached,
 }
 
+/// JavaScript expression naming the element at viewport point (`x`, `y`) as
+/// `[role, name]`, or `null` when the point holds no role or name.
+pub fn element_at_point_expression(x: f64, y: f64) -> String {
+    format!(
+        r#"(() => {{
+const INTERACTIVE = "a,button,input,select,textarea,[role],[tabindex]";
+const IMPLICIT = {{a:"link",button:"button",input:"textbox",select:"combobox",textarea:"textbox"}};
+let el = document.elementFromPoint({x}, {y});
+if (!el) return null;
+const host = el.closest(INTERACTIVE) || el;
+let role = host.getAttribute("role") || IMPLICIT[host.tagName.toLowerCase()] || "";
+if (host.tagName === "INPUT" && !host.getAttribute("role")) {{
+  const t = (host.getAttribute("type") || "text").toLowerCase();
+  if (["button","submit","reset"].includes(t)) role = "button";
+  else if (t === "checkbox") role = "checkbox";
+  else if (t === "radio") role = "radio";
+  else if (t === "range") role = "slider";
+  else if (t === "search") role = "searchbox";
+}}
+let name = host.getAttribute("aria-label") || "";
+if (!name && host.hasAttribute("aria-labelledby")) {{
+  name = host.getAttribute("aria-labelledby").split(/\s+/).map(id => {{
+    const n = document.getElementById(id);
+    return n ? n.textContent.trim() : "";
+  }}).filter(Boolean).join(" ");
+}}
+if (!name && host.id) {{
+  const label = document.querySelector(`label[for="${{host.id}}"]`);
+  if (label) name = label.textContent.trim();
+}}
+if (!name) name = host.getAttribute("placeholder") || "";
+if (!name) name = host.getAttribute("title") || "";
+if (!name) name = (host.innerText || host.value || "").trim();
+if (!role && !name) return null;
+return [role, name.slice(0, 200)];
+}})()"#
+    )
+}
+
 /// JavaScript function `(element) -> 'ok' | 'obscured' | 'out-of-bounds' | 'detached'`.
 pub fn pointer_hit_function() -> &'static str {
     "function(element){if(!(element instanceof Element)||!element.isConnected)return 'detached';const rect=element.getBoundingClientRect();const width=document.documentElement.clientWidth;const height=document.documentElement.clientHeight;if(rect.width<=0||rect.height<=0||rect.right<=0||rect.bottom<=0||rect.left>=width||rect.top>=height)return 'out-of-bounds';const x=Math.min(Math.max(rect.left+rect.width/2,0),width-1);const y=Math.min(Math.max(rect.top+rect.height/2,0),height-1);const root=element.getRootNode();const hit=typeof root.elementFromPoint==='function'?root.elementFromPoint(x,y):document.elementFromPoint(x,y);if(hit===null||(hit!==element&&!element.contains(hit)))return 'obscured';return 'ok';}"

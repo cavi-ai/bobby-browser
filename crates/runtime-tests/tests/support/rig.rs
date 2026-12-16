@@ -69,6 +69,16 @@ pub(crate) fn config(root: &std::path::Path, upload_roots: Vec<std::path::PathBu
     }
 }
 
+/// The vision node a rig escalates to at the loopback `endpoint`.
+fn vision_node(endpoint: &str) -> config::NodeConfig {
+    config::NodeConfig {
+        kind: config::NodeKind::Vision,
+        endpoint_url: endpoint.to_owned(),
+        token_env: None,
+        timeout_ms: 15_000,
+    }
+}
+
 impl Rig {
     /// Test-owned storage for corruption and materialization cleanup assertions.
     pub fn storage_root(&self) -> &std::path::Path {
@@ -216,15 +226,9 @@ impl Rig {
             config.browser.executable = Some(executable.into());
         }
         configure(&mut config);
-        config.nodes.insert(
-            "vision".to_owned(),
-            config::NodeConfig {
-                kind: config::NodeKind::Vision,
-                endpoint_url: endpoint.to_owned(),
-                token_env: None,
-                timeout_ms: 15_000,
-            },
-        );
+        config
+            .nodes
+            .insert("vision".to_owned(), vision_node(endpoint));
         let factory = worker_pool::ChromiumWorkerFactory::new(config.browser.clone());
         let factory = if pixel_ratio == 1.0 {
             factory
@@ -261,6 +265,39 @@ impl Rig {
         Self::firefox_configured(|config| config.credentials = credentials).await
     }
 
+    /// A Firefox rig whose principal may also ask for humanized input.
+    pub async fn firefox_humanized() -> Self {
+        let capabilities = all_capabilities()
+            .into_iter()
+            .chain([types::Capability::BrowserHumanize])
+            .collect();
+        Self::firefox_serving(|_| {}, capabilities, vec![]).await
+    }
+
+    /// A Firefox rig whose `workflow_run` reads workflow files from `dirs`.
+    pub async fn firefox_with_workflow_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+        Self::firefox_serving(|_| {}, all_capabilities().to_vec(), dirs).await
+    }
+
+    /// A Firefox rig whose only vision node is the loopback `endpoint`, with a
+    /// principal that also holds `vision:assist`.
+    pub async fn firefox_with_vision_node(endpoint: &str) -> Self {
+        let capabilities = all_capabilities()
+            .into_iter()
+            .chain([types::Capability::VisionAssist])
+            .collect();
+        Self::firefox_serving(
+            |config| {
+                config
+                    .nodes
+                    .insert("vision".to_owned(), vision_node(endpoint));
+            },
+            capabilities,
+            vec![],
+        )
+        .await
+    }
+
     async fn isolated_firefox(
         root: &tempfile::TempDir,
         config: &AppConfig,
@@ -277,6 +314,14 @@ impl Rig {
     }
 
     async fn firefox_configured(configure: impl FnOnce(&mut AppConfig)) -> Self {
+        Self::firefox_serving(configure, all_capabilities().to_vec(), vec![]).await
+    }
+
+    async fn firefox_serving(
+        configure: impl FnOnce(&mut AppConfig),
+        capabilities: Vec<types::Capability>,
+        workflow_dirs: Vec<std::path::PathBuf>,
+    ) -> Self {
         let root = tempfile::tempdir().expect("create rig root");
         let mut config = config(root.path(), vec![]);
         configure(&mut config);
@@ -284,7 +329,7 @@ impl Rig {
         let service = RuntimeService::build_with_worker_factory(&config, firefox.factory())
             .await
             .expect("build Firefox runtime");
-        Self::serve(root, service, Some(firefox)).await
+        Self::serve_with(root, service, Some(firefox), capabilities, workflow_dirs).await
     }
 
     /// A runtime over a Firefox factory the caller composes from the rig's
@@ -425,6 +470,19 @@ impl Rig {
         usage
             .check(journey_budget::limit(engine, name))
             .unwrap_or_else(|error| panic!("{engine}/{name}: {error}"));
+    }
+
+    /// Closes every session the rig's principal still holds, so a case that
+    /// failed before closing its own leaves no capacity behind.
+    pub async fn close_open_sessions(&self) {
+        let listed = self.tool("session_list", json!({})).await;
+        for session in listed["sessions"].as_array().into_iter().flatten() {
+            self.request(
+                "tools/call",
+                json!({"name":"session_close","arguments":{"sessionId":session["id"]}}),
+            )
+            .await;
+        }
     }
 
     /// The tool's `structuredContent`.
