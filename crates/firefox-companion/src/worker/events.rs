@@ -1,5 +1,7 @@
 use super::*;
 
+const DOWNLOAD_FILE_POLL: Duration = Duration::from_millis(100);
+
 #[async_trait]
 impl worker_pool::EventsEngine for FirefoxCompanionWorker {
     async fn click_and_wait_for_popup(
@@ -243,15 +245,38 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })??;
+        let safe_name = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| *name == filename && !name.is_empty())
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox suggested an unsafe download filename",
+                    false,
+                )
+            })?;
+        let path = destination.join(safe_name);
+        let partial = destination.join(format!("{safe_name}.part"));
         tokio::time::timeout(timeout, async {
             loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
+                // Firefox does not always send `downloadEnd`; a download is also
+                // complete once its file exists and its `.part` file is gone.
+                let event = tokio::select! {
+                    event = events.recv() => event.map_err(|_| {
+                        driver_error(
+                            ErrorCode::BrowserCommandFailed,
+                            "Firefox download event stream closed",
+                            false,
+                        )
+                    })?,
+                    () = tokio::time::sleep(DOWNLOAD_FILE_POLL) => {
+                        if path.is_file() && !partial.exists() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
                 if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
                     return Err(driver_error(
                         ErrorCode::TargetAmbiguous,
@@ -283,18 +308,6 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })??;
-        let safe_name = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| *name == filename && !name.is_empty())
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox suggested an unsafe download filename",
-                    false,
-                )
-            })?;
-        let path = destination.join(safe_name);
         let canonical = std::fs::canonicalize(&path).map_err(|_| {
             driver_error(
                 ErrorCode::BrowserCommandFailed,

@@ -41,6 +41,7 @@ async fn journeys_hold_on_firefox() {
         .is_err()
         {
             failures.push(name);
+            rig.close_open_sessions().await;
         }
     }
     assert!(failures.is_empty(), "failing journeys: {failures:?}");
