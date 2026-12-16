@@ -1,5 +1,7 @@
 use super::*;
 
+const DOWNLOAD_FILE_POLL: Duration = Duration::from_millis(100);
+
 #[async_trait]
 impl worker_pool::EventsEngine for FirefoxCompanionWorker {
     async fn click_and_wait_for_popup(
@@ -147,7 +149,8 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })?;
-        let destination = root.join(session.0.to_string());
+        let directory = format!("download-{}", uuid::Uuid::new_v4());
+        let destination = worker_pool::session_download_dir(root, session).join(&directory);
         std::fs::create_dir_all(&destination).map_err(|_| {
             driver_error(
                 ErrorCode::PolicyDenied,
@@ -243,15 +246,43 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })??;
+        let safe_name = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| *name == filename && !name.is_empty())
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox suggested an unsafe download filename",
+                    false,
+                )
+            })?;
+        let path = destination.join(safe_name);
+        let partial = destination.join(format!("{safe_name}.part"));
+        let mut poll = tokio::time::interval_at(
+            tokio::time::Instant::now() + DOWNLOAD_FILE_POLL,
+            DOWNLOAD_FILE_POLL,
+        );
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::time::timeout(timeout, async {
             loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
+                // Firefox does not always send `downloadEnd`; a download is also
+                // complete once its file exists and its `.part` file is gone.
+                let event = tokio::select! {
+                    event = events.recv() => event.map_err(|_| {
+                        driver_error(
+                            ErrorCode::BrowserCommandFailed,
+                            "Firefox download event stream closed",
+                            false,
+                        )
+                    })?,
+                    _ = poll.tick() => {
+                        if path.is_file() && !partial.exists() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
                 if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
                     return Err(driver_error(
                         ErrorCode::TargetAmbiguous,
@@ -283,18 +314,6 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
                 false,
             )
         })??;
-        let safe_name = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| *name == filename && !name.is_empty())
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox suggested an unsafe download filename",
-                    false,
-                )
-            })?;
-        let path = destination.join(safe_name);
         let canonical = std::fs::canonicalize(&path).map_err(|_| {
             driver_error(
                 ErrorCode::BrowserCommandFailed,
@@ -338,7 +357,7 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
             path: format!("artifact://{}", record.artifact_id),
             bytes: record.bytes,
             sha256: record.sha256,
-            saved_to: Some(safe_name.to_owned()),
+            saved_to: Some(format!("{directory}/{safe_name}")),
         }];
         evidence.extend(click_evidence);
         Ok(evidence)

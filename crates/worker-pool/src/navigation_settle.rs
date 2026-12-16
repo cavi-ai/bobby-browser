@@ -33,7 +33,8 @@ const CHURN_TRACKED_ATTRIBUTE_NAMES: usize = 64;
 /// any DOM mutation except a node moved within the document and a node's
 /// repeated `class`/`style` changes or text edits (animations, counters,
 /// clocks); a node's first one in a probe still counts. Text updates also
-/// count until a landmark, heading, form, or interactive control is present.
+/// count until a heading, form, link, or control is present, looked for inside
+/// the main landmark when the page has one.
 /// `begin` is the URL
 /// and title the probe started on. The window is [`REDIRECTED_QUIET_MS`] when
 /// the document was reached through a server redirect (`performance`
@@ -80,7 +81,7 @@ const inPlace=!!entry&&bare(entry.name)!==bare(location.href);\
 const quietMs=moved?{REDIRECTED_QUIET_MS}:inPlace?{SAME_DOCUMENT_QUIET_MS}:{NAVIGATION_QUIET_MS};\
 const restart=()=>{{clearTimeout(timer);if({ready})timer=setTimeout(()=>finish(true),quietMs);}};\
 const edited=new WeakSet();const textEdited=new WeakSet();\
-const hasContent=()=>!!document.querySelector('main,[role=main],form,h1,h2,h3,h4,h5,h6,[role=heading],a[href],button,input,select,textarea');\
+const hasContent=()=>{{const main=document.querySelector('main,[role=main]');return !!(main||document).querySelector('form,h1,h2,h3,h4,h5,h6,[role=heading],a[href],button,input,select,textarea');}};\
 const restyle=r=>r.type==='characterData'||r.attributeName==='class'||r.attributeName==='style';\
 const note=r=>{{try{{const node=r.target.nodeType===1?r.target:r.target.parentElement;\
 if(node&&node.closest('main,[role=main]'))tally.insideMain+=1;else tally.outsideMain+=1;\

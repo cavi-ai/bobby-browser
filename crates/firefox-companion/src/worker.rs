@@ -3111,13 +3111,15 @@ impl FirefoxCompanionWorker {
         Ok(())
     }
 
+    /// Scrolls the target to the viewport center and checks that a press there
+    /// reaches it. A background tab paints rarely, so nothing here waits for a frame.
     async fn preflight_pointer_target(
         &self,
         context: &str,
         shared_id: &str,
     ) -> Result<String, CommandError> {
         let function_declaration = format!(
-            "async(element)=>{{if(!(element instanceof Element)||!element.isConnected)return 'detached';element.scrollIntoView({{block:'center',inline:'center'}});await new Promise(resolve=>requestAnimationFrame(()=>resolve()));const verdict=({})(element);if(verdict!=='ok')return verdict;return element;}}",
+            "async(element)=>{{if(!(element instanceof Element)||!element.isConnected)return 'detached';element.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});const verdict=({})(element);if(verdict!=='ok')return verdict;return element;}}",
             worker_pool::pointer_hit_function(),
         );
         let response = self
@@ -4615,6 +4617,86 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
             })
     }
 
+    async fn element_at_point(
+        &self,
+        page_id: &PageId,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<(String, String)>, CommandError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(driver_error(
+                ErrorCode::InvalidRequest,
+                "point coordinates must be finite",
+                false,
+            ));
+        }
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!(
+                        "JSON.stringify({})",
+                        worker_pool::element_at_point_expression(x, y)
+                    ),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        let encoded = response
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox element at point was unavailable",
+                    false,
+                )
+            })?;
+        serde_json::from_str(encoded).map_err(|error| {
+            driver_error(
+                ErrorCode::BrowserCommandFailed,
+                format!("Firefox element at point was malformed: {error}"),
+                false,
+            )
+        })
+    }
+
+    async fn close_frame_overlay(&self, page_id: &PageId) -> Result<bool, CommandError> {
+        let context = self.context(page_id).await?;
+        if !self.frame_overlay_found(&context, true).await? {
+            return Ok(false);
+        }
+        self.transport
+            .send(
+                "input.performActions",
+                json!({
+                    "context": context,
+                    "actions": [{
+                        "type": "key",
+                        "id": "automation-runtime-overlay-escape",
+                        "actions": [
+                            {"type": "keyDown", "value": "\u{E00C}"},
+                            {"type": "keyUp", "value": "\u{E00C}"}
+                        ]
+                    }]
+                }),
+            )
+            .await?;
+        tokio::time::sleep(worker_pool::FRAME_OVERLAY_CLOSE_WAIT).await;
+        if self.frame_overlay_found(&context, false).await? {
+            return Err(driver_error(
+                ErrorCode::ObstructionSuspected,
+                worker_pool::FRAME_OVERLAY_PERSISTED,
+                false,
+            ));
+        }
+        Ok(true)
+    }
+
     async fn collect_candidates(
         &self,
         page_id: &PageId,
@@ -5706,6 +5788,125 @@ pub struct FirefoxPreparedControl {
     spec: TargetSpec,
 }
 
+/// [`worker_pool::combobox::ComboboxControl`] over a resolved Firefox control.
+struct FirefoxCombobox<'a> {
+    worker: &'a FirefoxCompanionWorker,
+    page_id: &'a PageId,
+    prepared: &'a FirefoxPreparedControl,
+    top_level: bool,
+}
+
+#[async_trait]
+impl worker_pool::combobox::ComboboxControl for FirefoxCombobox<'_> {
+    async fn eval_json(&self, body: &str) -> Result<Value, CommandError> {
+        let selector = serde_json::to_string(&self.prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let response = self
+            .worker
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!(
+                        "(async()=>{{const el={COMPOSED_QUERY}({selector});if(!el)throw new Error('the control is gone');const value=await (async()=>{{{body}\n}})();return JSON.stringify(value===undefined?null:value)}})()"
+                    ),
+                    "target": {"context": self.prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        if let Some(exception) = response.get("exceptionDetails") {
+            let message = exception
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("Firefox option script failed");
+            return Err(driver_error(
+                ErrorCode::BrowserCommandFailed,
+                message.to_owned(),
+                false,
+            ));
+        }
+        let encoded = response
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox option script returned no value",
+                    false,
+                )
+            })?;
+        serde_json::from_str(encoded).map_err(|error| {
+            driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
+        })
+    }
+
+    async fn type_text(&self, text: &str, clear_first: bool) -> Result<(), CommandError> {
+        worker_pool::InputEngine::type_text(
+            self.worker,
+            self.page_id,
+            &TypeTextCommand {
+                selector: String::new(),
+                target: Some(self.prepared.spec.clone()),
+                value: text.to_owned(),
+                clear_first,
+                expected_url: None,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn clear_editable(&self) -> Result<(), CommandError> {
+        self.type_text("", true).await
+    }
+
+    async fn click(&self) -> Result<(), CommandError> {
+        self.worker
+            .click_target(
+                self.page_id,
+                &ClickCommand {
+                    selector: String::new(),
+                    target: Some(self.prepared.spec.clone()),
+                    boundary: false,
+                    expected_url: None,
+                    modifiers: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn click_point(&self, x: f64, y: f64) -> Result<(), CommandError> {
+        worker_pool::InputEngine::click_xy(self.worker, self.page_id, x, y)
+            .await
+            .map(|_| ())
+    }
+
+    fn top_level(&self) -> bool {
+        self.top_level
+    }
+}
+
+impl FirefoxCompanionWorker {
+    /// The option driver's view of `prepared`.
+    async fn combobox<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        prepared: &'a FirefoxPreparedControl,
+    ) -> Result<FirefoxCombobox<'a>, CommandError> {
+        let top_level = self.context(page_id).await? == prepared.context;
+        Ok(FirefoxCombobox {
+            worker: self,
+            page_id,
+            prepared,
+            top_level,
+        })
+    }
+}
+
 #[async_trait]
 impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanionWorker {
     type Prepared = FirefoxPreparedControl;
@@ -5848,8 +6049,12 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         prepared: &FirefoxPreparedControl,
         _target: &FormControlTarget,
         value: &str,
-        _kind: types::FormControlKind,
+        kind: types::FormControlKind,
     ) -> Result<String, CommandError> {
+        if worker_pool::presses_options(kind) {
+            let control = self.combobox(page_id, prepared).await?;
+            return worker_pool::combobox::select_option(&control, value).await;
+        }
         self.select_option_committed(page_id, &prepared.spec, value)
             .await
     }
@@ -5860,8 +6065,14 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         prepared: &FirefoxPreparedControl,
         _target: &FormControlTarget,
         values: &[String],
-        _kind: types::FormControlKind,
+        kind: types::FormControlKind,
     ) -> Result<Option<Vec<String>>, CommandError> {
+        if kind == types::FormControlKind::Combobox {
+            let control = self.combobox(page_id, prepared).await?;
+            return worker_pool::combobox::select_options(&control, values)
+                .await
+                .map(Some);
+        }
         self.evaluate_control_script(page_id, &prepared.spec, &format!("const requested=new Set({});if(!(el instanceof HTMLSelectElement)||!el.multiple)return false;const norm=s=>s.trim().toLowerCase();const wanted=new Map();for(const value of requested){{const byValue=[...el.options].filter(option=>option.value===value);const matches=byValue.length?byValue:[...el.options].filter(option=>norm(option.label)===norm(value)||norm(option.textContent)===norm(value));if(matches.length!==1||matches[0].disabled)return false;wanted.set(matches[0].value,true)}}for(const option of el.options)option.selected=wanted.has(option.value);", serde_json::to_string(values).map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?)).await?;
         Ok(None)
     }
@@ -5954,6 +6165,30 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         self.evaluate_control_script(page_id, &prepared.spec, &secret.fill_script())
             .await?;
         Ok(())
+    }
+
+    async fn take_peer_new_password(
+        &self,
+        prepared: &FirefoxPreparedControl,
+    ) -> Result<bool, CommandError> {
+        let selector = serde_json::to_string(&prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!(
+                        "(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return false;{}}})()",
+                        worker_pool::control_action_fill::PEER_NEW_PASSWORD_SCRIPT
+                    ),
+                    "target": {"context": prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        Ok(response.pointer("/result/value").and_then(Value::as_bool) == Some(true))
     }
 
     fn decorate(&self, mut evidence: Vec<Evidence>) -> Vec<Evidence> {
@@ -7900,6 +8135,33 @@ impl FirefoxCompanionWorker {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a frame from another origin holds focus or covers a page
+    /// control; with `focus`, an unfocused one is focused so a key reaches it.
+    async fn frame_overlay_found(&self, context: &str, focus: bool) -> Result<bool, CommandError> {
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("({})({focus})", worker_pool::FRAME_OVERLAY_SCRIPT),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        response
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox frame overlay probe returned no result",
+                    false,
+                )
+            })
     }
 }
 

@@ -261,6 +261,20 @@ impl Rig {
         Self::firefox_configured(|config| config.credentials = credentials).await
     }
 
+    /// A Firefox rig whose principal may also ask for humanized input.
+    pub async fn firefox_humanized() -> Self {
+        let capabilities = all_capabilities()
+            .into_iter()
+            .chain([types::Capability::BrowserHumanize])
+            .collect();
+        Self::firefox_serving(|_| {}, capabilities, vec![]).await
+    }
+
+    /// A Firefox rig whose `workflow_run` reads workflow files from `dirs`.
+    pub async fn firefox_with_workflow_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+        Self::firefox_serving(|_| {}, all_capabilities().to_vec(), dirs).await
+    }
+
     async fn isolated_firefox(
         root: &tempfile::TempDir,
         config: &AppConfig,
@@ -277,6 +291,14 @@ impl Rig {
     }
 
     async fn firefox_configured(configure: impl FnOnce(&mut AppConfig)) -> Self {
+        Self::firefox_serving(configure, all_capabilities().to_vec(), vec![]).await
+    }
+
+    async fn firefox_serving(
+        configure: impl FnOnce(&mut AppConfig),
+        capabilities: Vec<types::Capability>,
+        workflow_dirs: Vec<std::path::PathBuf>,
+    ) -> Self {
         let root = tempfile::tempdir().expect("create rig root");
         let mut config = config(root.path(), vec![]);
         configure(&mut config);
@@ -284,7 +306,7 @@ impl Rig {
         let service = RuntimeService::build_with_worker_factory(&config, firefox.factory())
             .await
             .expect("build Firefox runtime");
-        Self::serve(root, service, Some(firefox)).await
+        Self::serve_with(root, service, Some(firefox), capabilities, workflow_dirs).await
     }
 
     /// A runtime over a Firefox factory the caller composes from the rig's
@@ -425,6 +447,19 @@ impl Rig {
         usage
             .check(journey_budget::limit(engine, name))
             .unwrap_or_else(|error| panic!("{engine}/{name}: {error}"));
+    }
+
+    /// Closes every session the rig's principal still holds, so a case that
+    /// failed before closing its own leaves no capacity behind.
+    pub async fn close_open_sessions(&self) {
+        let listed = self.tool("session_list", json!({})).await;
+        for session in listed["sessions"].as_array().into_iter().flatten() {
+            self.request(
+                "tools/call",
+                json!({"name":"session_close","arguments":{"sessionId":session["id"]}}),
+            )
+            .await;
+        }
     }
 
     /// The tool's `structuredContent`.
