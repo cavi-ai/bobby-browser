@@ -828,6 +828,34 @@ async fn a_request_shown_in_a_window_open_before_the_attach_says_why_it_is_hidde
 
 #[tokio::test]
 #[ignore = "requires Chrome for Testing"]
+async fn a_popup_timeout_reports_an_open_window_still_awaiting_confirmation() {
+    let rig = Rig::start().await;
+    let runtime = rig.runtime("runtime", &[EXTENSION_ID]).await;
+    let asking = Session::open_on_localhost(&runtime, &rig, "?site=127.0.0.1", opted_in()).await;
+    asking.hidden_request().await;
+
+    let session = Session::open_at(
+        &runtime,
+        &format!("{}?reuse", rig.request_url()),
+        opted_in(),
+    )
+    .await;
+    let error = match session.request().await {
+        CommandOutcome::Failed { error, .. } | CommandOutcome::PolicyDenied { error, .. } => error,
+        outcome => panic!("expected a hidden window, got {outcome:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert!(
+        error.message.contains("no new window opened")
+            && error
+                .message
+                .contains("waiting for its tab to be confirmed"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome for Testing"]
 async fn an_extension_window_never_returns_or_takes_field_contents() {
     let rig = Rig::start().await;
     let runtime = rig.runtime("runtime", &[EXTENSION_ID]).await;
