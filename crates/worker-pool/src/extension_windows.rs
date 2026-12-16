@@ -59,7 +59,7 @@ pub(crate) enum Window {
     /// Bound to the session and the exact tab and site it named.
     Bound { session: SessionId, tab: NamedTab },
     /// Named a site open in several tabs, or several open sites.
-    Ambiguous,
+    Ambiguous(Named),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +68,29 @@ pub(crate) struct NamedTab {
     pub(crate) site: String,
 }
 
-/// Why an openerless window stays hidden from a session.
+/// The open sites a window's text named when it was read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Named {
+    #[default]
+    Nothing,
+    /// One open site and how many open tabs are on it.
+    Site { site: String, tabs: usize },
+    /// Several open sites, sorted.
+    Sites(Vec<String>),
+}
+
+impl Named {
+    fn suffix(&self) -> String {
+        match self {
+            Self::Nothing => String::new(),
+            Self::Site { site, tabs: 1 } => format!(" (it names {site})"),
+            Self::Site { site, tabs } => format!(" (it names {site}, open in {tabs} tabs)"),
+            Self::Sites(sites) => format!(" (it names {})", sites.join(", ")),
+        }
+    }
+}
+
+/// Why a listed extension window stays hidden from a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hidden {
     OpenedBeforeAttach,
@@ -78,35 +100,96 @@ pub(crate) enum Hidden {
     Ambiguous,
     OtherSession,
     ChangedSite,
+    /// Chromium links the window to an opener tab this session does not own.
+    OpenerElsewhere,
 }
 
-impl Hidden {
-    pub(crate) fn error(self) -> CommandError {
-        let message = match self {
-            Self::OpenedBeforeAttach => {
-                "the extension window was already open before this runtime saw it open, so it stays hidden"
+/// A hidden window's reason and the open sites it named. Hosts only: never a
+/// title, address, page id or text of a tab outside the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HiddenWindow {
+    pub(crate) reason: Hidden,
+    pub(crate) named: Named,
+}
+
+impl From<Hidden> for HiddenWindow {
+    fn from(reason: Hidden) -> Self {
+        Self {
+            reason,
+            named: Named::Nothing,
+        }
+    }
+}
+
+impl HiddenWindow {
+    pub(crate) fn new(reason: Hidden, named: Named) -> Self {
+        Self { reason, named }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match (self.reason, &self.named) {
+            (Hidden::NotThisSession, Named::Site { site, .. }) => format!(
+                "the extension window names {site}, a site this session has no page on, so it stays hidden"
+            ),
+            (Hidden::Ambiguous, Named::Site { site, tabs }) => format!(
+                "the extension window names {site}, which is open in {tabs} tabs, so it stays hidden"
+            ),
+            (Hidden::Ambiguous, Named::Sites(sites)) => format!(
+                "the extension window names several open sites: {}, so it stays hidden",
+                sites.join(", ")
+            ),
+            (Hidden::OpenedBeforeAttach, named) => format!(
+                "the extension window was already open before this runtime saw it open, so it stays hidden; close it so the extension opens a new one{}",
+                named.suffix()
+            ),
+            (Hidden::ChangedSite, named) => format!(
+                "the extension window no longer names the tab and site it was bound to{}",
+                named.suffix()
+            ),
+            (Hidden::NamesNoSite, _) => {
+                "the extension window names no site open in this browser, so it stays hidden".into()
             }
-            Self::NamesNoSite => {
-                "the extension window names no site open in this browser, so it stays hidden"
+            (Hidden::Locked, _) => {
+                "the extension window is locked: a person must unlock it in Chrome; bobby does not enter its password".into()
             }
-            Self::Locked => {
-                "the extension window is locked: a person must unlock it in Chrome; bobby does not enter its password"
+            (Hidden::NotThisSession, _) => {
+                "the extension window names a site this session has no page on, so it stays hidden".into()
             }
-            Self::NotThisSession => {
-                "the extension window names a site this session has no page on, so it stays hidden"
+            (Hidden::Ambiguous, _) => {
+                "the extension window names a site open in several tabs, or several open sites, so it stays hidden".into()
             }
-            Self::Ambiguous => {
-                "the extension window names a site open in several tabs, or several open sites, so it stays hidden"
+            (Hidden::OtherSession, _) => "the extension window belongs to another session".into(),
+            (Hidden::OpenerElsewhere, _) => {
+                "the extension window was opened by a tab this session does not own".into()
             }
-            Self::OtherSession => "the extension window belongs to another session",
-            Self::ChangedSite => "the extension window no longer names the tab and site it was bound to",
-        };
+        }
+    }
+
+    pub(crate) fn error(&self) -> CommandError {
         CommandError {
             code: ErrorCode::PolicyDenied,
-            message: message.into(),
+            message: self.message(),
             layer: ErrorLayer::Driver,
             retryable: false,
         }
+    }
+}
+
+/// A click opened no window while listed extension windows stayed hidden,
+/// such as an extension showing the request in a window it already had open.
+pub(crate) fn no_new_window_error(timeout_ms: u64, hidden: &[HiddenWindow]) -> CommandError {
+    let reasons = hidden
+        .iter()
+        .map(HiddenWindow::message)
+        .collect::<Vec<_>>()
+        .join("; ");
+    CommandError {
+        code: ErrorCode::PolicyDenied,
+        message: format!(
+            "no new window opened within {timeout_ms}ms, and the open window of a listed extension is hidden: {reasons}"
+        ),
+        layer: ErrorLayer::Driver,
+        retryable: false,
     }
 }
 
@@ -174,7 +257,7 @@ impl ExtensionWindows {
         target: &TargetId,
         session: &SessionId,
         tab: NamedTab,
-    ) -> Result<(), Hidden> {
+    ) -> Result<(), HiddenWindow> {
         let mut windows = self.windows();
         match windows.get(target) {
             Some(Window::Opened { .. }) => {
@@ -194,18 +277,21 @@ impl ExtensionWindows {
                 if original == &tab {
                     Ok(())
                 } else {
-                    Err(Hidden::ChangedSite)
+                    Err(Hidden::ChangedSite.into())
                 }
             }
-            Some(Window::Bound { .. }) => Err(Hidden::OtherSession),
-            Some(Window::Ambiguous) => Err(Hidden::Ambiguous),
-            Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach),
+            Some(Window::Bound { .. }) => Err(Hidden::OtherSession.into()),
+            Some(Window::Ambiguous(named)) => {
+                Err(HiddenWindow::new(Hidden::Ambiguous, named.clone()))
+            }
+            Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach.into()),
         }
     }
 
-    pub(crate) fn ambiguous(&self, target: &TargetId) {
+    /// Marks an opened window ambiguous for good, keeping what it named.
+    pub(crate) fn ambiguous(&self, target: &TargetId, named: Named) {
         if let Some(window @ Window::Opened { .. }) = self.windows().get_mut(target) {
-            *window = Window::Ambiguous;
+            *window = Window::Ambiguous(named);
         }
     }
 
@@ -214,16 +300,16 @@ impl ExtensionWindows {
         &self,
         target: &TargetId,
         session: &SessionId,
-    ) -> Result<NamedTab, Hidden> {
+    ) -> Result<NamedTab, HiddenWindow> {
         match self.window(target) {
             Some(Window::Bound {
                 session: owner,
                 tab,
             }) if &owner == session => Ok(tab),
-            Some(Window::Bound { .. }) => Err(Hidden::OtherSession),
-            Some(Window::Opened { .. }) => Err(Hidden::NamesNoSite),
-            Some(Window::Ambiguous) => Err(Hidden::Ambiguous),
-            Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach),
+            Some(Window::Bound { .. }) => Err(Hidden::OtherSession.into()),
+            Some(Window::Opened { .. }) => Err(Hidden::NamesNoSite.into()),
+            Some(Window::Ambiguous(named)) => Err(HiddenWindow::new(Hidden::Ambiguous, named)),
+            Some(Window::Preexisting) | None => Err(Hidden::OpenedBeforeAttach.into()),
         }
     }
 }
@@ -250,7 +336,7 @@ mod tests {
         };
         assert_eq!(
             windows.bind(&target, &session, changed),
-            Err(Hidden::ChangedSite)
+            Err(Hidden::ChangedSite.into())
         );
         assert_eq!(windows.bound_tab(&target, &session), Ok(request));
     }

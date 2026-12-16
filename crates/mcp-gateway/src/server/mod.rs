@@ -2680,6 +2680,9 @@ fn requested_wait_ms(command: &types::RuntimeCommand) -> Option<u64> {
         }
         RuntimeCommand::Primitive(Primitive::WaitFor(command)) => Some(command.timeout_ms),
         RuntimeCommand::Primitive(Primitive::Navigate(command)) => Some(command.timeout_ms),
+        RuntimeCommand::Primitive(Primitive::ClickAndWaitForPopup(command)) => {
+            Some(command.timeout_ms)
+        }
         _ => None,
     }
 }
@@ -2971,7 +2974,21 @@ mod tests {
                 "timeoutMs":90_000
             }}))
             .expect("wait_for command");
-        let (_, envelope) = primitive_envelope(context(), session, Some(page), None, wait_for);
+        let (_, envelope) = primitive_envelope(
+            context(),
+            session.clone(),
+            Some(page.clone()),
+            None,
+            wait_for,
+        );
+        assert!(envelope.deadline >= before + Duration::from_millis(90_000));
+        let popup: types::PrimitiveCommand =
+            serde_json::from_value(json!({"kind":"clickAndWaitForPopup","input":{
+                "selector":"#connect",
+                "timeoutMs":90_000
+            }}))
+            .expect("popup command");
+        let (_, envelope) = primitive_envelope(context(), session, Some(page), None, popup);
         assert!(envelope.deadline >= before + Duration::from_millis(90_000));
         let (_, envelope) = intent_envelope(
             context(),

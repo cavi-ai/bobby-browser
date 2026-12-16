@@ -362,8 +362,22 @@ enum SiteTab {
         site: String,
         tabs: Vec<TargetId>,
     },
-    /// Several open sites.
-    Several,
+    /// Several open sites, sorted.
+    Several(Vec<String>),
+}
+
+impl SiteTab {
+    fn named(&self) -> crate::extension_windows::Named {
+        use crate::extension_windows::Named;
+        match self {
+            Self::Named { site, tabs } => Named::Site {
+                site: site.clone(),
+                tabs: tabs.len(),
+            },
+            Self::Several(sites) => Named::Sites(sites.clone()),
+            Self::Locked | Self::None => Named::Nothing,
+        }
+    }
 }
 
 /// Records destroyed targets so stale handles cannot resurrect closed pages.
@@ -1443,22 +1457,9 @@ impl ChromiumWorker {
             ));
         };
         let Some(opener) = page.opener_id().as_ref() else {
-            use crate::extension_windows::Hidden;
-            let bound = windows
-                .bound_tab(page.target_id(), &self.session_id)
-                .map_err(Hidden::error)?;
-            return match self.site_tab_named_by(page).await? {
-                SiteTab::Named { site, tabs }
-                    if site == bound.site
-                        && tabs.contains(&bound.target)
-                        && self.owns_live_page(&bound.target).await =>
-                {
-                    Ok(())
-                }
-                SiteTab::Named { .. } => Err(Hidden::ChangedSite.error()),
-                SiteTab::Locked => Err(Hidden::Locked.error()),
-                SiteTab::None => Err(Hidden::NamesNoSite.error()),
-                SiteTab::Several => Err(Hidden::Ambiguous.error()),
+            return match self.openerless_window_hidden(windows, page).await? {
+                None => Ok(()),
+                Some(hidden) => Err(hidden.error()),
             };
         };
         if self.owns_live_page(opener).await {
@@ -1468,6 +1469,91 @@ impl ChromiumWorker {
             ErrorCode::PolicyDenied,
             "Chromium did not link this extension window to an opener owned by this session",
         ))
+    }
+
+    /// Why this session may not drive the listed, openerless window `page`, or
+    /// `None` when it is bound to this session and still names its tab and site.
+    async fn openerless_window_hidden(
+        &self,
+        windows: &crate::extension_windows::ExtensionWindows,
+        page: &Page,
+    ) -> Result<Option<crate::extension_windows::HiddenWindow>, CommandError> {
+        use crate::extension_windows::{Hidden, HiddenWindow};
+        let bound = match windows.bound_tab(page.target_id(), &self.session_id) {
+            Ok(bound) => bound,
+            // What a window open before the attach names helps a person find it.
+            Err(hidden) if hidden.reason == Hidden::OpenedBeforeAttach => {
+                let named = self
+                    .site_tab_named_by(page)
+                    .await
+                    .map(|read| read.named())
+                    .unwrap_or_default();
+                return Ok(Some(HiddenWindow::new(Hidden::OpenedBeforeAttach, named)));
+            }
+            Err(hidden) => return Ok(Some(hidden)),
+        };
+        let read = self.site_tab_named_by(page).await?;
+        Ok(match &read {
+            SiteTab::Named { site, tabs }
+                if site == &bound.site
+                    && tabs.contains(&bound.target)
+                    && self.owns_live_page(&bound.target).await =>
+            {
+                None
+            }
+            SiteTab::Named { .. } => Some(HiddenWindow::new(Hidden::ChangedSite, read.named())),
+            SiteTab::Locked => Some(Hidden::Locked.into()),
+            SiteTab::None => Some(Hidden::NamesNoSite.into()),
+            SiteTab::Several(_) => Some(HiddenWindow::new(Hidden::Ambiguous, read.named())),
+        })
+    }
+
+    /// Why each window of a listed extension that this session cannot see is
+    /// hidden. `known` holds what binding just found for windows it tried.
+    async fn hidden_extension_windows(
+        &self,
+        known: HashMap<TargetId, crate::extension_windows::HiddenWindow>,
+    ) -> Vec<(TargetId, crate::extension_windows::HiddenWindow)> {
+        use crate::extension_windows::{Hidden, Window};
+        let Some(windows) = self.driven_extension_windows() else {
+            return Vec::new();
+        };
+        let Ok(browser) = self.browser_handle().await else {
+            return Vec::new();
+        };
+        let Ok(live) = browser.pages().await else {
+            return Vec::new();
+        };
+        let mut hidden = Vec::new();
+        for page in &live {
+            let listed = page
+                .url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|url| windows.allows(&url));
+            if !listed {
+                continue;
+            }
+            let target = page.target_id();
+            let reason = if let Some(opener) = page.opener_id() {
+                (!self.owns_live_page(opener).await).then(|| Hidden::OpenerElsewhere.into())
+            } else if let Some(found) = known.get(target) {
+                Some(found.clone())
+            } else if matches!(windows.window(target), Some(Window::Opened { .. })) {
+                self.bind_extension_window(page, Instant::now())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                self.openerless_window_hidden(windows, page)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            hidden.extend(reason.map(|reason| (target.clone(), reason)));
+        }
+        hidden
     }
 
     async fn owns_live_page(&self, target: &TargetId) -> bool {
@@ -1481,12 +1567,13 @@ impl ChromiumWorker {
     /// Binds a listed extension window Chrome opened without an opener to this
     /// session when it names the site of exactly one open tab and this session
     /// owns that tab. Waits until `deadline` while it names no site yet.
+    /// Returns why the window stays hidden, or `None` once it is bound here.
     async fn bind_extension_window(
         &self,
         window: &Page,
         deadline: Instant,
-    ) -> Result<(), CommandError> {
-        use crate::extension_windows::{Hidden, Window};
+    ) -> Result<Option<crate::extension_windows::HiddenWindow>, CommandError> {
+        use crate::extension_windows::{Hidden, HiddenWindow, Window};
         let Some(windows) = self.driven_extension_windows() else {
             return Err(driver_error(
                 ErrorCode::PolicyDenied,
@@ -1497,44 +1584,41 @@ impl ChromiumWorker {
         let mut confirming = None;
         loop {
             if !matches!(windows.window(target), Some(Window::Opened { .. })) {
-                return windows
-                    .bound_tab(target, &self.session_id)
-                    .map(|_| ())
-                    .map_err(Hidden::error);
+                return Ok(windows.bound_tab(target, &self.session_id).err());
             }
-            let hidden = match self.site_tab_named_by(window).await? {
-                SiteTab::Locked => return Err(Hidden::Locked.error()),
-                SiteTab::Several => {
-                    windows.ambiguous(target);
-                    return Err(Hidden::Ambiguous.error());
+            let read = self.site_tab_named_by(window).await?;
+            let named = read.named();
+            let hidden: HiddenWindow = match read {
+                SiteTab::Locked => return Ok(Some(Hidden::Locked.into())),
+                SiteTab::Several(_) => {
+                    windows.ambiguous(target, named.clone());
+                    return Ok(Some(HiddenWindow::new(Hidden::Ambiguous, named)));
                 }
                 SiteTab::Named { site, tabs } => {
-                    let [named] = tabs.as_slice() else {
-                        windows.ambiguous(target);
-                        return Err(Hidden::Ambiguous.error());
+                    let [tab] = tabs.as_slice() else {
+                        windows.ambiguous(target, named.clone());
+                        return Ok(Some(HiddenWindow::new(Hidden::Ambiguous, named)));
                     };
-                    if !self.owns_live_page(named).await {
-                        return Err(Hidden::NotThisSession.error());
+                    if !self.owns_live_page(tab).await {
+                        return Ok(Some(HiddenWindow::new(Hidden::NotThisSession, named)));
                     }
                     let tab = crate::extension_windows::NamedTab {
-                        target: named.clone(),
+                        target: tab.clone(),
                         site,
                     };
                     // The text must read the same twice before the window is bound.
                     if confirming.as_ref() == Some(&tab) {
-                        return windows
-                            .bind(target, &self.session_id, tab)
-                            .map_err(Hidden::error);
+                        return Ok(windows.bind(target, &self.session_id, tab).err());
                     }
                     confirming = Some(tab);
                     tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
                     continue;
                 }
-                SiteTab::None => Hidden::NamesNoSite,
+                SiteTab::None => Hidden::NamesNoSite.into(),
             };
             confirming = None;
             if Instant::now() + EXTENSION_WINDOW_READ_INTERVAL >= deadline {
-                return Err(hidden.error());
+                return Ok(Some(hidden));
             }
             tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
         }
@@ -1583,7 +1667,9 @@ impl ChromiumWorker {
             return Ok(if named.is_empty() {
                 SiteTab::None
             } else {
-                SiteTab::Several
+                let mut sites: Vec<String> = named.into_iter().map(str::to_owned).collect();
+                sites.sort();
+                SiteTab::Several(sites)
             });
         }
         let site = named.into_iter().next().expect("one named site").to_owned();
@@ -2416,9 +2502,14 @@ impl ChromiumWorker {
     /// shared browser only pages opened from this session's pages do.
     /// Lazy (on `list_pages`) rather than a background listener: the only
     /// consumer is the listing itself.
-    async fn sync_untracked_pages(&self) -> Result<(), CommandError> {
+    /// Registers live pages this session owns. Returns why each listed window
+    /// it tried to bind stayed hidden.
+    async fn sync_untracked_pages(
+        &self,
+    ) -> Result<HashMap<TargetId, crate::extension_windows::HiddenWindow>, CommandError> {
+        let mut unbound = HashMap::new();
         let Ok(browser) = self.browser_handle().await else {
-            return Ok(());
+            return Ok(unbound);
         };
         let mut live = browser.pages().await.map_err(command_failed)?;
         let _discovery = self.creation_gate.lock().await;
@@ -2440,7 +2531,9 @@ impl ChromiumWorker {
                             .is_some_and(|url| windows.allows(&url))
                     {
                         let deadline = windows.text_deadline(page.target_id());
-                        let _ = self.bind_extension_window(page, deadline).await;
+                        if let Ok(Some(hidden)) = self.bind_extension_window(page, deadline).await {
+                            unbound.insert(page.target_id().clone(), hidden);
+                        }
                     }
                 }
             }
@@ -2524,7 +2617,7 @@ impl ChromiumWorker {
                 }
             }
         }
-        Ok(())
+        Ok(unbound)
     }
     /// Reattach to the same browser process after the CDP websocket died
     /// without the process dying: check the child PID, connect a fresh
@@ -2934,7 +3027,7 @@ impl crate::TabsEngine for ChromiumWorker {
     }
 
     async fn list_pages(&self, _command: &ListPagesCommand) -> Result<Vec<Evidence>, CommandError> {
-        self.sync_untracked_pages().await?;
+        let unbound = self.sync_untracked_pages().await?;
         let handles: Vec<(PageId, Page)> = self
             .pages
             .lock()
@@ -2976,7 +3069,19 @@ impl crate::TabsEngine for ChromiumWorker {
             }
         }
         listed.sort_by_key(|page| page.page_id.0);
-        Ok(vec![Evidence::Pages { pages: listed }])
+        let mut evidence = vec![Evidence::Pages { pages: listed }];
+        if self.shared_browser {
+            evidence.extend(
+                self.hidden_extension_windows(unbound)
+                    .await
+                    .into_iter()
+                    .map(|(_, hidden)| Evidence::Configuration {
+                        name: "hiddenExtensionWindow".into(),
+                        value: hidden.message(),
+                    }),
+            );
+        }
+        Ok(evidence)
     }
 
     async fn confirmed_closed_pages(&self) -> Vec<PageId> {
@@ -4116,6 +4221,7 @@ impl crate::EventsEngine for ChromiumWorker {
         let driven = self.driven_extension_windows();
         // Why a listed window without an opener stayed hidden while waiting.
         let mut hidden = None;
+        let mut opened = None;
         let waited =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
                 loop {
@@ -4134,13 +4240,15 @@ impl crate::EventsEngine for ChromiumWorker {
                         continue;
                     }
                     windows.opened(&created.target_id);
+                    opened = Some(created.target_id.clone());
                     let Some(window) =
                         wait_for_page(&browser, &mut destroyed, &created.target_id).await?
                     else {
                         continue;
                     };
                     match self.bind_extension_window(&window, deadline).await {
-                        Ok(()) => return Ok((event, Some(window))),
+                        Ok(None) => return Ok((event, Some(window))),
+                        Ok(Some(reason)) => hidden = Some(reason.error()),
                         Err(error) => hidden = Some(error),
                     }
                 }
@@ -4148,7 +4256,29 @@ impl crate::EventsEngine for ChromiumWorker {
             .await;
         let (event, bound) = match waited {
             Ok(result) => result?,
-            Err(_) => return Err(hidden.unwrap_or_else(|| timeout_error(command.timeout_ms))),
+            Err(_) => {
+                if let Some(error) = hidden {
+                    return Err(error);
+                }
+                if driven.is_none() || !self.shared_browser {
+                    return Err(timeout_error(command.timeout_ms));
+                }
+                let open = self.hidden_extension_windows(HashMap::new()).await;
+                // The window the click opened, cut off while it was being read.
+                if let Some((_, reason)) = open
+                    .iter()
+                    .find(|(target, _)| Some(target) == opened.as_ref())
+                {
+                    return Err(reason.error());
+                }
+                // An extension can show the request in a window it already had open.
+                let open: Vec<_> = open.into_iter().map(|(_, reason)| reason).collect();
+                return Err(if open.is_empty() {
+                    timeout_error(command.timeout_ms)
+                } else {
+                    crate::extension_windows::no_new_window_error(command.timeout_ms, &open)
+                });
+            }
         };
         let mut popup_id = PageId::new();
         let popup = match bound {
