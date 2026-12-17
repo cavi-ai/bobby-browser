@@ -495,6 +495,10 @@ impl BrowserConfig {
             // Puppeteer DEFAULT_ARGS include --enable-automation; strip it when
             // hiding so navigator.webdriver stays false without JS redefines.
             builder.remove("enable-automation");
+            // Pages can see both: unthrottled history updates and script popups
+            // opened without a click.
+            builder.remove("disable-ipc-flooding-protection");
+            builder.remove("disable-popup-blocking");
             builder.arg(Arg::value("disable-blink-features", "AutomationControlled"));
             // Chrome warns about that flag in an infobar that shrinks the
             // viewport; `--test-type` suppresses the warning.
