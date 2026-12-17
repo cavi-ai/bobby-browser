@@ -719,7 +719,7 @@ where
     let runtime = build_runtime(config.clone()).await?;
     let impact_runtime = runtime.clone();
     gate.validate_at(now())?;
-    let (ownership, recorder) = SessionOwnershipRegistry::bounded(config.browser.max_active);
+    let (ownership, recorder) = SessionOwnershipRegistry::bounded(config.interface.max_sessions);
     let artifact_store = artifact_store::ArtifactStore::new(
         &config.browser.artifacts_dir,
         config.browser.max_artifact_bytes,
@@ -1707,6 +1707,66 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(bind_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn open_sessions_are_not_capped_by_the_active_worker_limit() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.storage.journal_path = root.path().join("commands.jsonl");
+        config.storage.checkpoints_dir = root.path().join("checkpoints");
+        config.storage.authority_path = root.path().join("authority.json");
+        config.storage.scheduler_journal_path = root.path().join("jobs.jsonl");
+        config.interface.token_records_path = root.path().join("tokens.json");
+        config.browser.artifacts_dir = root.path().join("artifacts");
+        config.browser.downloads_dir = root.path().join("downloads");
+        config.browser.max_active = 1;
+        config.interface.max_sessions = 2;
+        let bearer = "session-cap-test-bearer-0000000001";
+        let startup = StartupCredential::new(
+            bearer.into(),
+            PrincipalId::from_uuid(uuid::Uuid::new_v4()),
+            Capability::ALL.to_vec(),
+            types::WireTimestamp::now() + Duration::from_mins(10),
+        )
+        .unwrap();
+        let (app, (), _scheduler, _cdp, _gateways, _runtime, _recorder) = bootstrap_listener_with(
+            config,
+            startup,
+            types::WireTimestamp::now,
+            |_| async { Ok(RuntimeService::default()) },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+
+        // One active worker still lets two idle agents each hold a session;
+        // `interface.max_sessions` alone bounds how many stay open.
+        for index in 0..3 {
+            let request = testing::context_headers(Request::post("/v1/sessions"), bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"profile":"agent-{index}","proxy":null}}"#
+                )))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body =
+                String::from_utf8_lossy(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .into_owned();
+            if index < 2 {
+                assert_eq!(status, StatusCode::OK, "session {index}: {body}");
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+                assert!(body.contains("resourceExhausted"), "{body}");
+                assert!(body.contains("interface.max_sessions"), "{body}");
+            }
+        }
     }
 
     async fn issued_handle(

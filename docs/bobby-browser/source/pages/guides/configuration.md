@@ -23,7 +23,7 @@ Credentials never go in `config.toml`. See [Authentication](auth.md).
 | `executable` | from `BOBBY_CHROME_EXECUTABLE` | Chromium binary |
 | `profiles_dir` | `./data/profiles` | Per-profile browser state |
 | `headless` | `true` | Run without a window |
-| `max_active` | `8` | Concurrent browser workers |
+| `max_active` | `8` | Commands driving browser workers at once. More wait their turn |
 | `upload_roots` | `["./data/uploads"]` | Directories uploads may read from |
 | `downloads_dir` | `./data/downloads` | Download destination |
 | `artifacts_dir` | `./data/artifacts` | Screenshots and other artifacts |
@@ -165,6 +165,8 @@ Limits on outbound requests the runtime makes, such as downloads. These are not 
 | `token_records_path` | `./data/storage/authorities.json` | Issued principal records |
 | `max_principals` | `16` | Enrolled principals |
 | `max_in_flight_per_principal` | `8` | In-flight HTTP requests per principal. The next gets `resourceExhausted` |
+| `max_sessions` | `64` | Open sessions, idle or busy, across all agents. The next `session_create` or `workflow_start` gets `resourceExhausted` |
+| `idle_session_ttl_secs` | `1800` | Closes a session after this many seconds without a command. `0` keeps sessions until they are closed |
 | `max_rejection_workers` | `16` | Concurrent rejection workers (must be above 0) |
 
 ## `[cdp]`
