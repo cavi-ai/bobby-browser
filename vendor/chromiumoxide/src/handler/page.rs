@@ -407,35 +407,59 @@ impl PageInner {
         frame_id: Option<FrameId>,
         dom_world: DOMWorldKind,
     ) -> Result<Option<ExecutionContextId>> {
-        let (tx, rx) = oneshot_channel();
-        self.sender
-            .clone()
-            .send(TargetMessage::GetExecutionContext(GetExecutionContext {
-                dom_world,
-                frame_id,
-                tx,
-            }))
-            .await?;
-        let Some(frame) = rx.await? else {
-            return Ok(None);
-        };
-        if let Some(context) = frame.context {
-            return Ok(Some(context));
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let (tx, rx) = oneshot_channel();
+            self.sender
+                .clone()
+                .send(TargetMessage::GetExecutionContext(GetExecutionContext {
+                    dom_world,
+                    frame_id: frame_id.clone(),
+                    tx,
+                }))
+                .await?;
+            let Some(frame) = rx.await? else {
+                return Ok(None);
+            };
+            if let Some(context) = frame.context {
+                return Ok(Some(context));
+            }
+            let context = match dom_world {
+                DOMWorldKind::Main => self.resolve_main_world(&frame).await?,
+                DOMWorldKind::Secondary => self.resolve_isolated_world(&frame).await?,
+            };
+            let document = frame.document;
+            self.sender
+                .clone()
+                .send(TargetMessage::SetExecutionContext(SetExecutionContext {
+                    frame_id: frame.frame_id,
+                    document,
+                    dom_world,
+                    context,
+                }))
+                .await?;
+            let (tx, rx) = oneshot_channel();
+            self.sender
+                .clone()
+                .send(TargetMessage::GetExecutionContext(GetExecutionContext {
+                    dom_world,
+                    frame_id: frame_id.clone(),
+                    tx,
+                }))
+                .await?;
+            match rx.await? {
+                Some(current)
+                    if current.document == document && current.context == Some(context) =>
+                {
+                    return Ok(Some(context));
+                }
+                Some(_) => continue,
+                None => return Ok(None),
+            }
         }
-        let context = match dom_world {
-            DOMWorldKind::Main => self.resolve_main_world(&frame).await?,
-            DOMWorldKind::Secondary => self.resolve_isolated_world(&frame).await?,
-        };
-        self.sender
-            .clone()
-            .send(TargetMessage::SetExecutionContext(SetExecutionContext {
-                frame_id: frame.frame_id,
-                document: frame.document,
-                dom_world,
-                context,
-            }))
-            .await?;
-        Ok(Some(context))
+        Err(CdpError::msg(
+            "the frame changed while resolving its execution context",
+        ))
     }
 
     /// Learns a frame's main-world context id without `Runtime.enable`: a page
@@ -603,4 +627,65 @@ fn binding_name() -> String {
             letter
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chromiumoxide_cdp::cdp::browser_protocol::target::{SessionId, TargetId};
+    use chromiumoxide_types::{CallId, Response};
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn a_context_resolved_across_navigation_is_not_returned() {
+        let handle = PageHandle::new(TargetId::new("target"), SessionId::new("session"), None);
+        let PageHandle { mut rx, page } = handle;
+        let responder = tokio::spawn(async move {
+            let mut document = 1u64;
+            let mut cached: Option<ExecutionContextId> = None;
+            let mut next_context = 11i64;
+            let mut navigated = false;
+            while let Some(message) = rx.next().await {
+                match message {
+                    TargetMessage::GetExecutionContext(request) => {
+                        let _ = request.tx.send(Some(FrameContext {
+                            frame_id: FrameId::new("frame"),
+                            document,
+                            context: cached,
+                            timeout: std::time::Duration::from_secs(1),
+                        }));
+                    }
+                    TargetMessage::SetExecutionContext(resolved) => {
+                        if !navigated {
+                            navigated = true;
+                            document += 1;
+                            cached = None;
+                        } else if resolved.document == document {
+                            cached = Some(resolved.context);
+                        }
+                    }
+                    TargetMessage::Command(command) => {
+                        let (request, sender) = command.split();
+                        assert_eq!(
+                            request.method.as_ref(),
+                            CreateIsolatedWorldParams::IDENTIFIER
+                        );
+                        let context = ExecutionContextId::new(next_context);
+                        next_context += 1;
+                        let response = Response {
+                            id: CallId::new(1),
+                            result: Some(serde_json::json!({ "executionContextId": context })),
+                            error: None,
+                        };
+                        let _ = sender.send(Ok(response));
+                    }
+                    other => panic!("unexpected target message: {other:?}"),
+                }
+            }
+        });
+
+        let resolved = page.secondary_execution_context().await.unwrap();
+        responder.abort();
+        assert_eq!(resolved, Some(ExecutionContextId::new(12)));
+    }
 }
