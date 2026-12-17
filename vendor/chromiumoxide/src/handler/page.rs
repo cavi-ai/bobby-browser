@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::channel::mpsc::{Receiver, Sender, channel};
+use futures::channel::mpsc::{Receiver, Sender, channel, unbounded};
 use futures::channel::oneshot::channel as oneshot_channel;
 use futures::stream::Fuse;
 use futures::{SinkExt, StreamExt};
@@ -19,11 +20,14 @@ use chromiumoxide_cdp::cdp::browser_protocol::input::{
     MouseButton,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::page::{
-    FrameId, GetLayoutMetricsParams, GetLayoutMetricsReturns, Viewport,
+    AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams, FrameId,
+    GetLayoutMetricsParams, GetLayoutMetricsReturns, RemoveScriptToEvaluateOnNewDocumentParams,
+    Viewport,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::target::{ActivateTargetParams, SessionId, TargetId};
 use chromiumoxide_cdp::cdp::js_protocol::runtime::{
-    CallFunctionOnParams, CallFunctionOnReturns, EvaluateParams, ExecutionContextId, RemoteObjectId,
+    AddBindingParams, CallFunctionOnParams, CallFunctionOnReturns, EvaluateParams,
+    EventBindingCalled, ExecutionContextId, RemoteObjectId, RemoveBindingParams,
 };
 use chromiumoxide_types::{Command, CommandResponse};
 
@@ -31,11 +35,15 @@ use crate::cmd::{CommandMessage, to_command_response};
 use crate::error::{CdpError, Result};
 use crate::handler::commandfuture::CommandFuture;
 use crate::handler::domworld::DOMWorldKind;
+use crate::handler::frame::UTILITY_WORLD_NAME;
 use crate::handler::httpfuture::HttpFuture;
-use crate::handler::target::{GetExecutionContext, TargetMessage};
+use crate::handler::target::{
+    FrameContext, GetExecutionContext, SetExecutionContext, TargetMessage,
+};
 use crate::handler::target_message_future::TargetMessageFuture;
 use crate::js::EvaluationResult;
 use crate::layout::Point;
+use crate::listeners::{EventListenerRequest, EventStream};
 use crate::page::ScreenshotParams;
 use crate::{ArcHttpRequest, keys, utils};
 
@@ -329,10 +337,8 @@ impl PageInner {
         &self,
         evaluate: impl Into<EvaluateParams>,
     ) -> Result<EvaluationResult> {
+        // Without a context id Chrome evaluates in the page's main world.
         let mut evaluate = evaluate.into();
-        if evaluate.context_id.is_none() {
-            evaluate.context_id = self.execution_context().await?;
-        }
         if evaluate.await_promise.is_none() {
             evaluate.await_promise = Some(true);
         }
@@ -410,7 +416,99 @@ impl PageInner {
                 tx,
             }))
             .await?;
-        Ok(rx.await?)
+        let Some(frame) = rx.await? else {
+            return Ok(None);
+        };
+        if let Some(context) = frame.context {
+            return Ok(Some(context));
+        }
+        let context = match dom_world {
+            DOMWorldKind::Main => self.resolve_main_world(&frame).await?,
+            DOMWorldKind::Secondary => self.resolve_isolated_world(&frame).await?,
+        };
+        self.sender
+            .clone()
+            .send(TargetMessage::SetExecutionContext(SetExecutionContext {
+                frame_id: frame.frame_id,
+                document: frame.document,
+                dom_world,
+                context,
+            }))
+            .await?;
+        Ok(Some(context))
+    }
+
+    /// Learns a frame's main-world context id without `Runtime.enable`: a page
+    /// script takes a one-shot binding off the global object and calls it when
+    /// an isolated world of that frame dispatches a random event.
+    async fn resolve_main_world(&self, frame: &FrameContext) -> Result<ExecutionContextId> {
+        let name = binding_name();
+        let (tx, rx) = unbounded();
+        self.sender
+            .clone()
+            .send(TargetMessage::AddEventListener(
+                EventListenerRequest::new::<EventBindingCalled>(tx),
+            ))
+            .await?;
+        let mut calls = EventStream::<EventBindingCalled>::new(rx);
+        self.execute(AddBindingParams::new(name.clone())).await?;
+        let capture = AddScriptToEvaluateOnNewDocumentParams::builder()
+            .source(format!(
+                "(()=>{{const n={name:?};const b=globalThis[n];if(typeof b!==\"function\")return;\
+                 delete globalThis[n];document.addEventListener(n,()=>b(\"\"),{{once:true}})}})()"
+            ))
+            .run_immediately(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        let script = match self.execute(capture).await {
+            Ok(script) => script.result.identifier,
+            Err(error) => {
+                let _ = self.execute(RemoveBindingParams::new(name)).await;
+                return Err(error);
+            }
+        };
+        let answered = tokio::time::timeout(frame.timeout, async {
+            let world = CreateIsolatedWorldParams::builder()
+                .frame_id(frame.frame_id.clone())
+                .world_name(name.clone())
+                .build()
+                .map_err(CdpError::msg)?;
+            let world = self.execute(world).await?.result.execution_context_id;
+            let dispatch = EvaluateParams::builder()
+                .expression(format!("document.dispatchEvent(new Event({name:?}))"))
+                .context_id(world)
+                .build()
+                .map_err(CdpError::msg)?;
+            self.execute(dispatch).await?;
+            while let Some(call) = calls.next().await {
+                if call.name == name {
+                    return Ok(call.execution_context_id);
+                }
+            }
+            Err(CdpError::msg(
+                "the page closed before its main world answered",
+            ))
+        })
+        .await
+        .unwrap_or_else(|_| Err(CdpError::msg("the page's main world did not answer")));
+        // The binding goes first: a document started after the script is gone
+        // would otherwise keep the binding on its global object.
+        let _ = self.execute(RemoveBindingParams::new(name)).await;
+        let _ = self
+            .execute(RemoveScriptToEvaluateOnNewDocumentParams::new(script))
+            .await;
+        answered
+    }
+
+    /// A frame's isolated world, created on demand.
+    async fn resolve_isolated_world(&self, frame: &FrameContext) -> Result<ExecutionContextId> {
+        let world = CreateIsolatedWorldParams::builder()
+            .frame_id(frame.frame_id.clone())
+            .world_name(UTILITY_WORLD_NAME)
+            .grant_univeral_access(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        Ok(self.execute(world).await?.result.execution_context_id)
     }
 
     /// Returns metrics relating to the layout of the page
@@ -489,4 +587,20 @@ pub(crate) async fn execute<T: Command>(
     sender.send(TargetMessage::Command(msg)).await?;
     let resp = rx.await??;
     to_command_response::<T>(resp, method)
+}
+
+/// A fresh name of 13 lowercase letters a page cannot predict.
+fn binding_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    let mut bits = hasher.finish();
+    (0..13)
+        .map(|_| {
+            let letter = char::from(b'a' + (bits % 26) as u8);
+            bits /= 26;
+            letter
+        })
+        .collect()
 }
