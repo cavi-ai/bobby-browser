@@ -649,7 +649,9 @@ async fn type_into_candidate_uses_runtime_text_without_disclosing_it_to_the_prov
     let corpus = std::fs::read_to_string(dir.path().join("vision-corpus.jsonl")).unwrap();
     assert!(!corpus.contains("runtime secret"));
     let record: serde_json::Value = serde_json::from_str(corpus.trim()).unwrap();
-    assert_eq!(record["targetIndex"], 1);
+    // Two controls share role and name, so the selected one is excluded from training.
+    assert_eq!(record["outcomeStage"], "visionTargetAmbiguous");
+    assert!(record.get("targetIndex").is_none());
 }
 
 #[tokio::test]

@@ -506,7 +506,7 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
         };
         let metrics = observability::OperationalMetrics::default();
         let outcome = IntentEngine::execute(
-            &follow("Details", Some("button"), destination.clone(), true),
+            &follow("Open details", Some("link"), destination.clone(), true),
             &PageId::new(),
             &browser,
             &VisionContext {
