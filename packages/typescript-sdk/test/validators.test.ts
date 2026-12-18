@@ -76,8 +76,10 @@ function target(): TargetSpec {
 
 function evidenceFixtures(): Evidence[] {
   return [
+    { kind: "executionPath", path: "browser", reason: "ineligibleCommand", stateVersion: 0, elapsedMs: 1, bytes: null, sha256: null },
+    { kind: "executionPath", path: "directHttp", reason: "eligibleExplicitDownload", stateVersion: 2, elapsedMs: 3, bytes: 4, sha256: SHA, finalUrl: "https://example.test/", contentType: "text/html", status: 200, redirectChain: ["https://example.test/"] },
     { kind: "executionPath", path: "directHttp", reason: "eligibleStaticDocument", stateVersion: 0, elapsedMs: 1, bytes: null, sha256: null },
-    { kind: "executionPath", path: "browserFallback", reason: "javascriptRequired", stateVersion: 2, elapsedMs: 3, bytes: 4, sha256: SHA, finalUrl: "https://example.test/", contentType: "text/html", status: 200, redirectChain: ["https://example.test/"] },
+    { kind: "executionPath", path: "browserFallback", reason: "javascriptRequired", stateVersion: 0, elapsedMs: 1, bytes: null, sha256: null },
     { kind: "navigation", url: "https://example.test/", title: "Example" },
     { kind: "inspection", selector: null, url: "https://example.test/", title: "Example", text: "body", html: null, pageDerived: true },
     { kind: "inspection", selector: null, url: "https://example.test/", title: "Example", text: "body", html: null, truncated: true, pageDerived: true },
@@ -391,8 +393,8 @@ test("validators reject invalid UUID, timestamp, digest, finite-number, and opti
   assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [], created_at: "2026-07-17", last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false } }), false);
   assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [], created_at: "2026-02-30T12:00:00Z", last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false } }), false);
   assert.equal(isRuntimeInfo({ version: "1", capabilities: [], active_sessions: 0, queued_jobs: 0, uptime_ms: Infinity }), false);
-  assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "executionPath", path: "directHttp", reason: "eligibleStaticDocument", stateVersion: 0, elapsedMs: 0, bytes: null, sha256: SHA }] }), false);
-  assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "executionPath", path: "directHttp", reason: "eligibleStaticDocument", stateVersion: 0, elapsedMs: 0, bytes: null, sha256: null, finalUrl: 1 }] }), false);
+  assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "executionPath", path: "directHttp", reason: "eligibleExplicitDownload", stateVersion: 0, elapsedMs: 0, bytes: null, sha256: SHA }] }), false);
+  assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "executionPath", path: "directHttp", reason: "eligibleExplicitDownload", stateVersion: 0, elapsedMs: 0, bytes: null, sha256: null, finalUrl: 1 }] }), false);
   assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "resolution", target: target(), fingerprint: { pageId: ID, frame: null, role: null, name: null, stableAttributes: {} }, candidates: [{ role: null, name: null, score: 1.5, reasons: [] }], bestMatchAuthorized: false }] }), false);
   assert.equal(isEventBatch({ events: [{ cursor: 2, kind: "x", payload: null }, { cursor: 1, kind: "x", payload: null }], latestAvailable: 2 }, 0, 100), false);
   assert.equal(isEventBatch({ events: [{ cursor: 2, kind: "x", payload: null }], latestAvailable: 1 }, 0, 100), false);

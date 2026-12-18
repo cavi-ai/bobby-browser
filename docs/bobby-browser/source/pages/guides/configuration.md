@@ -149,7 +149,6 @@ Limits on outbound requests the runtime makes, such as downloads. These are not 
 | `allow_file_urls` | `false` | Allow `navigate` and `workflow_start` to open `file://` URLs, for local previews |
 | `max_redirects` | `5` | Redirect limit |
 | `max_header_bytes` | `65536` | Response header limit |
-| `max_body_bytes` | `8388608` | Response body limit |
 | `max_download_bytes` | `67108864` | Largest download. Advertised as the maximum for `download_url.maxBytes` |
 | `request_timeout_ms` | `30000` | Per-request timeout |
 | `max_concurrent_requests` | `8` | Concurrent outbound requests |

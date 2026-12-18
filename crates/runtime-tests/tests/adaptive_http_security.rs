@@ -54,7 +54,6 @@ fn config(root: &tempfile::TempDir, max_download_bytes: usize) -> AppConfig {
         },
         http: HttpConfig {
             allow_loopback: true,
-            max_body_bytes: 64,
             max_download_bytes,
             ..HttpConfig::default()
         },
@@ -120,6 +119,15 @@ fn text(evidence: &[Evidence]) -> &str {
         .expect("inspection evidence")
 }
 
+fn fetch(url: String) -> DownloadUrlCommand {
+    DownloadUrlCommand {
+        url,
+        expected_content_type: None,
+        max_bytes: 1024,
+        save_as: None,
+    }
+}
+
 fn assert_empty_session_artifacts(root: &tempfile::TempDir, session: &SessionId) {
     let directory = root.path().join("artifacts").join(session.0.to_string());
     assert!(
@@ -132,9 +140,9 @@ fn assert_empty_session_artifacts(root: &tempfile::TempDir, session: &SessionId)
 async fn production_denial_and_explicit_fixture_grant_are_enforced_per_hop() {
     let site = test_site::spawn().await;
     let production = DirectHttpExecutor::new(NetworkPolicy::default())
-        .inspect(
-            &snapshot(format!("{}/static", site.base_url())),
-            &InspectCommand::default(),
+        .download(
+            &snapshot(site.base_url()),
+            &fetch(format!("{}/static", site.base_url())),
         )
         .await;
     assert!(matches!(production, Err(error) if error.code == ErrorCode::NetworkPolicyDenied));
@@ -143,9 +151,9 @@ async fn production_denial_and_explicit_fixture_grant_are_enforced_per_hop() {
         allow_loopback: true,
         ..NetworkPolicy::default()
     })
-    .inspect(
-        &snapshot(format!("{}/redirect-private", site.base_url())),
-        &InspectCommand::default(),
+    .download(
+        &snapshot(site.base_url()),
+        &fetch(format!("{}/redirect-private", site.base_url())),
     )
     .await;
     assert!(matches!(redirect, Err(error) if error.code == ErrorCode::NetworkPolicyDenied));
@@ -236,6 +244,19 @@ async fn real_runtime_sessions_isolate_direct_http_cookie_state() {
     assert!(prepared_records
         .iter()
         .all(|record| record["preparedResult"]["stateDelta"].is_null()));
+    for (session, page) in [(&owner, &owner_page), (&stranger, &stranger_page)] {
+        completed(
+            &runtime,
+            session,
+            page,
+            PrimitiveCommand::Navigate(NavigateCommand {
+                url: echo.clone(),
+                wait_until: WaitUntil::Interactive,
+                timeout_ms: 10_000,
+            }),
+        )
+        .await;
+    }
     let owner_echo = completed(
         &runtime,
         &owner,

@@ -505,6 +505,7 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
             wait_error: blocked.then(timed_out),
         };
         let metrics = observability::OperationalMetrics::default();
+        // A boundary follow keeps its role constraint. A stale name triggers assistance.
         let outcome = IntentEngine::execute(
             &follow("Open details", Some("link"), destination.clone(), true),
             &PageId::new(),
@@ -522,6 +523,7 @@ async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_propos
         assert!(log.clicks[0].boundary);
         assert_eq!(log.clicks[0].expected_url.as_deref(), Some(url));
         let selected = log.clicks[0].target.as_ref().unwrap();
+        assert_eq!(selected.role.as_deref(), Some("link"));
         assert_eq!(selected.ordinal, None);
         assert_eq!(
             selected.attributes,

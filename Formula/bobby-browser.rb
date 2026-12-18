@@ -19,7 +19,7 @@
 #   done
 class BobbyBrowser < Formula
   desc "Bobby Browser automation runtime (bobby + MCP/ACP gateways)"
-  homepage "https://git.cavi-ai.xyz/cavi-ai/bobby-browser"
+  homepage "https://github.com/cavi-ai/bobby-browser"
   version "0.28.0"
   license "MIT"
 

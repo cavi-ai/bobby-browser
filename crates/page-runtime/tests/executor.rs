@@ -10,11 +10,11 @@ use types::{
     AttemptId, CheckpointId, ClickCommand, ClickModifier, CommandClass, CommandEnvelope,
     CommandError, CommandId, CommandOutcome, CommandPhase, ControlAction, ControlActionCommand,
     ControlActionEvidence, DownloadUrlCommand, ErrorCode, ErrorLayer, Evidence, ExecutionPath,
-    ExecutionReason, FollowIntent, FormControlOperation, FormControlState, FormControlTarget,
-    FormControlValidity, InspectCommand, IntentCommand, IntentHints, NavigateCommand, PageEvidence,
-    PageId, PrimitiveCommand, RuntimeCommand, SessionId, SubmitAndVerifyIntent, TargetSpec,
-    TextMatch, TypeTextCommand, UploadAndConfirmCommand, UploadFilesCommand, WaitCondition,
-    WaitForCommand, WaitUntil, WorkerId, WorkflowCheckpoint, WorkflowId,
+    FollowIntent, FormControlOperation, FormControlState, FormControlTarget, FormControlValidity,
+    InspectCommand, IntentCommand, IntentHints, NavigateCommand, PageEvidence, PageId,
+    PrimitiveCommand, RuntimeCommand, SessionId, SubmitAndVerifyIntent, TargetSpec, TextMatch,
+    TypeTextCommand, UploadAndConfirmCommand, UploadFilesCommand, WaitCondition, WaitForCommand,
+    WaitUntil, WorkerId, WorkflowCheckpoint, WorkflowId,
 };
 use worker_pool::{BrowserWorker, WorkerFactory, WorkerPool};
 use workflow_journal::{
@@ -30,14 +30,12 @@ enum DriverMode {
     FailInspect,
     SlowInspect,
     InspectMismatch,
-    FailNavigate,
     FailClick,
     ClickTargetNotFound,
     WaitTimeout,
     TargetDetached,
     DeadOnOpen,
     StateConflict,
-    StateConflictOnce,
     CommitFail,
     CommitPause,
     /// First launch's page commands fail with a dead-browser error;
@@ -276,9 +274,6 @@ impl worker_pool::NavigationEngine for FakeWorker {
         command: &NavigateCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         self.events.lock().await.push("browser:navigate".into());
-        if matches!(self.mode, DriverMode::FailNavigate) {
-            return Err(driver_failure());
-        }
         Ok(vec![Evidence::Navigation {
             url: command.url.clone(),
             title: "Fixture".into(),
@@ -624,16 +619,7 @@ impl worker_pool::WebStateEngine for FakeWorker {
                 retryable: false,
             });
         }
-        let commits = self
-            .events
-            .lock()
-            .await
-            .iter()
-            .filter(|event| *event == "http:commit")
-            .count();
-        if matches!(self.mode, DriverMode::StateConflict)
-            || (matches!(self.mode, DriverMode::StateConflictOnce) && commits == 1)
-        {
+        if matches!(self.mode, DriverMode::StateConflict) {
             Err(CommandError {
                 code: ErrorCode::HttpStateConflict,
                 message: "injected conflict".into(),
@@ -1998,136 +1984,8 @@ async fn boundary_target_detached_revives_and_fails_not_needs_reconciliation() {
 }
 
 #[tokio::test]
-async fn inspect_of_a_mutated_page_uses_the_browser_not_a_refetch() {
-    let url = format!(
-        "{}?private=value#section",
-        http_fixture("<title>Fixture</title><p>Ada</p>", "text/html").await
-    );
+async fn whole_page_inspect_reads_the_live_page_in_the_browser() {
     let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::Succeed).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    // The fake worker's HTTP mirror reads its URL from this event.
-    events.lock().await.push(format!("url:{url}"));
-    // Untainted: the direct-HTTP read optimization applies.
-    let first = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::Inspect(InspectCommand::default()),
-        ))
-        .await;
-    let evidence = completed_evidence(first);
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::DirectHttp,
-            ..
-        }
-    )));
-    assert_eq!(
-        runtime.get(&page).await.unwrap().url.as_deref(),
-        Some(url.as_str())
-    );
-    // A mutating command taints the page.
-    let click = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::Click(ClickCommand {
-                selector: "#safe".into(),
-                target: None,
-                boundary: false,
-                expected_url: None,
-                modifiers: Vec::new(),
-            }),
-        ))
-        .await;
-    assert!(matches!(click, CommandOutcome::Completed { .. }));
-    // The next whole-page inspect must read the live DOM, not a refetch.
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session.clone(),
-                page.clone(),
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::Browser,
-            reason: ExecutionReason::PageMutated,
-            ..
-        }
-    )));
-    // Navigation replaces the DOM: the taint clears and HTTP reads resume.
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    let navigate = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::Navigate(NavigateCommand {
-                url: url.clone(),
-                wait_until: types::WaitUntil::Interactive,
-                timeout_ms: 30_000,
-            }),
-        ))
-        .await;
-    assert!(matches!(navigate, CommandOutcome::Completed { .. }));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::DirectHttp,
-            ..
-        }
-    )));
-    let _ = events;
-}
-
-#[tokio::test]
-async fn failed_mutation_taints_the_page_before_the_next_inspect() {
-    let url = http_fixture(
-        "<title>Fixture</title><p>stale server copy</p>",
-        "text/html",
-    )
-    .await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::FailClick).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-
-    let click = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::Click(ClickCommand {
-                selector: "#may-have-fired".into(),
-                target: None,
-                boundary: false,
-                expected_url: None,
-                modifiers: Vec::new(),
-            }),
-        ))
-        .await;
-    assert!(!matches!(click, CommandOutcome::Completed { .. }));
-
     let evidence = completed_evidence(
         runtime
             .execute(envelope(
@@ -2141,135 +1999,18 @@ async fn failed_mutation_taints_the_page_before_the_next_inspect() {
         item,
         Evidence::ExecutionPath {
             path: ExecutionPath::Browser,
-            reason: ExecutionReason::PageMutated,
-            ..
-        }
-    )));
-}
-
-#[tokio::test]
-async fn failed_navigation_taints_the_page_before_the_next_inspect() {
-    let url = http_fixture("<title>Fixture</title><p>old document</p>", "text/html").await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::FailNavigate).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-
-    let navigate = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::Navigate(NavigateCommand {
-                url: url.clone(),
-                wait_until: WaitUntil::Interactive,
-                timeout_ms: 30_000,
-            }),
-        ))
-        .await;
-    assert!(!matches!(navigate, CommandOutcome::Completed { .. }));
-
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::Browser,
-            reason: ExecutionReason::PageMutated,
-            ..
-        }
-    )));
-}
-
-#[tokio::test]
-async fn a_side_band_download_does_not_taint_the_page() {
-    let page_url = http_fixture("<title>Fixture</title><p>Ada</p>", "text/html").await;
-    let download_url = http_fixture("durable-download", "application/octet-stream").await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::Succeed).await;
-    runtime
-        .set_url(&page, page_url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{page_url}"));
-    // A download fetches beside the page; it leaves the document untouched.
-    let download = runtime
-        .execute(envelope(
-            session.clone(),
-            page.clone(),
-            PrimitiveCommand::DownloadUrl(DownloadUrlCommand {
-                url: download_url,
-                expected_content_type: Some("application/octet-stream".into()),
-                max_bytes: 1024,
-                save_as: None,
-            }),
-        ))
-        .await;
-    assert!(matches!(download, CommandOutcome::Completed { .. }));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(
-        evidence.iter().any(|item| matches!(
-            item,
-            Evidence::ExecutionPath {
-                path: ExecutionPath::DirectHttp,
-                ..
-            }
-        )),
-        "a download must not push the next whole-page read onto a stale DOM"
-    );
-}
-
-#[tokio::test]
-async fn eligible_inspect_uses_http_without_browser_dispatch() {
-    let url = http_fixture("<title>Fixture</title><p>Ada</p>", "text/html").await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::Succeed).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::DirectHttp,
             ..
         }
     )));
     let events = events.lock().await;
-    assert!(!events.contains(&"browser:inspect".to_string()));
-    let prepared = events
-        .iter()
-        .position(|event| event == "journal:resultprepared")
-        .expect("direct inspection must durably prepare before state commit");
-    let committed = events
-        .iter()
-        .position(|event| event == "http:commit")
-        .expect("direct inspection must commit response state");
-    assert!(prepared < committed);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.as_str() == "browser:inspect")
+            .count(),
+        1
+    );
+    assert!(!events.contains(&"http:state".to_string()));
     assert_one_lifecycle(&events);
 }
 
@@ -2312,135 +2053,29 @@ async fn semantic_inspect_routes_directly_to_chromium() {
 }
 
 #[tokio::test]
-async fn inspect_reads_the_browser_when_response_cookies_cannot_be_mirrored() {
-    let url = http_fixture_with_header(
-        "<title>Fixture</title><p>Ada</p>",
-        "text/html",
-        Some("Set-Cookie: session=1; Domain=127.0.0.1"),
-    )
-    .await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::Succeed).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::BrowserFallback,
-            reason: ExecutionReason::StateConflict,
-            ..
-        }
-    )));
-    let events = events.lock().await;
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.as_str() == "browser:inspect")
-            .count(),
-        1
-    );
-    assert_one_lifecycle(&events);
-}
-
-#[tokio::test]
-async fn unproven_replayable_inspect_falls_back_once() {
-    let url = http_fixture("<title>Fixture</title><p>Ada</p>", "text/html").await;
-    let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::Succeed).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand {
-                    selector: Some(".missing".into()),
-                    target: None,
-                    include_html: false,
-                }),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(|item| matches!(
-        item,
-        Evidence::ExecutionPath {
-            path: ExecutionPath::BrowserFallback,
-            ..
-        }
-    )));
-    let events = events.lock().await;
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.as_str() == "browser:inspect")
-            .count(),
-        1
-    );
-    assert_one_lifecycle(&events);
-}
-
-#[tokio::test]
-async fn state_conflict_after_prepared_inspect_requires_reconciliation_without_replay() {
-    let url = http_fixture("<title>Candidate</title><p>candidate-only</p>", "text/html").await;
+async fn state_conflict_after_prepared_download_requires_reconciliation_without_replay() {
+    let url = http_fixture("candidate-only", "application/octet-stream").await;
     let (runtime, session, page, events, _root) = adaptive_runtime(DriverMode::StateConflict).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
     events.lock().await.push(format!("url:{url}"));
     let outcome = runtime
         .execute(envelope(
             session,
             page,
-            PrimitiveCommand::Inspect(InspectCommand::default()),
+            PrimitiveCommand::DownloadUrl(DownloadUrlCommand {
+                url,
+                expected_content_type: Some("application/octet-stream".into()),
+                max_bytes: 1024,
+                save_as: None,
+            }),
         ))
         .await;
     assert!(
-        matches!(outcome, CommandOutcome::NeedsReconciliation { evidence, .. }
-        if evidence.iter().any(|item| matches!(item, Evidence::Inspection { text, .. } if text.contains("candidate-only"))))
+        matches!(outcome, CommandOutcome::NeedsReconciliation { .. }),
+        "{outcome:?}"
     );
     let events = events.lock().await;
-    assert!(!events.contains(&"browser:inspect".to_string()));
+    assert!(!events.iter().any(|event| event.starts_with("browser:")));
     assert!(events.contains(&"journal:resultprepared".to_string()));
-}
-
-#[tokio::test]
-async fn parallel_prepared_inspect_completes_after_one_state_conflict() {
-    let url = http_fixture("<title>Candidate</title><p>candidate-only</p>", "text/html").await;
-    let (runtime, session, page, events, _root) =
-        adaptive_runtime(DriverMode::StateConflictOnce).await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-    let evidence = completed_evidence(
-        runtime
-            .execute(envelope(
-                session,
-                page,
-                PrimitiveCommand::Inspect(InspectCommand::default()),
-            ))
-            .await,
-    );
-    assert!(evidence.iter().any(
-        |item| matches!(item, Evidence::Inspection { text, .. } if text.contains("candidate-only"))
-    ));
-    assert!(!events.lock().await.contains(&"browser:inspect".to_string()));
 }
 
 #[tokio::test]
@@ -3049,31 +2684,6 @@ async fn prepared_result_journal_failure_prevents_state_commit_without_deleting_
         !destination.exists(),
         "saveAs must not publish before ResultPrepared is durable"
     );
-}
-
-#[tokio::test]
-async fn inspect_prepared_append_failure_is_never_replayable() {
-    let url = http_fixture("<title>Prepared</title><p>inspect-result</p>", "text/html").await;
-    let (runtime, session, page, events, _root) =
-        adaptive_runtime_with_failure(DriverMode::Succeed, Some(CommandPhase::ResultPrepared))
-            .await;
-    runtime
-        .set_url(&page, url.clone(), "interactive")
-        .await
-        .unwrap();
-    events.lock().await.push(format!("url:{url}"));
-    let outcome = runtime
-        .execute(envelope(
-            session,
-            page,
-            PrimitiveCommand::Inspect(InspectCommand::default()),
-        ))
-        .await;
-    assert!(
-        matches!(outcome, CommandOutcome::NeedsReconciliation { evidence, .. }
-        if evidence.iter().any(|item| matches!(item, Evidence::Inspection { text, .. } if text.contains("inspect-result"))))
-    );
-    assert!(!events.lock().await.contains(&"http:commit".to_string()));
 }
 
 #[tokio::test]
