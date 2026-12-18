@@ -493,7 +493,6 @@ impl RuntimeService {
             allow_private_network: config.http.allow_private_network,
             max_redirects: config.http.max_redirects,
             max_header_bytes: config.http.max_header_bytes,
-            max_body_bytes: config.http.max_body_bytes,
             max_download_bytes: config.http.max_download_bytes,
             request_timeout_ms: config.http.request_timeout_ms,
             max_concurrent_requests: config.http.max_concurrent_requests,

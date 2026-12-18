@@ -11,12 +11,10 @@ publish = false
 hex = { workspace = true }
 anyhow.workspace = true
 cookie.workspace = true
-encoding_rs.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-scraper.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

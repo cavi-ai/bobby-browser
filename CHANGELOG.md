@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- `inspect` reads the live page in the browser instead of refetching its URL over HTTP, so pages that render after load report their current content; `[http].max_body_bytes` and the `browserFallback` execution path are removed.
 - Chromium explains every hidden window of a listed extension in `page_list` and in `click_and_wait_for_popup` failures, including a request shown in a window that was already open, and `click_and_wait_for_popup` keeps its full timeout through MCP.
 - Rich-text `setText` verifies whitespace-equivalent paragraph text while preserving the value read from the editor.
 - Form and extraction intents use the same duplicate-field-name error message.

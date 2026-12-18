@@ -26,6 +26,66 @@ fn record(command_id: &CommandId, phase: CommandPhase) -> JournalRecord {
 }
 
 #[tokio::test]
+async fn reopens_completed_inspections_with_historical_execution_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let mut bytes = Vec::new();
+    let mut expected = Vec::new();
+    for (sequence, (execution_path, reason)) in [
+        ("directHttp", "eligibleStaticDocument"),
+        ("browserFallback", "semanticTargetRequired"),
+        ("chromiumFallback", "javascriptRequired"),
+        ("browserFallback", "unsupportedContentType"),
+        ("browserFallback", "stateConflict"),
+        ("browserFallback", "policyRequired"),
+        ("browserFallback", "pageMutated"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = CommandId::new();
+        let line = serde_json::json!({
+            "sequence": sequence,
+            "recordedAt": "2026-07-22T16:31:49Z",
+            "commandId": id,
+            "phase": "completed",
+            "envelope": null,
+            "outcome": {
+                "status": "completed",
+                "commandId": id,
+                "evidence": [{
+                    "kind": "executionPath",
+                    "path": execution_path,
+                    "reason": reason,
+                    "stateVersion": 1,
+                    "elapsedMs": 2,
+                    "bytes": null,
+                    "sha256": null
+                }]
+            }
+        });
+        serde_json::to_writer(&mut bytes, &line).unwrap();
+        bytes.push(b'\n');
+        expected.push((id, line));
+    }
+    tokio::fs::write(&path, &bytes).await.unwrap();
+
+    let journal = JsonlJournal::open(&path).await.unwrap();
+
+    assert!(journal.archives().await.is_empty());
+    for (id, mut line) in expected {
+        let scan = journal.history(id).await.unwrap();
+        assert_eq!(scan.incompatible_records, 0);
+        assert_eq!(scan.records.len(), 1);
+        if line["outcome"]["evidence"][0]["path"] == "chromiumFallback" {
+            line["outcome"]["evidence"][0]["path"] = "browserFallback".into();
+        }
+        assert_eq!(serde_json::to_value(&scan.records[0]).unwrap(), line);
+    }
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn storage_bounds_archive_keeps_records_after_oversized_lines() {
     for extra in [1, 100] {
         let dir = tempfile::tempdir().unwrap();

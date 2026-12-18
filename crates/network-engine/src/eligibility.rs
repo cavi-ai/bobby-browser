@@ -1,4 +1,3 @@
-use scraper::Selector;
 use types::{CommandClass, CommandError, ErrorCode, ErrorLayer, ExecutionReason, PrimitiveCommand};
 use url::Url;
 
@@ -22,27 +21,8 @@ impl EligibilityPolicy {
         Self { network }
     }
 
-    pub fn classify(&self, command: &PrimitiveCommand, page_url: &str) -> EligibilityDecision {
+    pub fn classify(&self, command: &PrimitiveCommand) -> EligibilityDecision {
         match command {
-            PrimitiveCommand::Inspect(inspect) => {
-                if inspect.target.is_some() {
-                    return EligibilityDecision::Browser(ExecutionReason::SemanticTargetRequired);
-                }
-                if inspect
-                    .selector
-                    .as_deref()
-                    .is_some_and(|selector| Selector::parse(selector).is_err())
-                {
-                    return EligibilityDecision::Browser(ExecutionReason::IneligibleCommand);
-                }
-
-                match validate_http_url(page_url) {
-                    Ok(()) => {
-                        EligibilityDecision::DirectHttp(ExecutionReason::EligibleStaticDocument)
-                    }
-                    Err(error) => EligibilityDecision::Denied(error),
-                }
-            }
             PrimitiveCommand::DownloadUrl(download) => {
                 if download.max_bytes == 0
                     || download.max_bytes > self.network.max_download_bytes as u64
@@ -59,9 +39,7 @@ impl EligibilityPolicy {
                     Err(error) => EligibilityDecision::Denied(error),
                 }
             }
-            // The catch-all below already routes `EvaluateJavaScript` (and every other
-            // command class) to the browser — JavaScript evaluation always requires a
-            // live browser context and can never be satisfied by the direct-HTTP path.
+            // Every other command, `inspect` included, reads or acts on the live page.
             _ => {
                 let _class: CommandClass = command.class();
                 EligibilityDecision::Browser(ExecutionReason::IneligibleCommand)

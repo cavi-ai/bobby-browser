@@ -11,7 +11,7 @@ use intent_engine::{
     IntentBrowser, IntentEngine, IntentOutcome, VisionAssist, VisionContext, TYPED_VALUE_VERIFIED,
 };
 use network_engine::{
-    DirectHttpExecutor, EligibilityDecision, EligibilityPolicy, HttpCandidate, NetworkPolicy,
+    DirectHttpExecutor, EligibilityDecision, EligibilityPolicy, HttpDownload, NetworkPolicy,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -1171,11 +1171,6 @@ fn single_filename(value: &str) -> Result<String, CommandError> {
 #[derive(Clone, Default)]
 pub struct AdaptivePageEngine {
     direct: Option<DirectComponents>,
-    /// Pages that have seen a non-read-only command since their last
-    /// navigation. A whole-page read of a tainted page must come from the
-    /// live DOM: a direct-HTTP refetch of the URL answers the app shell,
-    /// not the post-interaction state.
-    taints: Arc<tokio::sync::Mutex<std::collections::HashSet<types::PageId>>>,
     vision_assist: Option<Arc<dyn VisionAssist>>,
     structured_extractor: Option<Arc<dyn intent_engine::StructuredExtractor>>,
     /// Prefill proposal cache handle. `None` unless `[vision].prefill` is
@@ -1224,7 +1219,6 @@ impl AdaptivePageEngine {
                 downloads_root: None,
                 network,
             }),
-            taints: Default::default(),
             vision_assist: None,
             structured_extractor: None,
             proposals: None,
@@ -1387,46 +1381,6 @@ impl AdaptivePageEngine {
         page: Option<PageState>,
         gate: &SessionGate,
     ) -> Result<AdaptiveExecution, AdaptiveFailure> {
-        let result = self.execute_inner(envelope, lease, page, gate).await;
-        self.record_page_taint(envelope, result.is_ok()).await;
-        result
-    }
-
-    /// Taint bookkeeping: navigation replaces the DOM with a fresh document
-    /// (refetch == live again), so it clears the taint; any other
-    /// non-Replayable command that touches the page may have mutated it, so
-    /// it sets it.
-    async fn record_page_taint(&self, envelope: &CommandEnvelope, succeeded: bool) {
-        let Some(page_id) = envelope.page_id.as_ref() else {
-            return;
-        };
-        let mut taints = self.taints.lock().await;
-        if matches!(
-            envelope.command,
-            RuntimeCommand::Primitive(PrimitiveCommand::Navigate(_))
-        ) {
-            if succeeded {
-                taints.remove(page_id);
-            } else {
-                // A failed navigation may still have replaced or partially
-                // mutated the document. Preserve correctness by requiring a
-                // live-DOM read until a later navigation succeeds.
-                taints.insert(page_id.clone());
-            }
-        } else if envelope.command.class() != types::CommandClass::Replayable
-            && !side_band_of_the_dom(&envelope.command)
-        {
-            taints.insert(page_id.clone());
-        }
-    }
-
-    async fn execute_inner(
-        &self,
-        envelope: &CommandEnvelope,
-        lease: &WorkerLease,
-        page: Option<PageState>,
-        gate: &SessionGate,
-    ) -> Result<AdaptiveExecution, AdaptiveFailure> {
         let vision_gate = gate.vision;
         if let RuntimeCommand::Intent(intent) = &envelope.command {
             let assist = gate
@@ -1492,205 +1446,87 @@ impl AdaptivePageEngine {
             )
             .await;
         };
-        let page_url = page
-            .as_ref()
-            .and_then(|page| page.url.as_deref())
-            .unwrap_or_default();
-        // A whole-page read of a page that has mutated since load must come
-        // from the live DOM: a direct-HTTP refetch answers the app shell.
-        if matches!(command, PrimitiveCommand::Inspect(_)) {
-            let tainted = match envelope.page_id.as_ref() {
-                Some(page_id) => self.taints.lock().await.contains(page_id),
-                None => false,
-            };
-            if tainted {
-                return browser_execute(
-                    envelope,
-                    lease,
-                    ExecutionPath::Browser,
-                    ExecutionReason::PageMutated,
-                    0,
-                )
-                .await;
-            }
-        }
-        match direct.eligibility.classify(command, page_url) {
-            EligibilityDecision::Denied(error) => {
-                if matches!(command, PrimitiveCommand::Inspect(_)) {
-                    // The direct-HTTP path is a read optimization over a page
-                    // the browser already has open. A network-policy denial
-                    // there (e.g. loopback) must degrade to the browser, not
-                    // fail a DOM read with a network error code. Downloads
-                    // keep the hard denial: that denial is the boundary.
-                    browser_execute(
-                        envelope,
-                        lease,
-                        ExecutionPath::BrowserFallback,
-                        ExecutionReason::PolicyRequired,
-                        0,
-                    )
-                    .await
-                } else {
-                    Err(error.into())
-                }
-            }
+        match direct.eligibility.classify(command) {
+            EligibilityDecision::Denied(error) => Err(error.into()),
             EligibilityDecision::Browser(reason) => {
                 browser_execute(envelope, lease, ExecutionPath::Browser, reason, 0).await
             }
             EligibilityDecision::DirectHttp(reason) => {
-                let download_destination = match command {
-                    PrimitiveCommand::DownloadUrl(command) => {
-                        match (&direct.downloads_root, command.save_as.as_deref()) {
-                            (_, None) => None,
-                            (Some(root), Some(save_as)) => Some(
-                                DownloadDestination::validate(root, save_as, &envelope.command_id)
-                                    .await?,
-                            ),
-                            (None, Some(_)) => {
-                                return Err(download_policy_error(
-                                    "download destination storage is not configured",
-                                )
-                                .into())
-                            }
-                        }
-                    }
-                    _ => None,
+                let PrimitiveCommand::DownloadUrl(command) = command else {
+                    unreachable!("eligibility only selects downloads for direct HTTP");
                 };
+                let download_destination =
+                    match (&direct.downloads_root, command.save_as.as_deref()) {
+                        (_, None) => None,
+                        (Some(root), Some(save_as)) => Some(
+                            DownloadDestination::validate(root, save_as, &envelope.command_id)
+                                .await?,
+                        ),
+                        (None, Some(_)) => {
+                            return Err(download_policy_error(
+                                "download destination storage is not configured",
+                            )
+                            .into())
+                        }
+                    };
                 let page_id = envelope.page_id.as_ref().expect("validated page id");
                 let snapshot = worker_pool::web_state_or_default(lease.worker().web_state())
                     .http_state(page_id)
                     .await?;
                 let version = snapshot.version;
-                let candidate = match command {
-                    PrimitiveCommand::Inspect(command) => {
-                        match direct.executor.inspect(&snapshot, command).await {
-                            Ok(candidate) => candidate,
-                            // A network-policy denial (e.g. loopback) and cookie
-                            // state the HTTP mirror cannot prove equivalent are
-                            // only known at fetch time, after eligibility routed
-                            // the read here. Degrade to the browser — which has
-                            // the page open — instead of failing a DOM read
-                            // with a network error code.
-                            Err(error) if error.code == ErrorCode::NetworkPolicyDenied => {
-                                return browser_execute(
-                                    envelope,
-                                    lease,
-                                    ExecutionPath::BrowserFallback,
-                                    ExecutionReason::PolicyRequired,
-                                    version,
-                                )
-                                .await;
-                            }
-                            Err(error) if error.code == ErrorCode::HttpEquivalenceUnproven => {
-                                return browser_execute(
-                                    envelope,
-                                    lease,
-                                    ExecutionPath::BrowserFallback,
-                                    ExecutionReason::StateConflict,
-                                    version,
-                                )
-                                .await;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                let HttpDownload {
+                    bytes,
+                    filename,
+                    media_type,
+                    state,
+                    meta,
+                } = direct.executor.download(&snapshot, command).await?;
+                let extension = safe_extension(&filename);
+                let pending = direct
+                    .artifacts
+                    .put_pending(
+                        &envelope.session_id,
+                        page_id,
+                        &media_type,
+                        extension,
+                        &bytes,
+                        direct.network.max_download_bytes,
+                    )
+                    .await
+                    .map_err(artifact_error)?;
+                let mut saved_to: Option<String> = None;
+                let download = match download_destination {
+                    Some(destination) => {
+                        saved_to = Some(destination.reported_path.clone());
+                        Some(destination.stage(&bytes).await?)
                     }
-                    PrimitiveCommand::DownloadUrl(command) => {
-                        direct.executor.download(&snapshot, command).await?
-                    }
-                    _ => unreachable!("eligibility only selects supported HTTP commands"),
+                    None => None,
                 };
-                match candidate {
-                    HttpCandidate::FallbackRequired(fallback_reason) => {
-                        if matches!(command, PrimitiveCommand::Inspect(_)) {
-                            browser_execute(
-                                envelope,
-                                lease,
-                                ExecutionPath::BrowserFallback,
-                                fallback_reason,
-                                version,
-                            )
-                            .await
-                        } else {
-                            Err(equivalence_unproven(fallback_reason).into())
-                        }
-                    }
-                    HttpCandidate::Inspection {
-                        evidence,
+                let record = pending.record().clone();
+                Ok(AdaptiveExecution {
+                    evidence: vec![
+                        Evidence::Download {
+                            filename,
+                            path: record.artifact_id,
+                            bytes: record.bytes,
+                            sha256: record.sha256.clone(),
+                            saved_to,
+                        },
+                        execution_evidence(
+                            ExecutionPath::DirectHttp,
+                            reason,
+                            version,
+                            ExecutionMetrics::http(meta),
+                        ),
+                    ],
+                    used_browser: false,
+                    prepared_http: Some(PreparedHttpResult {
+                        state_version: version,
                         state,
-                        meta,
-                    } => Ok(AdaptiveExecution {
-                        evidence: vec![
-                            evidence,
-                            execution_evidence(
-                                ExecutionPath::DirectHttp,
-                                reason,
-                                version,
-                                ExecutionMetrics::http(meta),
-                            ),
-                        ],
-                        used_browser: false,
-                        prepared_http: Some(PreparedHttpResult {
-                            state_version: version,
-                            state,
-                            artifact: None,
-                            download: None,
-                        }),
+                        artifact: Some(pending),
+                        download,
                     }),
-                    HttpCandidate::Download {
-                        bytes,
-                        filename,
-                        media_type,
-                        state,
-                        meta,
-                    } => {
-                        let extension = safe_extension(&filename);
-                        let pending = direct
-                            .artifacts
-                            .put_pending(
-                                &envelope.session_id,
-                                page_id,
-                                &media_type,
-                                extension,
-                                &bytes,
-                                direct.network.max_download_bytes,
-                            )
-                            .await
-                            .map_err(artifact_error)?;
-                        let mut saved_to: Option<String> = None;
-                        let download = match download_destination {
-                            Some(destination) => {
-                                saved_to = Some(destination.reported_path.clone());
-                                Some(destination.stage(&bytes).await?)
-                            }
-                            None => None,
-                        };
-                        let record = pending.record().clone();
-                        Ok(AdaptiveExecution {
-                            evidence: vec![
-                                Evidence::Download {
-                                    filename,
-                                    path: record.artifact_id,
-                                    bytes: record.bytes,
-                                    sha256: record.sha256.clone(),
-                                    saved_to,
-                                },
-                                execution_evidence(
-                                    ExecutionPath::DirectHttp,
-                                    reason,
-                                    version,
-                                    ExecutionMetrics::http(meta),
-                                ),
-                            ],
-                            used_browser: false,
-                            prepared_http: Some(PreparedHttpResult {
-                                state_version: version,
-                                state,
-                                artifact: Some(pending),
-                                download,
-                            }),
-                        })
-                    }
-                }
+                })
             }
         }
     }
@@ -1755,19 +1591,6 @@ fn internal_artifact_error(message: impl Into<String>) -> CommandError {
         layer: ErrorLayer::Page,
         retryable: false,
     }
-}
-
-/// Non-Replayable commands that never touch the document. `DownloadUrl` is a
-/// side-band HTTP fetch against the session's own state mirror: it leaves the
-/// open page byte-for-byte as it was, so it must not taint the page and push
-/// the next whole-page read onto the browser. Tainting it also loses the state
-/// the download itself established (a `Set-Cookie` the DOM predates), which the
-/// deterministic refetch reflects and a stale DOM does not.
-fn side_band_of_the_dom(command: &RuntimeCommand) -> bool {
-    matches!(
-        command,
-        RuntimeCommand::Primitive(PrimitiveCommand::DownloadUrl(_))
-    )
 }
 
 fn equivalence_unproven(reason: ExecutionReason) -> CommandError {
