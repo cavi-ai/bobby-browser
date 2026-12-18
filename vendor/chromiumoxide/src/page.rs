@@ -1182,10 +1182,7 @@ impl Page {
     /// ```
     pub async fn evaluate(&self, evaluate: impl Into<Evaluation>) -> Result<EvaluationResult> {
         match evaluate.into() {
-            Evaluation::Expression(mut expr) => {
-                if expr.context_id.is_none() {
-                    expr.context_id = self.execution_context().await?;
-                }
+            Evaluation::Expression(expr) => {
                 let fallback = expr
                     .eval_as_function_fallback
                     .and_then(|p| if p { Some(expr.clone()) } else { None });

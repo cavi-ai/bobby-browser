@@ -1,32 +1,36 @@
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::map::Entry;
 
 use chromiumoxide_cdp::cdp::browser_protocol::network::LoaderId;
+use chromiumoxide_cdp::cdp::browser_protocol::page::{self, FrameId};
 use chromiumoxide_cdp::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams, EventFrameDetached,
-    EventFrameStartedLoading, EventFrameStoppedLoading, EventLifecycleEvent,
+    EventFrameDetached, EventFrameStartedLoading, EventFrameStoppedLoading, EventLifecycleEvent,
     EventNavigatedWithinDocument, Frame as CdpFrame, FrameTree,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::target::EventAttachedToTarget;
 use chromiumoxide_cdp::cdp::js_protocol::runtime::*;
-use chromiumoxide_cdp::cdp::{
-    browser_protocol::page::{self, FrameId},
-    js_protocol::runtime,
-};
 use chromiumoxide_types::{Method, MethodId, Request};
 
 use crate::error::DeadlineExceeded;
 use crate::handler::REQUEST_TIMEOUT;
-use crate::handler::domworld::DOMWorld;
+use crate::handler::domworld::{DOMWorld, DOMWorldKind};
 use crate::handler::http::HttpRequest;
 use crate::{ArcHttpRequest, cmd::CommandChain};
 
 pub const UTILITY_WORLD_NAME: &str = "__chromiumoxide_utility_world__";
-const EVALUATION_SCRIPT_URL: &str = "____chromiumoxide_utility_world___evaluation_script__";
+
+static DOCUMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// A process-wide document number: a context resolved for an older document
+/// of any frame never matches a newer one.
+fn next_document() -> u64 {
+    DOCUMENTS.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// Represents a frame on the page
 #[derive(Debug)]
@@ -46,6 +50,8 @@ pub struct Frame {
     name: Option<String>,
     /// The received lifecycle events
     lifecycle_events: HashSet<MethodId>,
+    /// The current document; a new one drops the cached execution contexts.
+    document: u64,
 }
 
 impl Frame {
@@ -61,6 +67,7 @@ impl Frame {
             child_frames: Default::default(),
             name: None,
             lifecycle_events: Default::default(),
+            document: next_document(),
         }
     }
 
@@ -77,6 +84,7 @@ impl Frame {
             child_frames: Default::default(),
             name: None,
             lifecycle_events: Default::default(),
+            document: next_document(),
         }
     }
 
@@ -122,6 +130,18 @@ impl Frame {
             frame.url.clone()
         };
         self.url = Some(url);
+        self.new_document();
+    }
+
+    /// Contexts belong to one document; without `Runtime.enable` no event
+    /// reports their end, so a new document drops them here.
+    fn new_document(&mut self) {
+        self.document = next_document();
+        self.clear_contexts();
+    }
+
+    pub fn document(&self) -> u64 {
+        self.document
     }
 
     fn navigated_within_url(&mut self, url: String) {
@@ -177,6 +197,7 @@ impl From<CdpFrame> for Frame {
             child_frames: Default::default(),
             name: frame.name,
             lifecycle_events: Default::default(),
+            document: next_document(),
         }
     }
 }
@@ -184,16 +205,12 @@ impl From<CdpFrame> for Frame {
 /// Maintains the state of the pages frame and listens to events produced by
 /// chromium targeting the `Target`. Also listens for events that indicate that
 /// a navigation was completed
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FrameManager {
     main_frame: Option<FrameId>,
     frames: HashMap<FrameId, Frame>,
     /// The contexts mapped with their frames
     context_ids: HashMap<String, FrameId>,
-    isolated_worlds: HashSet<String>,
-    /// Timeout after which an anticipated event (related to navigation) doesn't
-    /// arrive results in an error
-    request_timeout: Duration,
     /// Track currently in progress navigation
     pending_navigations: VecDeque<(FrameNavigationRequest, NavigationWatcher)>,
     /// The currently ongoing navigation
@@ -201,16 +218,8 @@ pub struct FrameManager {
 }
 
 impl FrameManager {
-    pub fn new(request_timeout: Duration) -> Self {
-        FrameManager {
-            main_frame: None,
-            frames: Default::default(),
-            context_ids: Default::default(),
-            isolated_worlds: Default::default(),
-            request_timeout,
-            pending_navigations: Default::default(),
-            navigation: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The commands to execute in order to initialize this frame manager
@@ -218,7 +227,8 @@ impl FrameManager {
         let enable = page::EnableParams::default();
         let get_tree = page::GetFrameTreeParams::default();
         let set_lifecycle = page::SetLifecycleEventsEnabledParams::new(true);
-        let enable_runtime = runtime::EnableParams::default();
+        // No `Runtime.enable`: it makes Chrome serialize every console argument
+        // for this client, which pages detect. Contexts resolve on demand.
         CommandChain::new(
             vec![
                 (enable.identifier(), serde_json::to_value(enable).unwrap()),
@@ -229,10 +239,6 @@ impl FrameManager {
                 (
                     set_lifecycle.identifier(),
                     serde_json::to_value(set_lifecycle).unwrap(),
-                ),
-                (
-                    enable_runtime.identifier(),
-                    serde_json::to_value(enable_runtime).unwrap(),
                 ),
             ],
             timeout,
@@ -503,14 +509,23 @@ impl FrameManager {
                     .insert(event.context.unique_id.clone(), frame.id.clone());
             }
         }
-        if event
-            .context
-            .aux_data
-            .as_ref()
-            .filter(|v| v["type"].as_str() == Some("isolated"))
-            .is_some()
-        {
-            self.isolated_worlds.insert(event.context.name.clone());
+    }
+
+    /// Caches a context resolved for `document`, unless the frame has moved on.
+    pub fn set_execution_context(
+        &mut self,
+        frame_id: &FrameId,
+        document: u64,
+        world: DOMWorldKind,
+        ctx: ExecutionContextId,
+    ) {
+        if let Some(frame) = self.frames.get_mut(frame_id) {
+            if frame.document == document {
+                match world {
+                    DOMWorldKind::Main => frame.main_world.set_resolved_context(ctx),
+                    DOMWorldKind::Secondary => frame.secondary_world.set_resolved_context(ctx),
+                }
+            }
         }
     }
 
@@ -538,6 +553,7 @@ impl FrameManager {
         if let Some(frame) = self.frames.get_mut(&event.frame_id) {
             if event.name == "init" {
                 frame.lifecycle_events.clear();
+                frame.new_document();
             }
             frame.lifecycle_events.insert(event.name.clone().into());
         }
@@ -558,33 +574,6 @@ impl FrameManager {
         } else {
             None
         }
-    }
-
-    pub fn ensure_isolated_world(&mut self, world_name: &str) -> Option<CommandChain> {
-        if self.isolated_worlds.contains(world_name) {
-            return None;
-        }
-        self.isolated_worlds.insert(world_name.to_string());
-        let cmd = AddScriptToEvaluateOnNewDocumentParams::builder()
-            .source(format!("//# sourceURL={EVALUATION_SCRIPT_URL}"))
-            .world_name(world_name)
-            .build()
-            .unwrap();
-
-        let mut cmds = Vec::with_capacity(self.frames.len() + 1);
-
-        cmds.push((cmd.identifier(), serde_json::to_value(cmd).unwrap()));
-
-        cmds.extend(self.frames.keys().map(|id| {
-            let cmd = CreateIsolatedWorldParams::builder()
-                .frame_id(id.clone())
-                .grant_univeral_access(true)
-                .world_name(world_name)
-                .build()
-                .unwrap();
-            (cmd.identifier(), serde_json::to_value(cmd).unwrap())
-        }));
-        Some(CommandChain::new(cmds, self.request_timeout))
     }
 }
 
@@ -743,7 +732,7 @@ mod tests {
 
     #[test]
     fn abort_navigation_frees_the_slot_so_the_next_navigation_is_dequeued() {
-        let mut manager = FrameManager::new(Duration::from_secs(30));
+        let mut manager = FrameManager::new();
         manager.main_frame = Some(FrameId::new("F1"));
 
         manager.goto(navigation_request(1));
@@ -770,7 +759,7 @@ mod tests {
             Some(LifecycleEvent::Load),
             Some(LifecycleEvent::NetworkIdle),
         ] {
-            let mut manager = FrameManager::new(Duration::from_secs(30));
+            let mut manager = FrameManager::new();
             let frame_id = FrameId::new("main");
             let mut frame = Frame::new(frame_id.clone());
             frame.url = Some("http://example.test/".into());
@@ -829,7 +818,7 @@ mod tests {
 
     #[test]
     fn lifecycle_init_does_not_commit_navigation() {
-        let mut manager = FrameManager::new(Duration::from_secs(30));
+        let mut manager = FrameManager::new();
         let frame_id = FrameId::new("main");
         let mut frame = Frame::new(frame_id.clone());
         frame.url = Some("about:blank".into());
@@ -858,7 +847,7 @@ mod tests {
 
     #[test]
     fn expired_queued_navigation_is_not_dispatched() {
-        let mut manager = FrameManager::new(Duration::from_secs(30));
+        let mut manager = FrameManager::new();
         manager.main_frame = Some(FrameId::new("main"));
         let mut request = navigation_request(1);
         request.deadline = Instant::now() - Duration::from_millis(1);

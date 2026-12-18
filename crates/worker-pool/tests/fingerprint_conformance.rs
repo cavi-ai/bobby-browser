@@ -915,3 +915,108 @@ async fn chromium_production_collector_dogfood() {
         );
     }
 }
+
+/// A page script's checks for the usual automation tells: console arguments
+/// serialized for CDP `Runtime.enable`, 300 unthrottled `history.replaceState`
+/// calls, a script popup opened without a click, and own navigator properties.
+const AUTOMATION_TELLS_PAGE: &str = r#"<!doctype html><title>Tells</title><body>
+<iframe sandbox srcdoc="<label>Inside frame <input name='inside'></label>"></iframe><script>
+const tells = window.__tells = {rounds: 0, stackLookupCount: 0, prepareStackTraceCount: 0, nameGetterCount: 0};
+for (let round = 0; round < 3; round++) {
+  tells.rounds += 1;
+  const stacked = new Error();
+  Object.defineProperty(stacked, 'stack', {configurable: false, enumerable: false, get() { tells.stackLookupCount += 1; return ''; }});
+  console.debug(stacked);
+  const original = Error.prepareStackTrace;
+  let probe;
+  Error.prepareStackTrace = (error, frames) => {
+    if (error === probe) tells.prepareStackTraceCount += 1;
+    return original ? original(error, frames) : String(error);
+  };
+  try {
+    probe = new Error('probe');
+    console.debug(probe);
+  } finally {
+    if (original === undefined) delete Error.prepareStackTrace; else Error.prepareStackTrace = original;
+  }
+  class NamedError extends Error { get name() { tells.nameGetterCount += 1; return 'NamedError'; } }
+  console.debug(new NamedError('probe'));
+}
+const frame = document.createElement('iframe');
+document.body.appendChild(frame);
+for (let i = 1; i <= 300; i++) frame.contentWindow.history.replaceState({i}, '');
+tells.replaceStateApplied = frame.contentWindow.history.state && frame.contentWindow.history.state.i;
+frame.remove();
+let popup = null;
+try { popup = window.open('about:blank', '_blank', 'width=200,height=200'); } catch (error) {}
+tells.scriptPopupOpened = Boolean(popup);
+if (popup) popup.close();
+tells.navigatorOwnProps = Object.getOwnPropertyNames(navigator);
+</script>"#;
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn chromium_pages_show_no_automation_tells() {
+    let site = test_site::FixtureSite::spawn(vec![(
+        "/tells",
+        test_site::Route::Html(AUTOMATION_TELLS_PAGE.into()),
+    )])
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let worker = ChromiumWorkerFactory::new(chrome_config(root.path()))
+        .launch(&SessionId::new())
+        .await
+        .unwrap();
+    worker_pool::session_settings_or_default(worker.session_settings())
+        .set_fingerprint_enabled(false)
+        .await
+        .unwrap();
+    let page_id = open_page(worker.as_ref()).await;
+    navigate(worker.as_ref(), &page_id, &site.url("/tells")).await;
+    let tells = eval_json(worker.as_ref(), &page_id, "window.__tells", 10_000).await;
+
+    assert_eq!(tells["stackLookupCount"], 0, "{tells}");
+    assert_eq!(
+        tells["prepareStackTraceCount"], 0,
+        "console arguments were serialized for a CDP client: {tells}"
+    );
+    let rounds = tells["rounds"].as_f64().unwrap();
+    let name_reads = tells["nameGetterCount"].as_f64().unwrap();
+    assert!(
+        name_reads / rounds <= 1.5,
+        "console arguments were serialized for a CDP client: {tells}"
+    );
+    assert!(
+        tells["replaceStateApplied"].as_u64().unwrap() < 300,
+        "IPC flooding protection is off: {tells}"
+    );
+    assert_eq!(
+        tells["scriptPopupOpened"], false,
+        "popup blocking is off: {tells}"
+    );
+    assert_eq!(tells["navigatorOwnProps"], json!([]), "{tells}");
+
+    // The sandboxed frame is read through its own main-world context, which
+    // a temporary CDP binding resolves; none may stay on the page.
+    let snapshot = worker_pool::observation_or_default(worker.observation())
+        .form_snapshot(&page_id, None)
+        .await
+        .unwrap();
+    assert!(
+        format!("{snapshot:?}").contains("Inside frame"),
+        "{snapshot:?}"
+    );
+    let bindings = eval_json(
+        worker.as_ref(),
+        &page_id,
+        "Object.getOwnPropertyNames(window).filter((name) => { \
+           const desc = Object.getOwnPropertyDescriptor(window, name); \
+           return desc && typeof desc.value === 'function' && desc.value.name === '' \
+             && /\\{\\s*\\[native code\\]\\s*\\}\\s*$/.test(Function.prototype.toString.call(desc.value)); })",
+        10_000,
+    )
+    .await;
+    assert_eq!(bindings, json!([]), "a CDP binding stayed on window");
+
+    worker.close().await.unwrap();
+}

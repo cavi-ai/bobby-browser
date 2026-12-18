@@ -4834,6 +4834,8 @@ impl crate::JavaScriptEngine for ChromiumWorker {
             let mut params = EvaluateParams::new(command.expression.clone());
             params.await_promise = Some(command.await_promise);
             params.return_by_value = Some(true);
+            // As from a click: a caller's window.open passes the popup blocker.
+            params.user_gesture = Some(true);
             let value: serde_json::Value = page
                 .evaluate(params)
                 .await
