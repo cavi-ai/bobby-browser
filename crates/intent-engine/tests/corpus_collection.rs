@@ -456,8 +456,9 @@ async fn extraction_and_selection_freeze_the_prompt_and_exclude_private_values()
         assert!(row.get("labelEvidence").is_none());
         assert!(!row.to_string().contains("private extracted value"));
     }
-    assert_eq!(rows[0]["targetIndex"], 1);
-    for row in &rows[1..] {
+    // Two controls share role and name, so the selected one is excluded from training.
+    assert_eq!(rows[0]["outcomeStage"], "visionTargetAmbiguous");
+    for row in &rows {
         assert!(row.get("targetIndex").is_none());
     }
     assert_eq!(rows[2]["success"], true);
