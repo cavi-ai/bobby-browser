@@ -23,6 +23,8 @@ pub mod perception;
 pub use adaptive::{
     save_file_as, AdaptiveExecution, AdaptivePageEngine, NodeSelection, SessionGate, VisionGate,
 };
+#[cfg(feature = "test-support")]
+pub use context::SemanticWindow;
 pub use context::{ContextGraph, CONTEXT_CONFIDENCE_FLOOR};
 pub use executor::ExecutorError;
 pub use intent_engine::VisionAssist;
@@ -59,6 +61,18 @@ fn locate_instruction(description: &str) -> String {
 /// gone is an unreachable engine with a recovery path, never an opaque
 /// internal failure. The "browser launch failed:" lead is the diagnostic the
 /// MCP gateway lets through to the caller.
+/// Writes a session's policy to a worker before the worker opens anything.
+async fn apply_session_settings(
+    settings: &dyn worker_pool::SessionSettings,
+    gate: &SessionGate,
+) -> Result<(), types::CommandError> {
+    settings.set_fingerprint_enabled(gate.fingerprint).await?;
+    settings.set_humanization_enabled(gate.humanize).await?;
+    settings
+        .set_extension_windows_enabled(gate.extension_windows)
+        .await
+}
+
 fn worker_command_error(error: types::CommandError) -> RuntimeError {
     if worker_pool::is_browser_gone_error(&error) {
         RuntimeError::EngineUnreachable(format!(
@@ -207,8 +221,12 @@ impl PageRuntime {
         description: &str,
         assist: &dyn VisionAssist,
     ) -> Option<types::ContextAnswer> {
-        let (generation, window) = self.context.semantic_window(page, description)?;
+        let window = context::SemanticWindow::capture(&self.context, page, description)?;
+        if !window.can_propose() {
+            return None;
+        }
         let candidates = window
+            .targets()
             .iter()
             .map(|target| intent_engine::VisionPromptCandidate {
                 role: target.role.clone(),
@@ -216,7 +234,7 @@ impl PageRuntime {
                 ordinal: None,
             })
             .collect::<Vec<_>>();
-        if assist.needs_image("locate", &candidates).await {
+        if assist.needs_image("locate", &candidates).await || !window.can_propose() {
             return None;
         }
         let proposal = assist
@@ -242,12 +260,12 @@ impl PageRuntime {
         if proposal.confidence < CONTEXT_CONFIDENCE_FLOOR {
             return None;
         }
-        let target = window.into_iter().nth(index as usize)?;
-        // The page may have changed while the provider answered.
-        (self.context.generation(page) == Some(generation)).then_some(types::ContextAnswer {
-            target,
+        Some(types::ContextAnswer {
+            target: window.resolve(index as usize)?.clone(),
             confidence: proposal.confidence,
-            observed_at: types::ContextObservedAt::Generation { generation },
+            observed_at: types::ContextObservedAt::Generation {
+                generation: window.generation,
+            },
             source: Some(types::ContextAnswerSource::Semantic),
         })
     }
@@ -341,6 +359,17 @@ impl PageRuntime {
     }
 
     pub async fn open_browser(&self, session_id: SessionId) -> Result<PageState, RuntimeError> {
+        self.open_browser_with_gate(session_id, &SessionGate::default())
+            .await
+    }
+
+    /// Opens a page after writing the session's policy to its worker, so the
+    /// page's first document already follows that policy.
+    pub async fn open_browser_with_gate(
+        &self,
+        session_id: SessionId,
+        gate: &SessionGate,
+    ) -> Result<PageState, RuntimeError> {
         let workers = self
             .workers
             .as_ref()
@@ -349,6 +378,12 @@ impl PageRuntime {
             .lease(session_id.clone())
             .await
             .map_err(|error| RuntimeError::Internal(error.message))?;
+        apply_session_settings(
+            worker_pool::session_settings_or_default(lease.worker().session_settings()),
+            gate,
+        )
+        .await
+        .map_err(worker_command_error)?;
         let page = self.register_page(session_id.clone()).await;
         if let Err(error) = worker_pool::tabs_or_default(lease.worker().tabs())
             .open_page(page.id.clone())
@@ -371,6 +406,15 @@ impl PageRuntime {
                         return Err(RuntimeError::Internal(error.message));
                     }
                 };
+                if let Err(error) = apply_session_settings(
+                    worker_pool::session_settings_or_default(revived.worker().session_settings()),
+                    gate,
+                )
+                .await
+                {
+                    self.inner.write().await.pages.remove(&page.id);
+                    return Err(worker_command_error(error));
+                }
                 match worker_pool::tabs_or_default(revived.worker().tabs())
                     .open_page(page.id.clone())
                     .await

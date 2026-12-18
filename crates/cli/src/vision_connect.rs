@@ -5,7 +5,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use config::{
     upsert_vision_acp_profile, upsert_vision_detector_model, upsert_vision_platform,
     upsert_vision_python, upsert_vision_text_tier, VisionAcpProfile, VisionAuthKind,
@@ -134,7 +134,27 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     if opts.download_model && resolved.provider_name != "mlx" {
         anyhow::bail!("--download-model requires --provider mlx");
     }
-    if opts.model.is_none() && !opts.yes {
+
+    let workbench = if resolved.provider_name == "mlx" && config_path.exists() {
+        let vision = config::AppConfig::load(&config_path)?.vision;
+        (vision.model_server.as_deref() == Some(crate::vision_readiness::WORKBENCH_MODEL_SERVER))
+            .then_some(vision)
+    } else {
+        None
+    };
+    if let Some(vision) = &workbench {
+        if opts.download_model {
+            anyhow::bail!("--download-model does not apply to the MLX Workbench Vision slot");
+        }
+        if opts.model.is_none() {
+            resolved.profile.model = vision
+                .providers
+                .get("mlx")
+                .context("no saved MLX model; pass --model with the MLX Workbench Vision slot's model path")?
+                .model
+                .clone();
+        }
+    } else if opts.model.is_none() && !opts.yes {
         let Some(model) = crate::vision_models::pick(&resolved.provider_name, &resolved.profile)?
         else {
             println!("nothing changed");
@@ -146,6 +166,14 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     if resolved.provider_name == "ollama" && opts.model.is_none() && opts.yes {
         resolved.profile.model = crate::vision_models::default_ollama_model(&resolved.profile)?;
     }
+
+    let model_server = crate::vision_readiness::resolve_model_server_url(
+        &resolved.provider_name,
+        &resolved.profile.model,
+        workbench
+            .as_ref()
+            .and_then(|vision| vision.model_server.as_deref()),
+    )?;
 
     upsert_vision_platform(
         &config_path,
@@ -202,20 +230,28 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     print_env_hints(&resolved)?;
 
     if opts.activate {
-        match crate::vision_readiness::check_provider_readiness(
-            &resolved.provider_name,
-            &resolved.profile,
-            &crate::vision_readiness::ReadinessOptions {
-                timeout: Duration::from_secs(45),
-                allow_download: opts.download_model,
-                allow_start: true,
-                python: opts.python.clone().or_else(|| {
-                    config::AppConfig::load(&config_path)
-                        .ok()
-                        .and_then(|loaded| loaded.vision.python)
-                }),
-            },
-        )? {
+        let outcome = match model_server.as_deref() {
+            Some(url) => crate::vision_readiness::check_model_server_readiness(
+                url,
+                &resolved.profile.model,
+                Duration::from_secs(5),
+            ),
+            None => crate::vision_readiness::check_provider_readiness(
+                &resolved.provider_name,
+                &resolved.profile,
+                &crate::vision_readiness::ReadinessOptions {
+                    timeout: Duration::from_secs(45),
+                    allow_download: opts.download_model,
+                    allow_start: true,
+                    python: opts.python.clone().or_else(|| {
+                        config::AppConfig::load(&config_path)
+                            .ok()
+                            .and_then(|loaded| loaded.vision.python)
+                    }),
+                },
+            )?,
+        };
+        match outcome {
             crate::vision_readiness::ReadinessOutcome::Ready { provider, model } => {
                 println!("Loaded and readiness-tested {provider} model {model}");
             }
@@ -226,7 +262,11 @@ pub fn connect(opts: ConnectOpts) -> Result<()> {
     }
 
     if !opts.yes {
-        smoke_probe_upstream(&resolved.profile.base_url);
+        smoke_probe_upstream(
+            model_server
+                .as_deref()
+                .unwrap_or(&resolved.profile.base_url),
+        );
     }
 
     Ok(())

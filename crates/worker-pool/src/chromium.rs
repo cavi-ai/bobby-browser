@@ -1,3 +1,4 @@
+mod input;
 mod web_state;
 use web_state::HttpBridgeState;
 
@@ -44,7 +45,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use chromiumoxide::cdp::browser_protocol::system_info::GetInfoParams;
 use chromiumoxide::cdp::browser_protocol::target::{
-    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, TargetId,
+    CreateTargetParams, EventTargetCreated, EventTargetDestroyed, GetTargetsParams, TargetId,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::handler::frame::LifecycleEvent;
@@ -286,6 +287,167 @@ async fn connect_profile_browser(
     .ok()
 }
 
+/// Whether an extension serves `page`. Its field values never leave the
+/// worker, and nothing is typed, uploaded or run in it.
+pub(crate) async fn is_extension_page(page: &Page) -> bool {
+    page.url()
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|url| crate::extension_windows::is_extension_url(&url))
+}
+
+/// Why `action` is refused in an extension window; a window that asks for a
+/// password is reported as locked, for a person to unlock.
+pub(crate) async fn extension_page_refusal(page: &Page, action: &str) -> CommandError {
+    let locked = bounded_cdp(
+        page.evaluate("!!document.querySelector('input[type=password]')"),
+        command_failed,
+    )
+    .await
+    .ok()
+    .and_then(|result| result.into_value::<bool>().ok())
+    .unwrap_or(false);
+    let message = if locked {
+        format!(
+            "this extension window is locked: it asks for a password, which a person must enter; bobby does not {action} extension windows"
+        )
+    } else {
+        format!(
+            "bobby does not {action} extension windows; it reads them and presses their buttons"
+        )
+    };
+    driver_error(ErrorCode::PolicyDenied, message)
+}
+
+/// The page for a target that was just created, or `None` once it is destroyed.
+async fn wait_for_page(
+    browser: &BrowserHandle,
+    destroyed: &mut chromiumoxide::listeners::EventStream<EventTargetDestroyed>,
+    target: &TargetId,
+) -> Result<Option<Page>, CommandError> {
+    loop {
+        tokio::select! {
+            event = destroyed.next() => {
+                let event = event.ok_or_else(|| {
+                    driver_error(ErrorCode::BrowserCommandFailed, "popup destruction event stream closed")
+                })?;
+                if &event.target_id == target {
+                    return Ok(None);
+                }
+            }
+            pages = browser.pages() => {
+                if let Some(page) = pages
+                    .map_err(command_failed)?
+                    .into_iter()
+                    .find(|page| page.target_id() == target)
+                {
+                    return Ok(Some(page));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+/// How often an openerless extension window's text is read before it is bound.
+const EXTENSION_WINDOW_READ_INTERVAL: Duration = Duration::from_millis(100);
+const POPUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The open tab an extension window names by its site.
+enum SiteTab {
+    /// The window asks for a password.
+    Locked,
+    None,
+    Named {
+        site: String,
+        tabs: Vec<TargetId>,
+    },
+    /// Several open sites, sorted.
+    Several(Vec<String>),
+}
+
+impl SiteTab {
+    fn named(&self) -> crate::extension_windows::Named {
+        use crate::extension_windows::Named;
+        match self {
+            Self::Named { site, tabs } => Named::Site {
+                site: site.clone(),
+                tabs: tabs.len(),
+            },
+            Self::Several(sites) => Named::Sites(sites.clone()),
+            Self::Locked | Self::None => Named::Nothing,
+        }
+    }
+}
+
+/// Records destroyed targets so stale handles cannot resurrect closed pages.
+/// With listed extensions on a shared browser it also records which
+/// openerless windows opened while watched; the rest belong to nobody.
+async fn watch_targets(
+    browser: &Browser,
+    destroyed: Arc<Mutex<HashSet<TargetId>>>,
+    extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
+) -> Option<JoinHandle<()>> {
+    let mut destroyed_events = browser
+        .event_listener::<EventTargetDestroyed>()
+        .await
+        .ok()?;
+    let watched = match extension_windows {
+        Some(windows) => match browser.event_listener::<EventTargetCreated>().await {
+            Ok(created) => Some((windows, created)),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    // A new connection replays a creation event for every open target. Those
+    // are not openings: they were open before this connection watched.
+    let open = match &watched {
+        Some(_) => bounded_cdp(browser.execute(GetTargetsParams::default()), command_failed)
+            .await
+            .ok()
+            .map(|response| {
+                response
+                    .result
+                    .target_infos
+                    .into_iter()
+                    .filter(|target| target.r#type == "page" && target.opener_id.is_none())
+                    .map(|target| target.target_id)
+                    .collect::<HashSet<_>>()
+            }),
+        None => None,
+    };
+    let (Some((windows, mut created_events)), Some(open)) = (watched, open) else {
+        return Some(tokio::spawn(async move {
+            while let Some(event) = destroyed_events.next().await {
+                destroyed.lock().await.insert(event.target_id.clone());
+            }
+        }));
+    };
+    windows.already_open(open.iter().cloned());
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                event = destroyed_events.next() => {
+                    let Some(event) = event else { break };
+                    windows.closed(&event.target_id);
+                    destroyed.lock().await.insert(event.target_id.clone());
+                }
+                event = created_events.next() => {
+                    let Some(event) = event else { break };
+                    let target = &event.target_info;
+                    if target.r#type == "page"
+                        && target.opener_id.is_none()
+                        && !open.contains(&target.target_id)
+                    {
+                        windows.opened(&target.target_id);
+                    }
+                }
+            }
+        }
+    }))
+}
+
 /// Starts Chrome in its own session with no pipes to this process, so it is
 /// neither stopped with the runtime nor stalled by a closed stderr.
 fn spawn_detached_chrome(config: &ChromiumConfig) -> Result<(), CommandError> {
@@ -444,6 +606,9 @@ pub struct ChromiumWorkerFactory {
     retained_profiles: Arc<Mutex<HashMap<SessionId, bool>>>,
     /// Credentials its workers fill by name, each on its own origin only.
     credentials: Vec<config::CredentialConfig>,
+    /// Extensions whose own windows sessions on the shared browser may drive.
+    /// `None` (the default) shows no extension window to any session.
+    extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
 }
 
 impl ChromiumWorkerFactory {
@@ -463,6 +628,7 @@ impl ChromiumWorkerFactory {
             shared_browser_attach: Arc::default(),
             retained_profiles: Arc::default(),
             credentials: Vec::new(),
+            extension_windows: None,
         }
     }
 
@@ -481,6 +647,7 @@ impl ChromiumWorkerFactory {
             shared_browser_attach: Arc::default(),
             retained_profiles: Arc::default(),
             credentials: Vec::new(),
+            extension_windows: None,
         }
     }
 
@@ -492,6 +659,18 @@ impl ChromiumWorkerFactory {
     /// Credentials the workers may fill, by name, on their configured origins.
     pub fn with_credentials(mut self, credentials: Vec<config::CredentialConfig>) -> Self {
         self.credentials = credentials;
+        self
+    }
+
+    /// Extension ids whose own windows (connect, sign, approve) sessions on a
+    /// durable profile's shared Chrome may drive once they opt in through
+    /// `ExecutionPolicy::extension_windows`. Empty shows none.
+    pub fn with_extension_windows(mut self, extension_ids: Vec<String>) -> Self {
+        self.extension_windows = (!extension_ids.is_empty()).then(|| {
+            Arc::new(crate::extension_windows::ExtensionWindows::new(
+                extension_ids,
+            ))
+        });
         self
     }
 
@@ -733,17 +912,13 @@ impl WorkerFactory for ChromiumWorkerFactory {
         }
 
         let destroyed_targets = Arc::new(Mutex::new(HashSet::new()));
-        let destroyed_task = match browser.event_listener::<EventTargetDestroyed>().await {
-            Ok(mut events) => {
-                let destroyed = destroyed_targets.clone();
-                Some(tokio::spawn(async move {
-                    while let Some(event) = events.next().await {
-                        destroyed.lock().await.insert(event.target_id.clone());
-                    }
-                }))
-            }
-            Err(_) => None,
-        };
+        let extension_windows = self.extension_windows.clone().filter(|_| shared_browser);
+        let destroyed_task = watch_targets(
+            &browser,
+            destroyed_targets.clone(),
+            extension_windows.clone(),
+        )
+        .await;
         let behavioral_config = BehavioralConfig::default().sanitize();
         if disposable_profile {
             self.retained_profiles
@@ -794,6 +969,8 @@ impl WorkerFactory for ChromiumWorkerFactory {
             fingerprint_enabled: AtomicBool::new(self.fingerprint.enabled),
             fingerprint_plan: Mutex::new(None),
             humanization_enabled: AtomicBool::new(false),
+            extension_windows,
+            extension_windows_enabled: AtomicBool::new(false),
             typing_simulator: TypingSimulator::new(behavioral_config.typing),
             mouse_simulator: BezierMouseSimulator::new(behavioral_config.mouse),
             session_jitter: behavioral_config.session_jitter,
@@ -943,6 +1120,12 @@ struct ChromiumWorker {
     /// driven directly. The runtime writes `ExecutionPolicy.humanize` onto
     /// every lease, so a session that did not opt in must not be slowed down.
     humanization_enabled: AtomicBool,
+    /// The shared browser's record of extension windows, present when the
+    /// operator listed extensions for its profile.
+    extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
+    /// Whether this session opted into driving those windows. The runtime
+    /// writes `ExecutionPolicy.extension_windows` onto every lease.
+    extension_windows_enabled: AtomicBool,
     typing_simulator: TypingSimulator,
     mouse_simulator: BezierMouseSimulator,
     session_jitter: Duration,
@@ -1194,6 +1377,7 @@ impl ChromiumWorker {
             .cloned()
             .ok_or_else(page_missing)?;
         if !page.is_closed() {
+            self.ensure_extension_window_access(&page).await?;
             self.ensure_shared_locale(&page).await?;
             return Ok(page);
         }
@@ -1208,6 +1392,7 @@ impl ChromiumWorker {
             .cloned()
             .ok_or_else(page_missing)?;
         if !current.is_closed() {
+            self.ensure_extension_window_access(&current).await?;
             self.ensure_shared_locale(&current).await?;
             return Ok(current);
         }
@@ -1223,6 +1408,7 @@ impl ChromiumWorker {
             .get_page(target)
             .await
             .map_err(command_failed)?;
+        self.ensure_extension_window_access(&fresh).await?;
         self.replace_page_handle_locked(page_id, fresh.clone())
             .await?;
         self.ensure_shared_locale(&fresh).await?;
@@ -1246,6 +1432,267 @@ impl ChromiumWorker {
             crate::fingerprint_host::ensure_shared_locale(page, &locale)
                 .await
                 .map_err(command_failed)?;
+        }
+        Ok(())
+    }
+
+    /// The listed extensions' windows, when this session opted in to drive them.
+    fn driven_extension_windows(&self) -> Option<&crate::extension_windows::ExtensionWindows> {
+        self.extension_windows.as_deref().filter(|_| {
+            self.extension_windows_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    async fn authorize_extension_window(&self, page: &Page, url: &str) -> Result<(), CommandError> {
+        if !crate::extension_windows::is_extension_url(url) {
+            return Ok(());
+        }
+        let Some(windows) = self
+            .driven_extension_windows()
+            .filter(|windows| windows.allows(url))
+        else {
+            return Err(driver_error(
+                ErrorCode::PolicyDenied,
+                "this extension is outside the session's approved extension window policy",
+            ));
+        };
+        let Some(opener) = page.opener_id().as_ref() else {
+            return match self.openerless_window_hidden(windows, page).await? {
+                None => Ok(()),
+                Some(hidden) => Err(hidden.error()),
+            };
+        };
+        if self.owns_live_page(opener).await {
+            return Ok(());
+        }
+        Err(driver_error(
+            ErrorCode::PolicyDenied,
+            "Chromium did not link this extension window to an opener owned by this session",
+        ))
+    }
+
+    /// Why this session may not drive the listed, openerless window `page`, or
+    /// `None` when it is bound to this session and still names its tab and site.
+    async fn openerless_window_hidden(
+        &self,
+        windows: &crate::extension_windows::ExtensionWindows,
+        page: &Page,
+    ) -> Result<Option<crate::extension_windows::HiddenWindow>, CommandError> {
+        use crate::extension_windows::{Hidden, HiddenWindow};
+        let bound = match windows.bound_tab(page.target_id(), &self.session_id) {
+            Ok(bound) => bound,
+            // What a window open before the attach names helps a person find it.
+            Err(hidden) if hidden.reason == Hidden::OpenedBeforeAttach => {
+                let named = self
+                    .site_tab_named_by(page)
+                    .await
+                    .map(|read| read.named())
+                    .unwrap_or_default();
+                return Ok(Some(HiddenWindow::new(Hidden::OpenedBeforeAttach, named)));
+            }
+            Err(hidden) if hidden.reason == Hidden::NamesNoSite => {
+                let read = self.site_tab_named_by(page).await?;
+                let reason = match &read {
+                    SiteTab::Locked => Hidden::Locked,
+                    SiteTab::None => Hidden::NamesNoSite,
+                    SiteTab::Several(_) => Hidden::Ambiguous,
+                    SiteTab::Named { tabs, .. } => match tabs.as_slice() {
+                        [tab] if self.owns_live_page(tab).await => Hidden::Unconfirmed,
+                        [_] => Hidden::NotThisSession,
+                        _ => Hidden::Ambiguous,
+                    },
+                };
+                return Ok(Some(HiddenWindow::new(reason, read.named())));
+            }
+            Err(hidden) => return Ok(Some(hidden)),
+        };
+        let read = self.site_tab_named_by(page).await?;
+        Ok(match &read {
+            SiteTab::Named { site, tabs }
+                if site == &bound.site
+                    && tabs.contains(&bound.target)
+                    && self.owns_live_page(&bound.target).await =>
+            {
+                None
+            }
+            SiteTab::Named { .. } => Some(HiddenWindow::new(Hidden::ChangedSite, read.named())),
+            SiteTab::Locked => Some(Hidden::Locked.into()),
+            SiteTab::None => Some(Hidden::NamesNoSite.into()),
+            SiteTab::Several(_) => Some(HiddenWindow::new(Hidden::Ambiguous, read.named())),
+        })
+    }
+
+    /// Why each window of a listed extension that this session cannot see is
+    /// hidden. `known` holds what binding just found for windows it tried.
+    async fn hidden_extension_windows(
+        &self,
+        known: HashMap<TargetId, crate::extension_windows::HiddenWindow>,
+    ) -> Vec<(TargetId, crate::extension_windows::HiddenWindow)> {
+        use crate::extension_windows::Hidden;
+        let Some(windows) = self.driven_extension_windows() else {
+            return Vec::new();
+        };
+        let Ok(browser) = self.browser_handle().await else {
+            return Vec::new();
+        };
+        let Ok(live) = browser.pages().await else {
+            return Vec::new();
+        };
+        let mut hidden = Vec::new();
+        for page in &live {
+            let listed = page
+                .url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|url| windows.allows(&url));
+            if !listed {
+                continue;
+            }
+            let target = page.target_id();
+            let reason = if let Some(opener) = page.opener_id() {
+                (!self.owns_live_page(opener).await).then(|| Hidden::OpenerElsewhere.into())
+            } else if let Some(found) = known.get(target) {
+                Some(found.clone())
+            } else {
+                self.openerless_window_hidden(windows, page)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            hidden.extend(reason.map(|reason| (target.clone(), reason)));
+        }
+        hidden
+    }
+
+    async fn owns_live_page(&self, target: &TargetId) -> bool {
+        self.pages
+            .lock()
+            .await
+            .values()
+            .any(|owned| owned.target_id() == target && !owned.is_closed())
+    }
+
+    /// Binds a listed extension window Chrome opened without an opener to this
+    /// session when it names the site of exactly one open tab and this session
+    /// owns that tab. Waits until `deadline` while it names no site yet.
+    /// Returns why the window stays hidden, or `None` once it is bound here.
+    async fn bind_extension_window(
+        &self,
+        window: &Page,
+        deadline: Instant,
+    ) -> Result<Option<crate::extension_windows::HiddenWindow>, CommandError> {
+        use crate::extension_windows::{Hidden, HiddenWindow, Window};
+        let Some(windows) = self.driven_extension_windows() else {
+            return Err(driver_error(
+                ErrorCode::PolicyDenied,
+                "this extension is outside the session's approved extension window policy",
+            ));
+        };
+        let target = window.target_id();
+        let mut confirming = None;
+        loop {
+            if !matches!(windows.window(target), Some(Window::Opened { .. })) {
+                return Ok(windows.bound_tab(target, &self.session_id).err());
+            }
+            let read = self.site_tab_named_by(window).await?;
+            let named = read.named();
+            let hidden: HiddenWindow = match read {
+                SiteTab::Locked => return Ok(Some(Hidden::Locked.into())),
+                SiteTab::Several(_) => {
+                    windows.ambiguous(target, named.clone());
+                    return Ok(Some(HiddenWindow::new(Hidden::Ambiguous, named)));
+                }
+                SiteTab::Named { site, tabs } => {
+                    let [tab] = tabs.as_slice() else {
+                        windows.ambiguous(target, named.clone());
+                        return Ok(Some(HiddenWindow::new(Hidden::Ambiguous, named)));
+                    };
+                    if !self.owns_live_page(tab).await {
+                        return Ok(Some(HiddenWindow::new(Hidden::NotThisSession, named)));
+                    }
+                    let tab = crate::extension_windows::NamedTab {
+                        target: tab.clone(),
+                        site,
+                    };
+                    // The text must read the same twice before the window is bound.
+                    if confirming.as_ref() == Some(&tab) {
+                        return Ok(windows.bind(target, &self.session_id, tab).err());
+                    }
+                    confirming = Some(tab);
+                    tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
+                    continue;
+                }
+                SiteTab::None => Hidden::NamesNoSite.into(),
+            };
+            confirming = None;
+            if Instant::now() + EXTENSION_WINDOW_READ_INTERVAL >= deadline {
+                return Ok(Some(hidden));
+            }
+            tokio::time::sleep(EXTENSION_WINDOW_READ_INTERVAL).await;
+        }
+    }
+
+    /// The open tabs on the single site `window`'s visible text names.
+    async fn site_tab_named_by(&self, window: &Page) -> Result<SiteTab, CommandError> {
+        #[derive(serde::Deserialize)]
+        struct Read {
+            locked: bool,
+            text: String,
+        }
+        let read: Read = bounded_cdp(
+            window.evaluate(
+                "({locked: !!document.querySelector('input[type=password]'), \
+                  text: document.body ? document.body.innerText : ''})",
+            ),
+            command_failed,
+        )
+        .await?
+        .into_value()
+        .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
+        if read.locked {
+            return Ok(SiteTab::Locked);
+        }
+        let text = read.text.to_lowercase();
+        let browser = self.browser_handle().await?;
+        let tabs: Vec<(TargetId, String)> =
+            bounded_cdp(browser.execute(GetTargetsParams::default()), command_failed)
+                .await?
+                .result
+                .target_infos
+                .into_iter()
+                .filter(|target| target.r#type == "page" && &target.target_id != window.target_id())
+                .filter_map(|target| {
+                    crate::extension_windows::site_of(&target.url)
+                        .map(|site| (target.target_id, site))
+                })
+                .collect();
+        let named: HashSet<&str> = tabs
+            .iter()
+            .map(|(_, site)| site.as_str())
+            .filter(|site| crate::extension_windows::names_site(&text, site))
+            .collect();
+        if named.len() != 1 {
+            return Ok(if named.is_empty() {
+                SiteTab::None
+            } else {
+                let mut sites: Vec<String> = named.into_iter().map(str::to_owned).collect();
+                sites.sort();
+                SiteTab::Several(sites)
+            });
+        }
+        let site = named.into_iter().next().expect("one named site").to_owned();
+        let tabs = tabs
+            .into_iter()
+            .filter_map(|(tab, tab_site)| (tab_site == site).then_some(tab))
+            .collect();
+        Ok(SiteTab::Named { site, tabs })
+    }
+
+    async fn ensure_extension_window_access(&self, page: &Page) -> Result<(), CommandError> {
+        if let Some(url) = page.url().await.map_err(command_failed)? {
+            self.authorize_extension_window(page, &url).await?;
         }
         Ok(())
     }
@@ -1814,6 +2261,7 @@ impl ChromiumWorker {
     }
 
     async fn register_page(&self, page_id: PageId, page: Page) -> Result<PageId, CommandError> {
+        self.ensure_extension_window_access(&page).await?;
         let target = page.target_id().clone();
         let gate = self.target_gate(&target).await;
         let _target_guard = gate.lock().await;
@@ -2064,19 +2512,59 @@ impl ChromiumWorker {
     /// shared browser only pages opened from this session's pages do.
     /// Lazy (on `list_pages`) rather than a background listener: the only
     /// consumer is the listing itself.
-    async fn sync_untracked_pages(&self) -> Result<(), CommandError> {
+    /// Registers live pages this session owns. Returns why each listed window
+    /// it tried to bind stayed hidden.
+    async fn sync_untracked_pages(
+        &self,
+    ) -> Result<HashMap<TargetId, crate::extension_windows::HiddenWindow>, CommandError> {
+        let mut unbound = HashMap::new();
         let Ok(browser) = self.browser_handle().await else {
-            return Ok(());
+            return Ok(unbound);
         };
         let mut live = browser.pages().await.map_err(command_failed)?;
         let _discovery = self.creation_gate.lock().await;
         if self.shared_browser {
+            // A listed window opened without an opener, such as one that
+            // follows an approval with no click, joins once it names a site.
+            if let Some(windows) = self.driven_extension_windows() {
+                for page in &live {
+                    if page.opener_id().is_none()
+                        && matches!(
+                            windows.window(page.target_id()),
+                            Some(crate::extension_windows::Window::Opened { .. })
+                        )
+                        && page
+                            .url()
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|url| windows.allows(&url))
+                    {
+                        let deadline = windows.text_deadline(page.target_id());
+                        if let Ok(Some(hidden)) = self.bind_extension_window(page, deadline).await {
+                            unbound.insert(page.target_id().clone(), hidden);
+                        }
+                    }
+                }
+            }
+            let mut hidden = HashSet::new();
+            let mut extension_windows = HashSet::new();
+            for page in &live {
+                if self.ensure_extension_window_access(page).await.is_err() {
+                    hidden.insert(page.target_id().clone());
+                } else if is_extension_page(page).await {
+                    extension_windows.insert(page.target_id().clone());
+                }
+            }
+            live.retain(|page| !hidden.contains(page.target_id()));
             let mut owned: HashSet<TargetId> = self
                 .pages
                 .lock()
                 .await
                 .values()
+                .filter(|page| !hidden.contains(page.target_id()))
                 .map(|page| page.target_id().clone())
+                .chain(extension_windows)
                 .collect();
             // Follow opener chains: a popup of this session's popup is its too.
             loop {
@@ -2130,14 +2618,16 @@ impl ChromiumWorker {
                 // not a page of this session: skip it instead of failing the
                 // whole listing.
                 if let Err(error) = self.register_page(PageId::new(), page).await {
-                    if error.code == ErrorCode::NotFound || is_closed_page_message(&error.message) {
+                    if matches!(error.code, ErrorCode::NotFound | ErrorCode::PolicyDenied)
+                        || is_closed_page_message(&error.message)
+                    {
                         continue;
                     }
                     return Err(error);
                 }
             }
         }
-        Ok(())
+        Ok(unbound)
     }
     /// Reattach to the same browser process after the CDP websocket died
     /// without the process dying: check the child PID, connect a fresh
@@ -2208,13 +2698,14 @@ impl ChromiumWorker {
         if let Some(task) = self.destroyed_task.lock().await.take() {
             task.abort();
         }
-        if let Ok(mut events) = fresh.event_listener::<EventTargetDestroyed>().await {
-            let destroyed = self.destroyed_targets.clone();
-            *self.destroyed_task.lock().await = Some(tokio::spawn(async move {
-                while let Some(event) = events.next().await {
-                    destroyed.lock().await.insert(event.target_id.clone());
-                }
-            }));
+        if let Some(task) = watch_targets(
+            &fresh,
+            self.destroyed_targets.clone(),
+            self.extension_windows.clone(),
+        )
+        .await
+        {
+            *self.destroyed_task.lock().await = Some(task);
         }
         // Swap the fresh connection in, then reconcile the page registry.
         // The old page handles reference the dead browser's channels: each
@@ -2474,6 +2965,12 @@ impl crate::SessionSettings for ChromiumWorker {
         self.humanization_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    async fn set_extension_windows_enabled(&self, enabled: bool) -> Result<(), CommandError> {
+        self.extension_windows_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -2540,7 +3037,7 @@ impl crate::TabsEngine for ChromiumWorker {
     }
 
     async fn list_pages(&self, _command: &ListPagesCommand) -> Result<Vec<Evidence>, CommandError> {
-        self.sync_untracked_pages().await?;
+        let unbound = self.sync_untracked_pages().await?;
         let handles: Vec<(PageId, Page)> = self
             .pages
             .lock()
@@ -2560,7 +3057,15 @@ impl crate::TabsEngine for ChromiumWorker {
                 continue;
             }
             match page_evidence(page_id.clone(), &page).await {
-                Ok(evidence) => listed.push(evidence),
+                Ok(evidence) => {
+                    if self
+                        .authorize_extension_window(&page, &evidence.url)
+                        .await
+                        .is_ok()
+                    {
+                        listed.push(evidence);
+                    }
+                }
                 Err(_error)
                     if self
                         .destroyed_targets
@@ -2574,7 +3079,19 @@ impl crate::TabsEngine for ChromiumWorker {
             }
         }
         listed.sort_by_key(|page| page.page_id.0);
-        Ok(vec![Evidence::Pages { pages: listed }])
+        let mut evidence = vec![Evidence::Pages { pages: listed }];
+        if self.shared_browser {
+            evidence.extend(
+                self.hidden_extension_windows(unbound)
+                    .await
+                    .into_iter()
+                    .map(|(_, hidden)| Evidence::Configuration {
+                        name: "hiddenExtensionWindow".into(),
+                        value: hidden.message(),
+                    }),
+            );
+        }
+        Ok(evidence)
     }
 
     async fn confirmed_closed_pages(&self) -> Vec<PageId> {
@@ -2869,6 +3386,8 @@ impl crate::ObservationEngine for ChromiumWorker {
             .await
             .map_err(command_failed)?
             .unwrap_or_default();
+        // An extension window's field values and markup stay in the browser.
+        let extension_page = crate::extension_windows::is_extension_url(&url);
         let mut truncated = false;
         let (text, html, resolution) = if command
             .target
@@ -2885,7 +3404,7 @@ impl crate::ObservationEngine for ChromiumWorker {
                 Some(&browser),
             )
             .await?;
-            let text = if target.frame_path.is_empty() {
+            let text = if target.frame_path.is_empty() && !extension_page {
                 self.with_form_values(&page, page_id, text).await
             } else {
                 text
@@ -2897,7 +3416,11 @@ impl crate::ObservationEngine for ChromiumWorker {
             // Linux debug stack on the Northstar cookie/consent page.
             let (text, cut) = read_bounded_page_body_text(&page).await?;
             truncated = cut;
-            let text = self.with_form_values(&page, page_id, text).await;
+            let text = if extension_page {
+                text
+            } else {
+                self.with_form_values(&page, page_id, text).await
+            };
             let html = if command.include_html {
                 Some(page.content().await.map_err(command_failed)?)
             } else {
@@ -2913,8 +3436,13 @@ impl crate::ObservationEngine for ChromiumWorker {
                     command.target.as_ref(),
                 )
                 .await?;
-            let text = match resolved.value(&page).await {
-                Ok(Some(value)) if !value.is_empty() => value,
+            let value = if extension_page {
+                None
+            } else {
+                resolved.value(&page).await.ok().flatten()
+            };
+            let text = match value {
+                Some(value) if !value.is_empty() => value,
                 _ => resolved.listed_text(&page).await?,
             };
             let html = if command.include_html {
@@ -2924,6 +3452,7 @@ impl crate::ObservationEngine for ChromiumWorker {
             };
             (text, html, Some(resolved.evidence))
         };
+        let html = html.filter(|_| !extension_page);
         let mut evidence = vec![Evidence::Inspection {
             selector: command.selector.clone(),
             url,
@@ -2947,6 +3476,7 @@ impl crate::ObservationEngine for ChromiumWorker {
         command: &types::AccessibilitySnapshotCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        let extension_page = is_extension_page(&page).await;
         let max_nodes = command
             .max_nodes
             .unwrap_or(DEFAULT_A11Y_MAX_NODES)
@@ -3019,6 +3549,9 @@ impl crate::ObservationEngine for ChromiumWorker {
                 )
                 .await;
                 prepend_a11y_frame_path(&mut nodes, &frame_path);
+                if extension_page {
+                    withhold_a11y_values(&mut nodes);
+                }
                 return Ok(vec![Evidence::AccessibilitySnapshot {
                     page_id: page_id.clone(),
                     nodes,
@@ -3061,6 +3594,9 @@ impl crate::ObservationEngine for ChromiumWorker {
             )
             .await;
             prepend_a11y_frame_path(&mut nodes, &resolved.frame_path);
+            if extension_page {
+                withhold_a11y_values(&mut nodes);
+            }
             return Ok(vec![Evidence::AccessibilitySnapshot {
                 page_id: page_id.clone(),
                 nodes,
@@ -3105,6 +3641,9 @@ impl crate::ObservationEngine for ChromiumWorker {
                 Err(_) => false,
             }
         };
+        if extension_page {
+            withhold_a11y_values(&mut nodes);
+        }
         let mut evidence = vec![Evidence::AccessibilitySnapshot {
             page_id: page_id.clone(),
             nodes,
@@ -3148,6 +3687,21 @@ impl crate::ObservationEngine for ChromiumWorker {
         let mut snapshot =
             crate::form_snapshot::normalize_form_snapshot(page_id.clone(), raw, max_controls)?;
         snapshot.page_busy = !settled;
+        if is_extension_page(&page).await {
+            // An extension window's field text stays in the browser.
+            let controls = snapshot
+                .forms
+                .iter_mut()
+                .flat_map(|form| form.controls.iter_mut())
+                .chain(snapshot.unowned_controls.iter_mut());
+            for control in controls {
+                if let types::FormControlState::Text { value } = &control.state {
+                    control.state = types::FormControlState::Redacted {
+                        present: !value.is_empty(),
+                    };
+                }
+            }
+        }
         Ok(vec![Evidence::FormSnapshot { snapshot }])
     }
 
@@ -3187,6 +3741,10 @@ impl crate::ObservationEngine for ChromiumWorker {
         attribute: &str,
     ) -> Result<Option<String>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        // A field's `value` attribute can mirror what was typed into it.
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "read element attributes in").await);
+        }
         let browser = self.browser_handle().await?;
         resolve_browser_target(page_id, &page, "", Some(target), Some(&browser))
             .await?
@@ -3214,40 +3772,7 @@ impl crate::ObservationEngine for ChromiumWorker {
         y: f64,
     ) -> Result<Option<(String, String)>, CommandError> {
         let page = self.page_handle(page_id).await?;
-        let expression = format!(
-            r#"(() => {{
-const INTERACTIVE = "a,button,input,select,textarea,[role],[tabindex]";
-const IMPLICIT = {{a:"link",button:"button",input:"textbox",select:"combobox",textarea:"textbox"}};
-let el = document.elementFromPoint({x}, {y});
-if (!el) return null;
-const host = el.closest(INTERACTIVE) || el;
-let role = host.getAttribute("role") || IMPLICIT[host.tagName.toLowerCase()] || "";
-if (host.tagName === "INPUT" && !host.getAttribute("role")) {{
-  const t = (host.getAttribute("type") || "text").toLowerCase();
-  if (["button","submit","reset"].includes(t)) role = "button";
-  else if (t === "checkbox") role = "checkbox";
-  else if (t === "radio") role = "radio";
-  else if (t === "range") role = "slider";
-  else if (t === "search") role = "searchbox";
-}}
-let name = host.getAttribute("aria-label") || "";
-if (!name && host.hasAttribute("aria-labelledby")) {{
-  name = host.getAttribute("aria-labelledby").split(/\s+/).map(id => {{
-    const n = document.getElementById(id);
-    return n ? n.textContent.trim() : "";
-  }}).filter(Boolean).join(" ");
-}}
-if (!name && host.id) {{
-  const label = document.querySelector(`label[for="${{host.id}}"]`);
-  if (label) name = label.textContent.trim();
-}}
-if (!name) name = host.getAttribute("placeholder") || "";
-if (!name) name = host.getAttribute("title") || "";
-if (!name) name = (host.innerText || host.value || "").trim();
-if (!role && !name) return null;
-return [role, name.slice(0, 200)];
-}})()"#
-        );
+        let expression = crate::element_at_point_expression(x, y);
         let mut params = EvaluateParams::new(expression);
         params.return_by_value = Some(true);
         let value: serde_json::Value =
@@ -3260,9 +3785,15 @@ return [role, name.slice(0, 200)];
         if value.is_null() {
             return Ok(None);
         }
-        let pair: (String, String) = serde_json::from_value(value)
+        let (role, mut name): (String, String) = serde_json::from_value(value)
             .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
-        Ok(Some(pair))
+        // An unlabeled field is named by its value; an extension window's never is.
+        if matches!(role.as_str(), "textbox" | "searchbox" | "combobox")
+            && is_extension_page(&page).await
+        {
+            name.clear();
+        }
+        Ok(Some((role, name)))
     }
 
     async fn viewport_size(&self, page_id: &PageId) -> Result<(f64, f64), CommandError> {
@@ -3278,437 +3809,6 @@ return [role, name.slice(0, 200)];
     }
 }
 
-#[async_trait]
-impl crate::InputEngine for ChromiumWorker {
-    async fn click(
-        &self,
-        page_id: &PageId,
-        command: &ClickCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let page = self.page_handle(page_id).await?;
-        // One closed-session-shaped retry for the whole click, composed
-        // with (not replacing) the stale-target drift retry below: set the
-        // first time `recover_transient_click_loss` allows a retry, and
-        // never unset, so a second closed-session error anywhere in this
-        // click -- predispatch or inside `dispatch_click` -- just fails.
-        let mut closed_session_retried = false;
-        // One re-resolve for a target the page re-rendered away between
-        // resolution and dispatch: set the first time a pre-dispatch read
-        // of the resolved element fails `target detached`, and never unset,
-        // so a second detach just fails. Only the steps before
-        // `click_future` below consult it; nothing inside that future is
-        // retried on a detach, so a click that landed is never repeated.
-        let mut detach_retried = false;
-        // `attempt` bounds only the stale-target drift retry below (each
-        // drift continue increments it); the closed-session continues do
-        // not touch it, since that retry is bounded separately by
-        // `closed_session_retried`. A `for attempt in 0..=N` here would be
-        // unsound: a closed-session continue at `attempt == N` loops back
-        // without ever incrementing past the drift bound, so the compiler
-        // could not see the loop as bounded and an `unreachable!()` after
-        // it would be reachable. `loop` has no such fallthrough to guard.
-        let mut attempt: usize = 0;
-        loop {
-            // A target that is not on the page yet is the runtime's wait,
-            // before this call; only a target lost after resolution below
-            // re-resolves.
-            let resolved = match self
-                .resolve_target(page_id, &page, &command.selector, command.target.as_ref())
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(error) if should_retry_click_target_detach(detach_retried, &error) => {
-                    detach_retried = true;
-                    continue;
-                }
-                Err(error)
-                    if self
-                        .recover_transient_click_loss(
-                            page_id,
-                            ClickDispatchPhase::BeforePress,
-                            &error,
-                            &mut closed_session_retried,
-                        )
-                        .await =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            // A plain click on a download link otherwise vanishes: headless
-            // Chromium drops the file and the outcome carries no evidence.
-            // Route through the armed capture path so the file lands in the
-            // session's downloads with Download evidence.
-            match resolved.is_download_link(&page).await {
-                Ok(true) => {
-                    ensure_automatic_download_modifier_support(&command.modifiers)?;
-                    return crate::EventsEngine::click_and_wait_for_download(
-                        self,
-                        page_id,
-                        &ClickAndWaitForDownloadCommand {
-                            selector: command.selector.clone(),
-                            target: command.target.clone(),
-                            timeout_ms: 30_000,
-                        },
-                    )
-                    .await;
-                }
-                Ok(false) => {}
-                Err(error)
-                    if should_retry_plain_click_target_drift(command.boundary, attempt, &error) =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(PLAIN_CLICK_TARGET_DRIFT_DELAY).await;
-                    continue;
-                }
-                Err(error) if should_retry_click_target_detach(detach_retried, &error) => {
-                    detach_retried = true;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            let text = resolved.inner_text(&page).await.ok().flatten();
-            let _front = self.bring_page_to_front(&page).await;
-            let humanized = crate::SessionSettings::humanization_enabled(self);
-            // A coordinate-based dispatch, humanized or not, needs the target
-            // on-screen and out of any scrolled container's clip; best-effort,
-            // like `bring_page_to_front` above.
-            if let Err(error) = resolved.scroll_into_view(&page).await {
-                tracing::debug!(?error, "scroll-into-view before click dispatch failed");
-            }
-            // The last read of the resolved element, on both the humanized
-            // and the plain path; no input has been dispatched yet.
-            let target = match resolved.clickable_point(&page).await {
-                Ok(Some(point)) => point,
-                Ok(None) => {
-                    return Err(driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "target has no clickable point",
-                    ))
-                }
-                Err(error)
-                    if should_retry_plain_click_target_drift(command.boundary, attempt, &error) =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(PLAIN_CLICK_TARGET_DRIFT_DELAY).await;
-                    continue;
-                }
-                Err(error) if should_retry_click_target_detach(detach_retried, &error) => {
-                    detach_retried = true;
-                    continue;
-                }
-                Err(error)
-                    if self
-                        .recover_transient_click_loss(
-                            page_id,
-                            ClickDispatchPhase::BeforePress,
-                            &error,
-                            &mut closed_session_retried,
-                        )
-                        .await =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            match resolved.receives_pointer(&page).await {
-                Ok(hit) => {
-                    if let Err(error) = pointer_check(hit) {
-                        if should_retry_click_target_detach(detach_retried, &error) {
-                            detach_retried = true;
-                            continue;
-                        }
-                        return Err(error);
-                    }
-                }
-                Err(error) if should_retry_click_target_detach(detach_retried, &error) => {
-                    detach_retried = true;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            let mut click_future: std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<(), CommandError>> + Send + '_>,
-            > = if humanized {
-                Box::pin(self.humanized_click(&page, target, &command.modifiers))
-            } else {
-                Box::pin(self.dispatch_click_recovering_transient_loss(
-                    page_id,
-                    &page,
-                    target,
-                    command,
-                    &mut closed_session_retried,
-                ))
-            };
-            // A click that opens alert()/confirm()/prompt() blocks the
-            // renderer, so the click's own CDP round trip may never return
-            // a response. Race it against a dialog having opened on this
-            // page instead of waiting on it unconditionally.
-            let dialog = tokio::select! {
-                result = &mut click_future => {
-                    drop(click_future);
-                    match result {
-                        Ok(()) => {
-                            return Ok(vec![
-                                Evidence::Element {
-                                    selector: command.selector.clone(),
-                                    text,
-                                },
-                                resolved.evidence,
-                            ]);
-                        }
-                        Err(error)
-                            if should_retry_plain_click_target_drift(
-                                command.boundary,
-                                attempt,
-                                &error,
-                            ) =>
-                        {
-                            attempt += 1;
-                            tokio::time::sleep(PLAIN_CLICK_TARGET_DRIFT_DELAY).await;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                dialog = self.wait_for_pending_dialog(page_id) => dialog,
-            };
-            // A dialog opened while the click future was still resolving.
-            // The renderer is blocked showing it, so that future's own CDP
-            // round trip may never get a response — don't wait on it.
-            // The dialog firing is proof the click landed; report it right
-            // away so the caller can call `dialog` next.
-            drop(click_future);
-            return Ok(vec![
-                Evidence::Element {
-                    selector: command.selector.clone(),
-                    text,
-                },
-                resolved.evidence,
-                Evidence::Configuration {
-                    name: "dialogOpened".into(),
-                    value: format!("{}: {}", dialog.0, dialog.1),
-                },
-            ]);
-        }
-    }
-
-    async fn click_xy(
-        &self,
-        page_id: &PageId,
-        x: f64,
-        y: f64,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err(driver_error(
-                ErrorCode::InvalidRequest,
-                "vision click coordinates must be finite",
-            ));
-        }
-        let page = self.page_handle(page_id).await?;
-        page.click(Point { x, y })
-            .await
-            .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
-        Ok(vec![Evidence::Configuration {
-            name: "visionClick".into(),
-            value: format!("{x},{y}"),
-        }])
-    }
-
-    async fn type_text(
-        &self,
-        page_id: &PageId,
-        command: &TypeTextCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let page = self.page_handle(page_id).await?;
-        if let Some(expected) = &command.expected_url {
-            let current = page
-                .url()
-                .await
-                .map_err(command_failed)?
-                .unwrap_or_default();
-            if &current != expected {
-                return Err(driver_error(
-                    ErrorCode::VerificationFailed,
-                    format!("page URL is {current}, not the expected {expected}"),
-                ));
-            }
-        }
-        let resolved = match self
-            .resolve_target(page_id, &page, &command.selector, command.target.as_ref())
-            .await
-        {
-            Err(error) if error.code == ErrorCode::TargetAmbiguous => {
-                match command.target.as_ref().and_then(crate::textbox_target) {
-                    Some(textbox) => self
-                        .resolve_target(page_id, &page, &command.selector, Some(&textbox))
-                        .await
-                        .map_err(|_| error)?,
-                    None => return Err(error),
-                }
-            }
-            resolved => resolved?,
-        };
-        ensure_editable_control(&page, &resolved).await?;
-        let _front = self.bring_page_to_front(&page).await;
-        let mut humanization_evidence = None;
-        let mut replaced = false;
-        let (observed, control_kind) = if resolved.is_checkable(&page).await? {
-            let checked = command.value.parse::<bool>().map_err(|_| {
-                driver_error(
-                    ErrorCode::InvalidRequest,
-                    "checkable controls require a boolean value",
-                )
-            })?;
-            (
-                resolved.set_checked(&page, checked).await?.to_string(),
-                "checkable",
-            )
-        } else if resolved.is_select(&page).await? {
-            (
-                resolved.select_option(&page, &command.value).await?,
-                "select",
-            )
-        } else if crate::SessionSettings::humanization_enabled(self) {
-            refuse_dialog_covered_field(&page, &resolved).await?;
-            let synthesized = self
-                .humanized_type_text(&page, &resolved, &command.value, command.clear_first)
-                .await?;
-            humanization_evidence = Some(Evidence::Humanization {
-                engine: "behavioral-engine".to_owned(),
-                actions: synthesized.0,
-                synthesized_ms: synthesized.1,
-            });
-            replaced = synthesized.2;
-            // Enter in the text submits the form; when the page navigates
-            // the control is gone and cannot be read back.
-            let submitted_with_enter = command.value.contains(['\n', '\r']);
-            let read_back = if replaced {
-                resolved.focused_text(&page).await.map(Some)
-            } else {
-                resolved.value(&page).await
-            };
-            let observed = match read_back {
-                Ok(value) => value.unwrap_or_default(),
-                Err(_) if submitted_with_enter => command.value.replace(['\n', '\r'], ""),
-                Err(error) => return Err(error),
-            };
-            (observed, "text")
-        } else {
-            refuse_dialog_covered_field(&page, &resolved).await?;
-            // The field is read before a trailing Enter, which may submit
-            // and replace the page.
-            let text = command.value.trim_end_matches(['\n', '\r']);
-            replaced = resolved.type_text(&page, text, command.clear_first).await?;
-            let observed = if replaced {
-                resolved.focused_text(&page).await?
-            } else {
-                resolved.value(&page).await?.unwrap_or_default()
-            };
-            for _ in text.len()..command.value.len() {
-                resolved.press_enter(&page).await?;
-            }
-            (observed, "text")
-        };
-        // A replaced field is gone or inert; the replacement has no validity
-        // state of its own to report.
-        let validity = match resolved.form_control_validity(&page).await {
-            Ok(validity) => validity,
-            Err(_) if replaced || command.value.contains(['\n', '\r']) => {
-                crate::targeting::FormControlValidity {
-                    valid: true,
-                    validation_message: String::new(),
-                }
-            }
-            Err(error) => return Err(error),
-        };
-        let mut evidence = vec![
-            Evidence::Element {
-                selector: command.selector.clone(),
-                text: Some(observed),
-            },
-            Evidence::Configuration {
-                name: "typedControlKind".into(),
-                value: control_kind.into(),
-            },
-            Evidence::Configuration {
-                name: "formControlValid".into(),
-                value: validity.valid.to_string(),
-            },
-            Evidence::Configuration {
-                name: "formControlValidationMessage".into(),
-                value: validity.validation_message,
-            },
-            resolved.evidence,
-        ];
-        if replaced {
-            evidence.push(Evidence::Configuration {
-                name: "typedControlReplaced".into(),
-                value: "true".into(),
-            });
-        }
-        if let Some(humanization) = humanization_evidence {
-            evidence.push(humanization);
-        }
-        Ok(evidence)
-    }
-
-    async fn upload_files(
-        &self,
-        page_id: &PageId,
-        command: &UploadFilesCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let resolved_uploads = crate::upload::resolve_upload_sources(
-            &command.paths,
-            &self.upload_roots,
-            Some(&self.artifacts),
-            Some(&self.session_id),
-            Some(&self.download_dir),
-        )
-        .await?;
-        let page = self.page_handle(page_id).await?;
-        let browser = self.browser_handle().await?;
-        let resolved = resolve_target_with_visibility(
-            page_id,
-            &page,
-            &command.selector,
-            command.target.as_ref(),
-            false,
-            Some(&browser),
-        )
-        .await?;
-        let mut upload_cache = self.upload_cache.lock().await;
-        let resolved_uploads = upload_cache.prepare(resolved_uploads)?;
-        let paths = &resolved_uploads.paths;
-        let path_strings = paths
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        if let Some(encoded) = resolved.form_control(&page).await? {
-            refuse_shown_files_on_control(&encoded, &path_strings)?;
-        }
-        let digests = crate::upload::content_digests(paths)?;
-        upload_cache.commit(resolved_uploads);
-        resolved.set_files(&page, path_strings).await?;
-        Ok(vec![
-            Evidence::Upload {
-                selector: command.selector.clone(),
-                paths: crate::upload::opaque_upload_paths(&command.paths),
-                sha256: digests,
-            },
-            resolved.evidence,
-        ])
-    }
-
-    async fn control_action(
-        &self,
-        page_id: &PageId,
-        command: &ControlActionCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        crate::control_action_fill::run(self, page_id, command).await
-    }
-}
-
 pub(crate) struct ChromiumPreparedControl {
     page: Page,
     resolved: crate::targeting::ResolvedTarget,
@@ -3718,25 +3818,18 @@ pub(crate) struct ChromiumPreparedControl {
 impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
     type Prepared = ChromiumPreparedControl;
 
-    async fn read_snapshot(
+    async fn read_control_structure(
         &self,
         page_id: &PageId,
-        _after: bool,
-    ) -> Result<types::FormSnapshot, CommandError> {
+    ) -> Result<Vec<types::RevealedControl>, CommandError> {
         let page = self.page_handle(page_id).await?;
-        let value: serde_json::Value = page
-            .evaluate(crate::form_snapshot_expression(page_id))
+        let encoded: String = page
+            .evaluate(crate::form_structure_expression())
             .await
             .map_err(command_failed)?
             .into_value()
             .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
-        let encoded = value.as_str().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "form snapshot returned non-text JSON",
-            )
-        })?;
-        crate::decode_form_snapshot(page_id.clone(), encoded, 512)
+        crate::decode_form_structure(&encoded)
     }
 
     async fn resolve(
@@ -3777,13 +3870,13 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         target: &FormControlTarget,
         require_visible: bool,
         activated: bool,
-    ) -> Result<Option<types::FormControl>, CommandError> {
+    ) -> Result<Option<(ChromiumPreparedControl, types::FormControl)>, CommandError> {
         let prepared = match self.resolve(page_id, target, require_visible).await {
             Ok(prepared) => prepared,
             Err(_) => return Ok(None),
         };
         match self.describe(&prepared, target).await {
-            Ok(control) => Ok(control),
+            Ok(control) => Ok(control.map(|control| (prepared, control))),
             Err(_) if activated => Ok(None),
             Err(error) => Err(error),
         }
@@ -3797,6 +3890,10 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         Ok(())
     }
 
+    async fn leave(&self, prepared: &ChromiumPreparedControl) -> Result<bool, CommandError> {
+        prepared.resolved.leave(&prepared.page).await
+    }
+
     async fn type_text(
         &self,
         _page_id: &PageId,
@@ -3805,14 +3902,7 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         value: &str,
         clear_first: bool,
     ) -> Result<(), CommandError> {
-        refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
-        if prepared
-            .resolved
-            .close_foreign_popup(&prepared.page)
-            .await?
-        {
-            refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
-        }
+        clear_way_to_field(prepared).await?;
         if crate::SessionSettings::humanization_enabled(self) {
             self.humanized_type_text(&prepared.page, &prepared.resolved, value, clear_first)
                 .await?;
@@ -3848,6 +3938,7 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         kind: types::FormControlKind,
     ) -> Result<String, CommandError> {
         if crate::presses_options(kind) {
+            clear_way_to_field(prepared).await?;
             prepared
                 .resolved
                 .select_combobox_option(&prepared.page, value)
@@ -4104,40 +4195,83 @@ impl crate::EventsEngine for ChromiumWorker {
         tokio::time::timeout_at(deadline.into(), press(&opener, &resolved))
             .await
             .map_err(|_| timeout_error(command.timeout_ms))??;
-        let event =
+        let driven = self.driven_extension_windows();
+        // Why a listed window without an opener stayed hidden while waiting.
+        let mut hidden = None;
+        let mut opened = None;
+        let waited =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
                 loop {
                     let event = events.next().await.ok_or_else(|| {
                         driver_error(ErrorCode::BrowserCommandFailed, "popup event stream closed")
                     })?;
-                    if event.target_info.opener_id.as_ref() == Some(&opener_target)
-                        && event.target_info.r#type == "page"
-                    {
-                        return Ok::<_, CommandError>(event);
+                    let created = &event.target_info;
+                    if created.r#type != "page" {
+                        continue;
+                    }
+                    if created.opener_id.as_ref() == Some(&opener_target) {
+                        return Ok::<_, CommandError>((event, None));
+                    }
+                    let Some(windows) = driven else { continue };
+                    if created.opener_id.is_some() || !windows.allows(&created.url) {
+                        continue;
+                    }
+                    windows.opened(&created.target_id);
+                    opened = Some(created.target_id.clone());
+                    let Some(window) =
+                        wait_for_page(&browser, &mut destroyed, &created.target_id).await?
+                    else {
+                        continue;
+                    };
+                    match self.bind_extension_window(&window, deadline).await {
+                        Ok(None) => return Ok((event, Some(window))),
+                        Ok(Some(reason)) => hidden = Some(reason.error()),
+                        Err(error) => hidden = Some(error),
                     }
                 }
             })
-            .await
-            .map_err(|_| timeout_error(command.timeout_ms))??;
-        let mut popup_id = PageId::new();
-        let popup = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
-            loop {
-                tokio::select! {
-                    event_destroyed = destroyed.next() => {
-                        let event_destroyed = event_destroyed.ok_or_else(|| driver_error(ErrorCode::BrowserCommandFailed, "popup destruction event stream closed"))?;
-                        if event_destroyed.target_id == event.target_info.target_id {
-                            return Ok::<_, CommandError>(None);
-                        }
-                    }
-                    pages = browser.pages() => {
-                        if let Some(page) = pages.map_err(command_failed)?.into_iter().find(|page| page.target_id() == &event.target_info.target_id) {
-                            return Ok(Some(page));
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
+            .await;
+        let (event, bound) = match waited {
+            Ok(result) => result?,
+            Err(_) => {
+                if let Some(error) = hidden {
+                    return Err(error);
                 }
+                if driven.is_none() || !self.shared_browser {
+                    return Err(timeout_error(command.timeout_ms));
+                }
+                let open = tokio::time::timeout(
+                    POPUP_DIAGNOSTIC_TIMEOUT,
+                    self.hidden_extension_windows(HashMap::new()),
+                )
+                .await
+                .unwrap_or_default();
+                // The window the click opened, cut off while it was being read.
+                if let Some((_, reason)) = open
+                    .iter()
+                    .find(|(target, _)| Some(target) == opened.as_ref())
+                {
+                    return Err(reason.error());
+                }
+                // An extension can show the request in a window it already had open.
+                let open: Vec<_> = open.into_iter().map(|(_, reason)| reason).collect();
+                return Err(if open.is_empty() {
+                    timeout_error(command.timeout_ms)
+                } else {
+                    crate::extension_windows::no_new_window_error(command.timeout_ms, &open)
+                });
             }
-        }).await.map_err(|_| timeout_error(command.timeout_ms))??;
+        };
+        let mut popup_id = PageId::new();
+        let popup = match bound {
+            Some(window) => Some(window),
+            None => tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                wait_for_page(&browser, &mut destroyed, &event.target_info.target_id),
+            )
+            .await
+            .map_err(|_| timeout_error(command.timeout_ms))??,
+        };
         let Some(popup) = popup else {
             self.forget_closed_page(&popup_id, &event.target_info.target_id)
                 .await;
@@ -4210,6 +4344,10 @@ impl crate::EventsEngine for ChromiumWorker {
             },
             Err(_) => (event.target_info.url.clone(), String::new()),
         };
+        if let Err(error) = self.authorize_extension_window(&popup, &url).await {
+            self.unregister_page(&popup_id).await;
+            return Err(error);
+        }
         if popup.is_closed() {
             self.forget_closed_page(&popup_id, &event.target_info.target_id)
                 .await;
@@ -4236,6 +4374,9 @@ impl crate::EventsEngine for ChromiumWorker {
         command: &ClickAndWaitForDownloadCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "download files from").await);
+        }
         let browser = self.browser_handle().await?;
         let _front = self.bring_page_to_front(&page).await;
         let resolved = self
@@ -4376,6 +4517,9 @@ impl crate::CaptureEngine for ChromiumWorker {
         command: &types::PrintToPdfCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "print").await);
+        }
         if let Some(scale) = command.scale {
             if !(0.1..=2.0).contains(&scale) {
                 return Err(driver_error(
@@ -4415,6 +4559,7 @@ impl crate::CaptureEngine for ChromiumWorker {
     async fn screenshot_bytes(&self, page_id: &PageId) -> Result<Vec<u8>, CommandError> {
         let page = self.page_handle(page_id).await?;
         let _front = self.bring_page_to_front(&page).await;
+        let mask = mask_extension_fields(&page).await?;
         let bytes = page
             .screenshot(
                 ScreenshotParams::builder()
@@ -4422,7 +4567,9 @@ impl crate::CaptureEngine for ChromiumWorker {
                     .build(),
             )
             .await
-            .map_err(screenshot_error)?;
+            .map_err(screenshot_error);
+        unmask_extension_fields(&page, mask).await;
+        let bytes = bytes?;
         if bytes.len() > MAX_VISION_SCREENSHOT_BYTES {
             return Err(driver_error(
                 ErrorCode::ScreenshotCaptureFailed,
@@ -4440,7 +4587,49 @@ impl crate::CaptureEngine for ChromiumWorker {
         let page = self.page_handle(page_id).await?;
         let _front = self.bring_page_to_front(&page).await;
         let captured_at = types::WireTimestamp::now();
-        let (bytes, resolution) = match &command.mode {
+        let mask = mask_extension_fields(&page).await?;
+        let captured = self.capture_png(page_id, &page, &command.mode).await;
+        unmask_extension_fields(&page, mask).await;
+        let (bytes, resolution) = captured?;
+        let bytes = command
+            .max_edge
+            .and_then(|edge| artifact_store::image::shrink_png(&bytes, edge))
+            .unwrap_or(bytes);
+        let record = self
+            .artifacts
+            .put_png(&self.session_id, page_id, &bytes)
+            .await
+            .map_err(|error| driver_error(ErrorCode::ScreenshotCaptureFailed, error))?;
+        let mut evidence = vec![Evidence::Screenshot {
+            artifact_id: record.artifact_id,
+            media_type: record.media_type,
+            width: record.width,
+            height: record.height,
+            bytes: record.bytes,
+            sha256: record.sha256,
+            origin: types::ScreenshotOrigin {
+                session_id: Some(self.session_id.clone()),
+                workflow_id: None,
+                page_id: Some(page_id.clone()),
+                url: page.url().await.ok().flatten(),
+                captured_at: Some(captured_at),
+            },
+        }];
+        if let Some(resolution) = resolution {
+            evidence.push(resolution);
+        }
+        Ok(evidence)
+    }
+}
+
+impl ChromiumWorker {
+    async fn capture_png(
+        &self,
+        page_id: &PageId,
+        page: &Page,
+        mode: &ScreenshotMode,
+    ) -> Result<(Vec<u8>, Option<Evidence>), CommandError> {
+        let captured = match mode {
             ScreenshotMode::Viewport => (
                 bounded_cdp(
                     page.screenshot(
@@ -4467,10 +4656,8 @@ impl crate::CaptureEngine for ChromiumWorker {
                 None,
             ),
             ScreenshotMode::Element { target } => {
-                let resolved = self
-                    .resolve_target(page_id, &page, "", Some(target))
-                    .await?;
-                let bytes = bounded_cmd(resolved.screenshot(&page)).await?;
+                let resolved = self.resolve_target(page_id, page, "", Some(target)).await?;
+                let bytes = bounded_cmd(resolved.screenshot(page)).await?;
                 (bytes, Some(resolved.evidence))
             }
             ScreenshotMode::Clip {
@@ -4501,34 +4688,35 @@ impl crate::CaptureEngine for ChromiumWorker {
                 )
             }
         };
-        let bytes = command
-            .max_edge
-            .and_then(|edge| artifact_store::image::shrink_png(&bytes, edge))
-            .unwrap_or(bytes);
-        let record = self
-            .artifacts
-            .put_png(&self.session_id, page_id, &bytes)
-            .await
-            .map_err(|error| driver_error(ErrorCode::ScreenshotCaptureFailed, error))?;
-        let mut evidence = vec![Evidence::Screenshot {
-            artifact_id: record.artifact_id,
-            media_type: record.media_type,
-            width: record.width,
-            height: record.height,
-            bytes: record.bytes,
-            sha256: record.sha256,
-            origin: types::ScreenshotOrigin {
-                session_id: Some(self.session_id.clone()),
-                workflow_id: None,
-                page_id: Some(page_id.clone()),
-                url: page.url().await.ok().flatten(),
-                captured_at: Some(captured_at),
-            },
-        }];
-        if let Some(resolution) = resolution {
-            evidence.push(resolution);
-        }
-        Ok(evidence)
+        Ok(captured)
+    }
+}
+
+/// Covers an extension window's fields before it is captured. Returns the
+/// script that removes the covers; `None` for any other page. A window whose
+/// fields cannot be covered is not captured.
+async fn mask_extension_fields(page: &Page) -> Result<Option<String>, CommandError> {
+    if !is_extension_page(page).await {
+        return Ok(None);
+    }
+    let (install, cleanup) = crate::corpus_mask_scripts(&uuid::Uuid::new_v4().to_string());
+    let covered = bounded_cdp(page.evaluate(install), command_failed)
+        .await
+        .ok()
+        .and_then(|result| result.into_value::<bool>().ok());
+    if covered != Some(true) {
+        unmask_extension_fields(page, Some(cleanup)).await;
+        return Err(driver_error(
+            ErrorCode::ScreenshotCaptureFailed,
+            "the extension window's fields could not be covered, so it was not captured",
+        ));
+    }
+    Ok(Some(cleanup))
+}
+
+async fn unmask_extension_fields(page: &Page, cleanup: Option<String>) {
+    if let Some(cleanup) = cleanup {
+        let _ = bounded_cdp(page.evaluate(cleanup), command_failed).await;
     }
 }
 
@@ -4640,9 +4828,14 @@ impl crate::JavaScriptEngine for ChromiumWorker {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             // Page lookup can reattach through CDP; it belongs to the same budget.
             let page = self.page_handle(page_id).await?;
+            if is_extension_page(&page).await {
+                return Err(extension_page_refusal(&page, "run scripts in").await);
+            }
             let mut params = EvaluateParams::new(command.expression.clone());
             params.await_promise = Some(command.await_promise);
             params.return_by_value = Some(true);
+            // As from a click: a caller's window.open passes the popup blocker.
+            params.user_gesture = Some(true);
             let value: serde_json::Value = page
                 .evaluate(params)
                 .await
@@ -4773,6 +4966,9 @@ impl WaitDom for ChromiumWaitDom<'_> {
 
     async fn text(&self, target: &TargetSpec, is_value: bool) -> Result<TextProbe, CommandError> {
         let page = self.page;
+        if is_value && is_extension_page(page).await {
+            return Err(extension_page_refusal(page, "wait on field values in").await);
+        }
         if !is_value && is_page_scoped_text_target(target) {
             let value = read_page_scoped_text(self.browser, self.page_id, page, target).await?;
             return Ok(TextProbe::Values(vec![value]));
@@ -5201,23 +5397,6 @@ fn navigation_failed(url: &str, error: chromiumoxide::error::CdpError) -> Comman
     driver_error(ErrorCode::BrowserCommandFailed, error)
 }
 
-/// Refuses typing into a target that does not take text, before any key is
-/// dispatched.
-async fn ensure_editable_control(
-    page: &Page,
-    resolved: &crate::targeting::ResolvedTarget,
-) -> Result<(), CommandError> {
-    if resolved.accepts_text(page).await? {
-        return Ok(());
-    }
-    Err(CommandError {
-        code: ErrorCode::InvalidRequest,
-        message: "target is not an editable control (disabled, readonly, hidden, or not a text/select/checkable control)".into(),
-        layer: ErrorLayer::Driver,
-        retryable: false,
-    })
-}
-
 /// Text entry refuses a field an open dialog covers, as a click on it would be.
 async fn refuse_dialog_covered_field(
     page: &Page,
@@ -5232,6 +5411,20 @@ async fn refuse_dialog_covered_field(
         layer: ErrorLayer::Driver,
         retryable: false,
     })
+}
+
+/// Before keys or a press reach the field: refuses a field a dialog covers
+/// and closes a menu another control left open over it.
+async fn clear_way_to_field(prepared: &ChromiumPreparedControl) -> Result<(), CommandError> {
+    refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
+    if prepared
+        .resolved
+        .close_foreign_popup(&prepared.page)
+        .await?
+    {
+        refuse_dialog_covered_field(&prepared.page, &prepared.resolved).await?;
+    }
+    Ok(())
 }
 
 fn screenshot_error(error: chromiumoxide::error::CdpError) -> CommandError {
@@ -5759,6 +5952,20 @@ fn snapshot_iframe_owners(
     owners
 }
 
+/// An extension window's field contents stay in the browser: each present
+/// value reads `[redacted]` and the text a text field renders is dropped.
+fn withhold_a11y_values(nodes: &mut [types::AccessibilityNode]) {
+    for node in nodes {
+        if node.value.is_some() {
+            node.value = Some("[redacted]".to_owned());
+        }
+        if matches!(node.role.as_deref(), Some("textbox" | "searchbox")) {
+            node.children.clear();
+        }
+        withhold_a11y_values(&mut node.children);
+    }
+}
+
 /// Collapses Chrome's flat AXNode list into the engine-shared compact tree.
 /// Nodes Chrome marks ignored are skipped (their children are re-parented
 /// upward); generic containers without names are kept only as structure.
@@ -5783,45 +5990,66 @@ async fn name_fields_by_placeholder(
             .and_then(|value| value.as_str())
             .map(str::to_owned)
     };
-    for node in nodes.iter_mut() {
-        let unnamed_field = !node.ignored
-            && text(&node.role)
-                .is_some_and(|role| matches!(role.as_str(), "textbox" | "searchbox" | "combobox"))
-            && text(&node.name).is_none_or(|name| name.trim().is_empty());
-        let Some(backend_node_id) = node.backend_dom_node_id.filter(|_| unnamed_field) else {
-            continue;
-        };
-        let Ok(described) = page
-            .execute(
-                chromiumoxide::cdp::browser_protocol::dom::DescribeNodeParams::builder()
-                    .backend_node_id(backend_node_id)
-                    .depth(0)
-                    .build(),
-            )
-            .await
-        else {
-            continue;
-        };
-        let element = described.result.node;
-        if !matches!(element.local_name.as_str(), "input" | "textarea") {
-            continue;
-        }
-        let placeholder = element
-            .attributes
-            .as_deref()
-            .and_then(|attributes| {
-                attributes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .find(|[name, _]| name == "placeholder")
-                    .map(|[_, value]| value.trim().to_owned())
-            })
-            .filter(|placeholder| !placeholder.is_empty());
-        if let Some(placeholder) = placeholder {
-            let mut name = AxValue::new(AxValueType::ComputedString);
-            name.value = Some(serde_json::Value::String(placeholder));
-            node.name = Some(name);
+    let targets: Vec<(
+        usize,
+        chromiumoxide::cdp::browser_protocol::dom::BackendNodeId,
+    )> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let unnamed_field = !node.ignored
+                && text(&node.role).is_some_and(|role| {
+                    matches!(role.as_str(), "textbox" | "searchbox" | "combobox")
+                })
+                && text(&node.name).is_none_or(|name| name.trim().is_empty());
+            node.backend_dom_node_id
+                .filter(|_| unnamed_field)
+                .map(|backend_node_id| (index, backend_node_id))
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    const BATCH_SIZE: usize = 16;
+    for chunk in targets.chunks(BATCH_SIZE) {
+        let described =
+            futures::future::join_all(chunk.iter().map(|&(index, backend_node_id)| async move {
+                let result = page
+                    .execute(
+                        chromiumoxide::cdp::browser_protocol::dom::DescribeNodeParams::builder()
+                            .backend_node_id(backend_node_id)
+                            .depth(0)
+                            .build(),
+                    )
+                    .await;
+                (index, result)
+            }))
+            .await;
+        for (index, result) in described {
+            let Ok(described) = result else {
+                continue;
+            };
+            let element = described.result.node;
+            if !matches!(element.local_name.as_str(), "input" | "textarea") {
+                continue;
+            }
+            let placeholder = element
+                .attributes
+                .as_deref()
+                .and_then(|attributes| {
+                    attributes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .find(|[name, _]| name == "placeholder")
+                        .map(|[_, value]| value.trim().to_owned())
+                })
+                .filter(|placeholder| !placeholder.is_empty());
+            if let Some(placeholder) = placeholder {
+                let mut name = AxValue::new(AxValueType::ComputedString);
+                name.value = Some(serde_json::Value::String(placeholder));
+                nodes[index].name = Some(name);
+            }
         }
     }
 }
@@ -6633,24 +6861,10 @@ mod tests {
         snapshot_iframe_owners, text_matches, validate_clip, wait_should_retry_replaced_context,
         ChromiumWorker, ClickDispatchPhase, HttpBridgeState,
     };
-    use crate::targeting::ACCEPTS_TEXT_SCRIPT;
     use types::{
         ClickModifier, CommandError, ErrorCode, ErrorLayer, InspectCommand, PageId, SessionId,
         TargetSpec, TextMatch, WorkerId,
     };
-
-    #[test]
-    fn editable_control_check_js_covers_every_required_guard() {
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("!el.disabled"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("el.closest('fieldset[disabled]')"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLInputElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("!el.readOnly"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("'hidden'"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("'file'"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLTextAreaElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("HTMLSelectElement"));
-        assert!(ACCEPTS_TEXT_SCRIPT.contains("el.isContentEditable"));
-    }
 
     #[test]
     fn driver_error_retryable_matches_the_failure_class() {
@@ -6951,6 +7165,8 @@ mod tests {
             fingerprint_enabled: super::AtomicBool::new(fingerprint.enabled),
             fingerprint_plan: super::Mutex::new(None),
             humanization_enabled: super::AtomicBool::new(false),
+            extension_windows: None,
+            extension_windows_enabled: super::AtomicBool::new(false),
             typing_simulator: super::TypingSimulator::new(behavioral.typing.clone()),
             mouse_simulator: super::BezierMouseSimulator::new(behavioral.mouse.clone()),
             session_jitter: behavioral.session_jitter,

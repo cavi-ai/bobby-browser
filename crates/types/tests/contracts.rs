@@ -733,6 +733,7 @@ fn execution_policy_defaults_to_deny() {
     assert!(!default.fingerprint);
     assert!(!default.humanize);
     assert!(!default.password_manager);
+    assert!(!default.extension_windows);
 
     // Asserting the whole object, not just the flags read above, is what makes
     // this a deny-by-default guard rather than a spot check: a new privileged
@@ -745,7 +746,8 @@ fn execution_policy_defaults_to_deny() {
             "visionAssist": false,
             "fingerprint": false,
             "humanize": false,
-            "passwordManager": false
+            "passwordManager": false,
+            "extensionWindows": false
         })
     );
     for (name, flag) in value.as_object().expect("policy is an object") {
@@ -881,6 +883,7 @@ fn intent_commands_round_trip_and_classes() {
 #[test]
 fn follow_intent_class_is_driven_by_the_caller_supplied_boundary_flag() {
     let plain_follow = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Details".into(),
         hints: IntentHints::default(),
         expected_destination: WaitForCommand {
@@ -894,6 +897,7 @@ fn follow_intent_class_is_driven_by_the_caller_supplied_boundary_flag() {
     assert_eq!(plain_follow.class(), CommandClass::Reconciliable);
 
     let boundary_follow = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Sign out".into(),
         hints: IntentHints::default(),
         expected_destination: WaitForCommand {
@@ -927,6 +931,7 @@ fn follow_runtime_command_envelope_golden_json() {
             .parse::<types::WireTimestamp>()
             .unwrap(),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: None,
             purpose: "Details".into(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {

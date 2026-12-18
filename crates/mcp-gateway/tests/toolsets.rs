@@ -259,6 +259,18 @@ async fn selecting_a_phase_changes_what_is_advertised() {
     assert!(names.contains(&"a11y_snapshot".to_owned()));
     assert!(names.contains(&"click".to_owned()));
     assert!(names.contains(&"intent_follow".to_owned()));
+    for name in ["form_snapshot", "inspect", "intent_dismiss_obstruction"] {
+        assert!(
+            names.iter().any(|tool| tool == name),
+            "explore omits {name}"
+        );
+    }
+    for name in ["session_create", "page_open", "page_activate", "page_list"] {
+        assert!(
+            !names.iter().any(|tool| tool == name),
+            "explore lists {name}"
+        );
+    }
     assert!(
         !names.contains(&"intent_fill".to_owned())
             && !names.contains(&"command_execute".to_owned()),

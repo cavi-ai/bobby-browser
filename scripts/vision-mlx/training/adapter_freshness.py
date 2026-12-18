@@ -32,70 +32,28 @@ import sys
 import tempfile
 from pathlib import Path
 
-from model_promotion import PROMOTION_FLOORS, build_assessment
+from selector_metrics import validate_metrics
+from model_promotion import PROMOTION_FLOORS, adapter_digest, build_assessment, sha256_file
 
 HERE = Path(__file__).parent
 
 SUITES = {
-    "corpus": {
-        # input supplied via --corpus
-        "floors": {
-            # Catastrophe bands, not best-observed cells. The load-bearing
-            # signal is production-negative recall (real escalations) —
-            # floored at 100%. The aggregate abstain recall includes the
-            # scripted-ambiguous singleton class, which flaps 66-100%
-            # between identical-config retrains at this corpus scale, so its
-            # floor marks the collapse band, not the best run.
-            "element_accuracy": 0.98,
-            "abstain_recall_production": 1.0,
-            # Singleton classes (boundary probes, absent-target
-            # probes) flap by construction at n=1-2 per phrasing; the floor
-            # proves the class is alive without pretending a coin flip is a
-            # regression.
-            "abstain_recall_singletons": 0.5,
-            "abstain_precision": 0.95,
-        },
-    },
-    "paraphrase": {
-        "input": "data/paraphrase-probe.jsonl",
-        "floors": {
-            "element_accuracy": 0.85,  # of answered
-            "abstain_rate_positive": None,  # informational
-        },
-    },
-    "contrastive": {
-        "input": "data/contrastive-probe.jsonl",
-        "floors": {
-            "element_accuracy": 1.00,  # disambiguated rows must all resolve
-            # 2/3 ambiguous rows abstained is the flap floor for a healthy
-            # adapter; 0/3 is the no-abstention failure mode.
-            "abstain_recall": 0.66,
-            # False abstains on disambiguated rows are the safety signal
-            # that never flaps — hold it at 100%.
-            "abstain_precision": 1.00,
-        },
-    },
-    "heldout": {
-        # input supplied via --heldout: journeys absent from the training
-        # corpus. Abstention is reported, not gated.
-        "floors": {
-            "element_accuracy": 0.98,
-            "abstain_recall": None,
-            "abstain_precision": None,
-        },
-    },
+    "corpus": {},
+    "paraphrase": {"input": "data/paraphrase-probe.jsonl"},
+    "contrastive": {"input": "data/contrastive-probe.jsonl"},
+    "heldout": {},
 }
 
 for _suite_name, _promotion_floors in PROMOTION_FLOORS.items():
-    SUITES[_suite_name]["floors"].update(_promotion_floors)
+    SUITES[_suite_name]["floors"] = _promotion_floors
 
 
 def run_suite(model, adapter, input_path, workdir):
-    out_dir = tempfile.mkdtemp(prefix="freshness-")
-    # Convention bridge: v1_provider (mlx_lm.load) takes the adapter
-    # DIRECTORY; evaluate_adapter (mx.load) takes the .safetensors FILE.
-    if adapter and Path(adapter).is_dir():
-        adapter = str(Path(adapter) / "adapters.safetensors")
+    with tempfile.TemporaryDirectory(prefix="freshness-") as out_dir:
+        return _evaluate(model, adapter, input_path, workdir, out_dir)
+
+
+def _evaluate(model, adapter, input_path, workdir, out_dir):
     cmd = [
         sys.executable,
         str(HERE / "evaluate_adapter.py"),
@@ -120,11 +78,15 @@ def run_suite(model, adapter, input_path, workdir):
 
 def check(suite, metrics, floors):
     failures = []
+    try:
+        validate_metrics(metrics)
+    except ValueError as error:
+        failures.append(str(error))
     for metric, floor in floors.items():
         if floor is None:
             continue
         value = metrics.get(metric)
-        if value is None:
+        if type(value) not in (int, float) or not 0 <= value <= 1:
             failures.append(f"{metric}: missing (floor {floor})")
         elif value < floor:
             failures.append(f"{metric}: {value:.4f} below floor {floor}")
@@ -139,6 +101,7 @@ def write_promotion_assessment(
     metrics_by_suite,
     output_path,
     heldout_path,
+    evaluated_identity=None,
 ):
     suites = {
         name: {
@@ -155,6 +118,12 @@ def write_promotion_assessment(
         suites,
         heldout_path,
     )
+    if evaluated_identity is not None:
+        adapter_sha, input_sha = evaluated_identity
+        if (assessment["adapter"]["sha256"] != adapter_sha
+                or assessment["heldout"]["sha256"] != input_sha["heldout"]
+                or assessment["corpus"]["sha256"] != input_sha["corpus"]):
+            raise ValueError("assessment inputs changed since evaluation")
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(assessment, sort_keys=True, indent=2) + "\n")
@@ -192,9 +161,17 @@ def main():
     workdir = Path.cwd()
     all_failures = {}
     metrics_by_suite = {}
-    for name in args.suites:
+    inputs = {
+        name: {"corpus": args.corpus, "heldout": args.heldout}.get(name) or SUITES[name]["input"]
+        for name in args.suites
+    }
+
+    def identity():
+        return adapter_digest(args.adapter), {name: sha256_file(path) for name, path in inputs.items()}
+
+    started = identity()
+    for name, input_path in inputs.items():
         suite = SUITES[name]
-        input_path = {"corpus": args.corpus, "heldout": args.heldout}.get(name) or suite["input"]
         print(f"[{name}] evaluating {input_path} ...", flush=True)
         metrics = run_suite(args.model, args.adapter, input_path, workdir)
         metrics_by_suite[name] = metrics
@@ -208,6 +185,8 @@ def main():
         if failures:
             all_failures[name] = failures
 
+    if identity() != started:
+        raise SystemExit("adapter or suite data changed during evaluation")
     if all_failures:
         print("\nFRESHNESS GATE FAILED:")
         for name, failures in all_failures.items():
@@ -223,6 +202,7 @@ def main():
             metrics_by_suite,
             args.report,
             args.heldout,
+            evaluated_identity=started,
         )
         print(f"promotion assessment: {args.report}")
     print("\nfreshness gate: all suites pass")

@@ -62,7 +62,6 @@ macro_rules! every_case {
             locate_miss_marks_a_hidden_control,
             covered_intent_names_the_covering_dialog,
             omitted_controls_need_a_whole_tree,
-            intent_extract_reads_href_and_attributes,
             hidden_state_holds_for_a_removed_control,
             text_wait_follows_a_replaced_target,
             intent_follow_reports_a_dialog_that_opened,
@@ -81,6 +80,7 @@ macro_rules! every_case {
             concurrent_scoped_snapshots_resolve_their_own_targets,
             fill_clears_controls_the_form_snapshot_cannot_name,
             typing_follows_focus_into_a_swapped_editor,
+            type_text_rejects_noneditable_controls_before_dispatch,
             dismiss_closes_an_overlay_framed_from_another_site,
             snapshot_lists_controls_inside_a_frame_from_another_site,
             scoped_snapshot_reads_a_frame_from_another_site,
@@ -105,6 +105,48 @@ macro_rules! every_case {
             a_wrong_code_fails_without_echoing_it,
             a_completed_form_and_submit_attach_a_compact_screenshot,
             screenshots_and_submits_carry_the_caller_key,
+            iframe_scoped_targets_reach_the_second_frame,
+            iframe_scoped_snapshot_descends_into_child_frames,
+            scoped_snapshot_frame_targets_reach_the_second_frame,
+            scoped_snapshot_targets_preserve_parent_frame_paths,
+            scoped_snapshot_in_frame_descends_into_child_frames,
+            password_manager_fill_never_touches_the_field,
+            password_manager_fill_requires_the_session_opt_in,
+            password_manager_fill_completes_on_a_field_the_manager_filled,
+            password_manager_fill_keeps_distinct_form_owners_separate,
+            set_text_closes_a_frame_menu_that_takes_the_fields_focus,
+            a_split_code_with_one_named_box_takes_the_code,
+            a_code_field_that_submits_itself_completes,
+            a_fill_only_code_requires_readback,
+            leaving_a_split_code_step_early_fails_verification,
+            disappearing_unnamed_code_boxes_require_a_verified_outcome,
+            named_dismissal_checks_its_own_dialog,
+            named_dismissal_rejects_multiple_associated_dialogs,
+            select_one_picks_the_exact_option_of_an_aria_combobox,
+            editable_regions_read_back_their_typed_text,
+            type_text_replaces_a_prefilled_value,
+            an_exact_name_outranks_one_with_a_required_marker,
+            complete_form_honors_a_field_ordinal,
+            text_boxes_pick_a_suggestion_without_a_role,
+            a_combobox_without_the_value_lists_its_options,
+            select_one_does_not_submit_a_search_field,
+            select_one_does_not_verify_an_uncommitted_search_result,
+            select_one_refuses_ambiguous_roleless_live_rows,
+            select_one_leaves_existing_shadow_controls_alone,
+            a_phone_field_is_a_text_box,
+            a_custom_select_reads_and_verifies_its_shown_value,
+            a_checked_box_satisfies_its_required_group,
+            a_file_slot_reports_the_file_its_row_shows,
+            a_snapshot_target_survives_a_sibling_losing_its_name,
+            activating_a_control_that_removes_itself_completes,
+            activating_a_control_that_navigates_completes,
+            a_shown_value_reads_back_with_its_own_spacing,
+            a_combobox_waits_through_its_loading_row,
+            a_combobox_presses_an_option_that_moves_as_it_is_read,
+            a_chosen_button_reads_as_checked,
+            screenshots_name_their_session_and_page,
+            a_fill_form_workflow_fills_and_submits,
+            an_extract_page_workflow_reads_the_fields,
             $($extra,)*
         }
     };
@@ -301,7 +343,8 @@ pub async fn plain_click_reports_a_completed_download(rig: &Rig) {
             "/exports",
             Route::Html(page(
                 "Exports",
-                r#"<a href="/export.txt" download="export.txt">Export notes</a>"#,
+                r#"<a href="/export.txt" download="export.txt">Export notes</a>
+                <a href="/revised.txt" download="export.txt">Export revised notes</a>"#,
             )),
         ),
         (
@@ -311,24 +354,36 @@ pub async fn plain_click_reports_a_completed_download(rig: &Rig) {
                 body: "saved notes".into(),
             },
         ),
+        (
+            "/revised.txt",
+            Route::Raw {
+                content_type: "text/plain",
+                body: "revised exported notes".into(),
+            },
+        ),
     ])
     .await;
     let live = Live::open(rig, &site.url("/exports")).await;
-    let result = live
-        .call(
-            "click",
-            json!({"target":{"role":"link","accessibleName":"Export notes"}}),
-        )
-        .await;
-    assert_eq!(result["status"], "completed", "{result}");
-    let download = result["evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["kind"] == "download")
-        .expect("completed download evidence");
-    assert_eq!(download["filename"], "export.txt");
-    assert_eq!(download["bytes"], 11);
+    for (name, content) in [
+        ("Export notes", "saved notes"),
+        ("Export revised notes", "revised exported notes"),
+    ] {
+        let result = live
+            .call(
+                "click",
+                json!({"target":{"role":"link","accessibleName":name}}),
+            )
+            .await;
+        assert_eq!(result["status"], "completed", "{result}");
+        let download = result["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "download")
+            .expect("completed download evidence");
+        assert_eq!(download["filename"], "export.txt");
+        assert_eq!(download["bytes"], content.len());
+    }
     live.close().await;
 }
 
@@ -3576,7 +3631,9 @@ pub async fn omitted_controls_need_a_whole_tree(rig: &Rig) {
 /// `intent_extract` reads a link's href and a named attribute off the
 /// controls it resolves.
 pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
-    let body = r#"<main><a href="/profile/42" data-user-id="42">View profile</a></main>"#;
+    let body = r#"<main><a href="/profile/42" data-user-id="42">View profile</a></main>
+        <table><tr><td>Entry</td></tr></table><ul aria-label="Choices"><li>Alpha</li></ul>
+        <a href="/elsewhere">Other profile</a>"#;
     let site = FixtureSite::spawn(vec![("/home", Route::Html(page("Home", body)))]).await;
     let live = Live::open(rig, &site.url("/home")).await;
     let extracted = live
@@ -3589,7 +3646,11 @@ pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
                      "hints":{"role":"link","accessibleName":"View profile"},"value":{"kind":"href"}},
                     {"name":"user","purpose":"profile user id",
                      "hints":{"role":"link","accessibleName":"View profile"},
-                     "value":{"kind":"attribute","attribute":"data-user-id"}}
+                     "value":{"kind":"attribute","attribute":"data-user-id"}},
+                    {"name":"main","purpose":"read the main region", "hints":{"role":"main"},"value":{"kind":"text"}},
+                    {"name":"table","purpose":"read the table", "hints":{"role":"table"},"value":{"kind":"text"}},
+                    {"name":"list","purpose":"read the list", "hints":{"role":"list","accessibleName":"Choices"},"value":{"kind":"text"}},
+                    {"name":"legacy","purpose":"View profile", "hints":{"role":"link"},"value":{"kind":"href"}}
                 ]
             }),
         )
@@ -3614,6 +3675,14 @@ pub async fn intent_extract_reads_href_and_attributes(rig: &Rig) {
         Some(json!("42")),
         "attribute extraction: {extracted}"
     );
+    assert_eq!(value("legacy"), Some(json!("/profile/42")), "{extracted}");
+    for (field, expected) in [
+        ("main", "View profile"),
+        ("table", "Entry"),
+        ("list", "Alpha"),
+    ] {
+        assert_eq!(value(field), Some(json!(expected)), "{field}: {extracted}");
+    }
     live.close().await;
 }
 
@@ -4280,6 +4349,8 @@ pub async fn typing_follows_focus_into_a_swapped_editor(rig: &Rig) {
         </script>"#;
     let site = FixtureSite::spawn(vec![("/swap", Route::Html(page("Swap", body)))]).await;
     let live = Live::open(rig, &site.url("/swap")).await;
+    let active = live.call("page_activate", json!({})).await;
+    assert_eq!(active["status"], "completed", "{active}");
     for name in ["Comment", "Reply"] {
         let typed = live
             .call(
@@ -4294,11 +4365,54 @@ pub async fn typing_follows_focus_into_a_swapped_editor(rig: &Rig) {
                 json!({"target":{"role":"textbox","accessibleName":format!("{name} editor")}}),
             )
             .await;
+        if !editor.to_string().contains("swapped text") {
+            let overview = live.snapshot(json!({})).await;
+            panic!("the {name} editor did not get the whole text: {typed}; {editor}; {overview}");
+        }
+    }
+    live.close().await;
+}
+
+pub async fn type_text_rejects_noneditable_controls_before_dispatch(rig: &Rig) {
+    let body = r#"<button id="action" type="button"
+        onclick="document.getElementById('status').textContent='Activated'">Continue</button>
+        <p id="status">Not activated</p>
+        <input id="readonly" readonly value="Initial">
+        <fieldset disabled>
+          <legend>Options <select id="legend-choice"><option>A</option><option>B</option></select></legend>
+          <select id="disabled"><option>A</option><option>B</option></select>
+        </fieldset>"#;
+    let site = FixtureSite::spawn(vec![("/typing", Route::Html(page("Typing", body)))]).await;
+    let live = Live::open(rig, &site.url("/typing")).await;
+    let outcomes = [
+        ("#action", "Text"),
+        ("#readonly", "Replacement"),
+        ("#disabled", "B"),
+    ];
+    for (selector, value) in outcomes {
+        let result = live
+            .call("type_text", json!({"selector":selector,"value":value}))
+            .await;
+        let snapshot = live.snapshot(json!({})).await;
         assert!(
-            editor.to_string().contains("swapped text"),
-            "the {name} editor did not get the whole text: {editor}"
+            page_text_contains(&snapshot, "Not activated"),
+            "{selector} activated the button: {result}, {snapshot}"
+        );
+        assert_eq!(
+            result["error"]["code"], "invalidRequest",
+            "{selector}: {result}"
         );
     }
+    let allowed = live
+        .call(
+            "type_text",
+            json!({"selector":"#legend-choice","value":"B"}),
+        )
+        .await;
+    assert_eq!(
+        allowed["status"], "completed",
+        "a control inside the first legend remains enabled: {allowed}"
+    );
     live.close().await;
 }
 
@@ -6483,6 +6597,7 @@ pub async fn select_one_picks_the_exact_option_of_an_aria_combobox(rig: &Rig) {
             for (const item of items) {
               const option = document.createElement("li");
               option.setAttribute("role", "option");
+              option.setAttribute("aria-selected", "false");
               option.textContent = item;
               option.addEventListener(event, (press) => {
                 press.preventDefault();
@@ -7156,6 +7271,99 @@ pub async fn editable_regions_read_back_their_typed_text(rig: &Rig) {
         )
         .await;
     assert_eq!(typed["status"], "completed", "{typed}");
+    live.close().await;
+}
+
+pub async fn complete_form_verifies_reformatted_editor_paragraphs(rig: &Rig) {
+    let body = r#"<div id="body" role="textbox" contenteditable="plaintext-only"
+        aria-label="Message" style="min-height:2em;border:1px solid"></div>
+        <script>
+          const editor = document.getElementById('body');
+          editor.addEventListener('input', () => {
+            if (editor.innerText.replace(/\s+/g, ' ').trim() === 'First paragraph Second paragraph') {
+              editor.textContent = 'First paragraph\n\n\nSecond paragraph';
+            }
+          });
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/editor", Route::Html(page("Editor", body)))]).await;
+    let live = Live::open(rig, &site.url("/editor")).await;
+    let filled = live.call("intent_complete_form", json!({
+        "purpose":"fill the message",
+        "fields":[{"name":"message", "purpose":"enter the message", "hints":{"role":"textbox","accessibleName":"Message"},
+                   "value":{"kind":"setText","value":"First paragraph\n\nSecond paragraph"}}]
+    })).await;
+    assert_eq!(filled["status"], "completed", "{filled}");
+    let snapshot = live.call("form_snapshot", json!({})).await;
+    assert_eq!(
+        snapshot_control(&snapshot, "contentEditable", "Message")["state"],
+        json!({"kind":"text","value":"First paragraph   Second paragraph"}),
+        "{snapshot}"
+    );
+    let changed = live.call("intent_complete_form", json!({
+        "purpose":"replace the message",
+        "fields":[{"name":"message", "purpose":"replace the message", "hints":{"role":"textbox","accessibleName":"Message"},
+                   "value":{"kind":"setText","value":"First paragraph\n\nSecond paragraphX"}}]
+    })).await;
+    assert_ne!(changed["status"], "completed", "{changed}");
+    live.close().await;
+}
+
+pub async fn complete_form_does_not_snapshot_unrelated_values(rig: &Rig) {
+    let body = r#"<form>
+        <label>Given name <input id="given"></label>
+        <label id="next" hidden>Family name <input id="family"></label>
+        <label>Unrelated <input id="unrelated"></label>
+        </form><p id="reads">Unrelated snapshot reads: 0</p>
+        <script>
+          const given = document.getElementById('given');
+          const next = document.getElementById('next');
+          given.addEventListener('blur', () => { if (given.value) next.hidden = false; });
+          const unrelated = document.getElementById('unrelated');
+          const reads = document.getElementById('reads');
+          let count = 0;
+          const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          Object.defineProperty(unrelated, 'value', {
+            get() {
+              if (new Error().stack.includes('rawControl')) {
+                reads.textContent = `Unrelated snapshot reads: ${++count}`;
+              }
+              return nativeValue.get.call(this);
+            }
+          });
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/form", Route::Html(page("Form", body)))]).await;
+    let live = Live::open(rig, &site.url("/form")).await;
+    let filled = live
+        .call(
+            "intent_complete_form",
+            json!({"purpose":"Enter names","fields":[
+                {"name":"given","hints":{"role":"textbox","accessibleName":"Given name"},
+                 "value":{"kind":"setText","value":"Ada"}},
+                {"name":"family","hints":{"role":"textbox","accessibleName":"Family name"},
+                 "value":{"kind":"setText","value":"Lovelace"}}
+            ]}),
+        )
+        .await;
+    assert_eq!(filled["status"], "completed", "{filled}");
+    let action = filled["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "controlAction")
+        .expect("revealed control receipt");
+    assert_eq!(
+        action["action"]["revealedControls"][0]["accessibleName"],
+        "Family name"
+    );
+    let post_state = filled["postState"].to_string();
+    assert!(
+        post_state.contains("\"value\":\"Lovelace\""),
+        "{post_state}"
+    );
+    assert!(
+        post_state.contains("\"Unrelated snapshot reads: 0\""),
+        "{post_state}"
+    );
     live.close().await;
 }
 
@@ -8848,6 +9056,7 @@ pub async fn a_collect_links_workflow_reads_every_page(rig: &Rig) {
         .await;
     assert_eq!(collected["status"], "completed", "{collected}");
     assert_eq!(collected["pages"], 2, "{collected}");
+    assert_eq!(collected["pageDerived"], true);
     let links = collected["links"]
         .as_array()
         .map(|links| {
@@ -8996,6 +9205,101 @@ pub async fn a_workflow_file_fills_a_form_from_its_inputs(rig: &Rig, dir: &std::
     live.close().await;
 }
 
+/// The server accepts the submission, then holds the reply past the command
+/// deadline. An allowed error must not permit a second write or the next step.
+pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &std::path::Path) {
+    let site = FixtureSite::spawn(vec![
+        (
+            "/form",
+            Route::Html(page(
+                "Form",
+                r#"<form><button>Send</button></form>
+            <script>document.querySelector('form').onsubmit = event => {
+                event.preventDefault();
+                const request = new XMLHttpRequest();
+                request.open('POST', '/sent', false);
+                request.send('contact');
+            };</script>"#,
+            )),
+        ),
+        (
+            "/sent",
+            Route::Delayed {
+                delay: std::time::Duration::from_secs(70),
+                content_type: "text/plain",
+                body: "Saved".to_owned(),
+            },
+        ),
+        ("/after", Route::Html(page("After", "Done"))),
+    ])
+    .await;
+    write_workflow(
+        dir,
+        "send",
+        json!({"name":"send","inputs":{"button":{"type":"string"}},
+        "steps":[{"id":"submit","tool":"intent_submit_and_verify",
+          "args":{"purpose":"send the form","hints":{"role":"button","accessibleName":{"$input":"button"}}},
+          "continueOn":["deadlineExceeded","browserCommandFailed"]}]}),
+    );
+    write_workflow(
+        dir,
+        "batch",
+        json!({"name":"batch","inputs":{"buttons":{"type":"array"}},
+        "steps":[{"id":"each","workflow":"send","forEach":{"$input":"buttons"},
+            "args":{"button":{"$item":""}},
+            "continueOn":["targetNotFound","deadlineExceeded","browserCommandFailed"]},
+          {"id":"after","tool":"navigate","args":{"url":site.url("/after")}}]}),
+    );
+    let live = Live::open(rig, &site.url("/form")).await;
+    let result = live
+        .call(
+            "workflow_run",
+            json!({"workflow":"batch","inputs":{"buttons":["Missing","Send","Send"]}}),
+        )
+        .await;
+    assert_eq!(site.hits("/sent"), 1, "{result}");
+    assert_eq!(site.bodies("/sent"), [b"contact".to_vec()]);
+    assert_eq!(site.hits("/after"), 0, "{result}");
+    assert_eq!(result["status"], "needsReconciliation", "{result}");
+    assert_eq!(result["stoppedAt"], "each");
+    assert_eq!(result["stoppedItem"], 1);
+    let items = result["steps"][0]["result"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["error"]["code"], "targetNotFound");
+    assert_eq!(items[1]["status"], "needsReconciliation");
+    assert!(
+        matches!(
+            items[1]["error"]["code"].as_str(),
+            Some("browserCommandFailed" | "deadlineExceeded")
+        ),
+        "{result}"
+    );
+    let refused = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"batch",
+                "runId":result["runId"],"from":"each","inputs":{"buttons":["Missing","Send","Send"]}
+            }}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "workflowRun",
+        "{refused}"
+    );
+    assert_eq!(site.hits("/sent"), 1);
+    assert!(result["commandId"].is_string());
+    assert_eq!(
+        items[1]["steps"][0]["result"]["commandId"],
+        result["commandId"]
+    );
+    assert!(result["error"]["repair"]["action"]
+        .as_str()
+        .unwrap()
+        .starts_with("Do not retry"));
+    live.close().await;
+}
+
 /// A rerun with `runId` and `from` starts at the named step: the steps
 /// before it keep their recorded results for refs and outputs and do not run
 /// again, so the form is neither reopened nor sent twice.
@@ -9032,6 +9336,23 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
     assert_eq!(site.hits("/sent"), 1);
 
     inputs["nextLink"] = json!("Done");
+    let mut changed = inputs.clone();
+    changed["formUrl"] = json!(site.url("/start"));
+    let rejected = rig
+        .request(
+            "tools/call",
+            json!({"name":"workflow_run","arguments":{
+                "sessionId":live.session_id,"pageId":live.page_id,"workflow":"contact",
+                "runId":failed["runId"],"from":"reply","inputs":changed
+            }}),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["reason"], "workflowRun",
+        "{rejected}"
+    );
+    assert_eq!(site.hits("/done/7"), 0, "rejected rerun followed the reply");
+    assert_eq!(site.hits("/sent"), 1, "rejected rerun resent the form");
     let resumed = live
         .call(
             "workflow_run",
@@ -9040,6 +9361,8 @@ pub async fn a_rerun_from_a_step_keeps_earlier_results(rig: &Rig, dir: &std::pat
         .await;
     assert_eq!(resumed["status"], "completed", "{resumed}");
     assert_eq!(resumed["runId"], failed["runId"], "{resumed}");
+    assert_eq!(resumed["workflowId"], failed["workflowId"]);
+    assert_eq!(resumed["pageDerived"], true);
     assert_eq!(
         step_ids(&resumed),
         ["open", "help", "fill", "send", "reply"],
@@ -9127,6 +9450,8 @@ pub async fn a_for_each_step_runs_a_workflow_per_item(rig: &Rig, dir: &std::path
         .as_array()
         .unwrap_or_else(|| panic!("forEach result is an array: {read}"));
     assert_eq!(each.len(), 3, "{read}");
+    assert_eq!(read["pageDerived"], true);
+    assert_eq!(each[0]["pageDerived"], true);
     for (item, path) in [(0, "/apply/1"), (1, "/apply/2")] {
         assert_eq!(each[item]["status"], "completed", "{read}");
         assert!(
@@ -9392,6 +9717,12 @@ pub async fn a_combobox_waits_through_its_loading_row(rig: &Rig) {
             option.textContent = text;
             if (pick) option.addEventListener("mousedown", (press) => { press.preventDefault(); pick(); });
             box.append(option);
+            if (!pick) {
+              const dismiss = document.createElement("li");
+              dismiss.setAttribute("role", "option");
+              dismiss.textContent = "Dismiss";
+              box.append(dismiss);
+            }
             portal.append(box);
           };
           let search = 0;

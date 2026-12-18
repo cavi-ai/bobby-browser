@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cavi-ai/bobby-browser.git"
+    "url": "git+https://git.cavi-ai.xyz/cavi-ai/bobby-browser.git"
   },
   "homepage": "https://cavi-ai.xyz/docs/bobby-browser",
   "bugs": {
@@ -20,10 +20,12 @@
     "docs:build": "node scripts/docs/build-bobby-browser.mjs",
     "docs:verify": "node scripts/docs/verify-bobby-browser.mjs",
     "docs:test": "node --test --test-concurrency=1 scripts/docs/*.test.mjs",
+    "install:test": "node --test scripts/install.test.mjs",
     "docs:release-artifact": "node scripts/docs/release-artifact.mjs",
     "docs:release-envelope": "node scripts/docs/create-release-envelope.mjs",
     "format": "cargo fmt --all --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+    "lint:page-scripts": "tsc --strict --allowJs --checkJs --noEmit --target es2022 --lib es2022,dom crates/worker-pool/src/page_scripts/*.js",
     "prepare": "husky"
   },
   "devDependencies": {

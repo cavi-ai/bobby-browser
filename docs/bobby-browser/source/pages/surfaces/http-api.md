@@ -42,10 +42,10 @@ documentedVersion: {{PRODUCT_VERSION}}
 **Create a session.** `POST /v1/sessions` takes `{profile, proxy, executionPolicy?, zigzagzig?}`. All `executionPolicy` flags default to off:
 
 ```json
-{"profile": "default", "proxy": null, "executionPolicy": {"javascriptEvaluation": false, "visionAssist": false, "fingerprint": false, "humanize": false, "passwordManager": false}}
+{"profile": "default", "proxy": null, "executionPolicy": {"javascriptEvaluation": false, "visionAssist": false, "fingerprint": false, "humanize": false, "passwordManager": false, "extensionWindows": false}}
 ```
 
-`fingerprint` applies fingerprint spoofing and `humanize` adds human-like input timing. `passwordManager` lets the `passwordManagerFill` control action accept the browser password manager's suggestion, and the `credential` control action fill a configured credential. `zigzagzig: true` turns on `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` and recovers stuck commands automatically; see [Bobby skills](../guides/skills.md).
+`fingerprint` applies fingerprint spoofing and `humanize` adds human-like input timing. `passwordManager` lets the `passwordManagerFill` control action accept the browser password manager's suggestion, and the `credential` control action fill a configured credential. `extensionWindows` lets the session read and press the approval windows of the extensions its Chromium profile lists in [`extensionWindows`](../guides/configuration.md). `zigzagzig: true` turns on `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` and recovers stuck commands automatically; see [Bobby skills](../guides/skills.md).
 
 **Open a page.** `POST /v1/pages` takes `{session_id}`. This body is snake_case; session and page state also use `id`, `session_id` and `page_ids`.
 
@@ -88,7 +88,7 @@ Failures return `{"error": {...}}` with `code`, `message`, `correlationId` and r
 
 `browserCommandFailed` means the browser failed a page read such as a form snapshot; `retryable: true` means the same request can succeed when resent.
 
-`engineUnreachable` means the browser engine did not answer. Run `bobby doctor`, fix the engine it names, and resend the same request.
+`engineUnreachable` means the browser engine did not answer. Run `bobby doctor` and resolve the reported issue before retrying session creation. If reconciliation is required, verify the outcome before taking any further action.
 
 A command outcome maps to 200, 403, 409, 429 or 503 by its `status`. The SDKs check the status against the body.
 

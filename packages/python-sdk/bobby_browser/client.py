@@ -48,7 +48,12 @@ _COMMAND_STATUS_HTTP: Dict[str, int] = {
 
 # RecoveryDecision.status -> expected HTTP status, mirroring client.ts's
 # `recover()` mapping.
-_RECOVERY_NEEDS_RECONCILIATION_STATUS = "needsReconciliation"
+_RECOVERY_STATUS_HTTP: Dict[str, int] = {
+    "resumed": 200,
+    "needsReconciliation": 409,
+    "restarted": 200,
+}
+
 _MAX_SAFE_INTEGER = 2**53 - 1
 _MAX_EVENT_LIMIT = 256
 _MAX_EVENT_TRANSPORT_RETRIES = 10
@@ -435,10 +440,9 @@ class BrowserRuntimeClient:
         status, payload = self._request("POST", "/v1/commands", envelope, options)
         if not isinstance(payload, dict) or "status" not in payload:
             raise self._response_error(status, payload)
-        outcome_status = payload["status"]
         expected = _command_outcome_http_status(payload)
         if expected is None:
-            raise self._protocol(f"unknown command outcome status: {outcome_status!r}", status)
+            raise self._protocol("command outcome has an invalid status or failure code", status)
         if expected != status:
             raise self._protocol(
                 "command outcome status does not match HTTP mapping", status
@@ -465,13 +469,16 @@ class BrowserRuntimeClient:
     ) -> Dict[str, Any]:
         """``POST /v1/recovery/{workflowId}`` -- resume, reconcile, or
         restart a workflow. ``needsReconciliation`` maps to HTTP 409;
-        every other decision maps to 200.
+        ``resumed`` and ``restarted`` map to 200.
         """
         path = f"/v1/recovery/{urllib.parse.quote(workflow_id)}"
         status, payload = self._request("POST", path, None, options)
         if not isinstance(payload, dict) or "status" not in payload:
             raise self._response_error(status, payload)
-        expected = 409 if payload["status"] == _RECOVERY_NEEDS_RECONCILIATION_STATUS else 200
+        decision = payload["status"]
+        if not isinstance(decision, str) or decision not in _RECOVERY_STATUS_HTTP:
+            raise self._protocol("recovery decision has an invalid status", status)
+        expected = _RECOVERY_STATUS_HTTP[decision]
         if expected != status:
             raise self._protocol(
                 "recovery decision status does not match HTTP mapping", status
@@ -729,9 +736,11 @@ class BrowserRuntimeClient:
 def _command_outcome_http_status(outcome: Mapping[str, Any]) -> Optional[int]:
     """Mirrors client.ts's commandStatus(): CommandOutcome.status -> HTTP status."""
     status = outcome.get("status")
-    if status in _COMMAND_STATUS_HTTP:
-        return _COMMAND_STATUS_HTTP[status]
+    if not isinstance(status, str):
+        return None
     if status == "failed":
-        error = outcome.get("error") or {}
-        return 422 if error.get("code") == "invalidRequest" else 500
-    return None
+        error = outcome.get("error")
+        if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+            return None
+        return 422 if error["code"] == "invalidRequest" else 500
+    return _COMMAND_STATUS_HTTP.get(status)

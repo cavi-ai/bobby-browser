@@ -7,6 +7,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The corpus remains disabled until a directory is configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VisionCorpusMode {
+    /// Backwards-compatible local diagnostics including a masked screenshot.
+    #[default]
+    Masked,
+    /// Image-free selector records containing only projected control labels.
+    Structural,
+}
+
 /// Vision-assist provider configuration. Deny by default: no endpoint means
 /// vision escalation is unavailable even when sessions and tokens opt in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,13 +63,12 @@ pub struct VisionConfig {
     /// fields. Explicitly disable it to retain per-field live escalation.
     #[serde(default = "default_vision_prefill")]
     pub prefill: bool,
-    /// When set, every vision escalation (executed or rejected) appends one
-    /// privacy-minimized JSONL record to `<corpus_dir>/vision-corpus.jsonl` with a
-    /// masked screenshot, sanitized structural context, candidate-only action,
-    /// terminal outcome, and resolved target index. Default unset: no records
-    /// are written.
+    /// Write decisions with a candidate window to `vision-corpus.jsonl`.
+    /// Leave unset to disable local corpus collection.
     #[serde(default, alias = "corpusDir")]
     pub corpus_dir: Option<std::path::PathBuf>,
+    #[serde(default, alias = "corpusMode")]
+    pub corpus_mode: VisionCorpusMode,
     /// Browser profiles whose sessions always run with vision assist, so every
     /// escalation on them reaches the corpus. Applies while a vision provider is configured.
     #[serde(default, alias = "assistProfiles")]
@@ -82,9 +92,7 @@ pub struct VisionConfig {
     /// text tier). Unset runs `python3` from PATH.
     #[serde(default)]
     pub python: Option<std::path::PathBuf>,
-    /// OpenAI-compatible server that already holds the `mlx` provider's
-    /// model, such as one `mlx-agent serve` started. The managed MLX vision
-    /// server sends each request there instead of loading the model itself.
+    /// MLX model server URL, or `mlx-workbench` to resolve its saved Vision slot at startup.
     #[serde(default, alias = "modelServer")]
     pub model_server: Option<String>,
 }
@@ -106,6 +114,7 @@ impl Default for VisionConfig {
             provider_profiles: BTreeMap::new(),
             prefill: default_vision_prefill(),
             corpus_dir: None,
+            corpus_mode: VisionCorpusMode::default(),
             assist_profiles: Vec::new(),
             collect_training_data: false,
             training_data_dir: default_training_data_dir(),

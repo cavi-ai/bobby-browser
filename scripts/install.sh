@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Install bobby (+ mcp-gateway, acp-gateway) from the latest (or $BOBBY_VERSION)
-# GitHub Release archive.
+# release archive on cavi-ai.xyz, verified against its published SHA-256.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/cavi-ai/bobby-browser/main/scripts/install.sh | bash
+#   curl -fsSL https://cavi-ai.xyz/downloads/bobby-browser/install.sh | bash
 # Optional env:
-#   BOBBY_VERSION=0.6.0   # without leading v; default = latest release tag
+#   BOBBY_VERSION=0.6.0   # without leading v; default = latest release
 #   INSTALL_DIR=~/.local/bin
 #   BOBBY_SHARE_DIR=~/.local/share/bobby-browser
 #   BOBBY_ARCHIVE=/path/to/release.tar.gz
+#   BOBBY_DOWNLOAD_BASE=https://cavi-ai.xyz/downloads/bobby-browser
 set -euo pipefail
 
-REPO="${BOBBY_REPO:-cavi-ai/bobby-browser}"
+DOWNLOAD_BASE="${BOBBY_DOWNLOAD_BASE:-https://cavi-ai.xyz/downloads/bobby-browser}"
+DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BOBBY_SHARE_DIR="${BOBBY_SHARE_DIR:-$(dirname "$INSTALL_DIR")/share/bobby-browser}"
 
@@ -52,18 +54,60 @@ else
     exit 1
   fi
   need curl
-  need python3
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
-  VERSION="${TAG#v}"
+  VERSION="$(curl -fsSL "${DOWNLOAD_BASE}/LATEST")"
+  VERSION="${VERSION#v}"
+  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "install.sh: ${DOWNLOAD_BASE}/LATEST is not a version: ${VERSION}" >&2
+    exit 1
+  fi
+  TAG="v${VERSION}"
 fi
 
 ASSET="bobby-browser-${VERSION}-${asset_os}-${asset_arch}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+URL="${DOWNLOAD_BASE}/${TAG}/${ASSET}"
 STAGE="bobby-browser-${VERSION}-${asset_os}-${asset_arch}"
 
 tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT
+destinations=()
+slots=()
+promoting=()
+component_count=0
+complete=false
+
+finish_install() {
+  local status=$?
+  local index destination slot
+  for ((index = component_count - 1; index >= 0; index--)); do
+    destination="${destinations[index]}"
+    slot="${slots[index]}"
+    if [[ "$complete" == false ]]; then
+      if [[ -e "$slot/previous" || -L "$slot/previous" ]]; then
+        if [[ -e "$destination" || -L "$destination" ]]; then
+          if ! mv "$destination" "$slot/failed"; then
+            echo "install.sh: could not roll back ${destination}; backup at ${slot}/previous" >&2
+            continue
+          fi
+        fi
+        if ! mv "$slot/previous" "$destination"; then
+          echo "install.sh: could not restore ${destination}; backup at ${slot}/previous" >&2
+          continue
+        fi
+      elif [[ "${promoting[index]:-0}" == 1 && ! -e "$slot/pending" ]]; then
+        if ! mv "$destination" "$slot/failed"; then
+          echo "install.sh: could not roll back ${destination}" >&2
+          continue
+        fi
+      fi
+    fi
+    rm -rf "$slot" || echo "install.sh: could not remove ${slot}" >&2
+  done
+  rm -rf "$tmpdir" || echo "install.sh: could not remove ${tmpdir}" >&2
+  return "$status"
+}
+
+trap finish_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ -n "${BOBBY_ARCHIVE:-}" ]]; then
   archive="${BOBBY_ARCHIVE}"
@@ -75,7 +119,23 @@ else
   need curl
   archive="${tmpdir}/${ASSET}"
   echo "install.sh: fetching ${URL}"
-  curl -fsSL -o "$archive" "$URL"
+  if ! curl -fsSL -o "$archive" "$URL"; then
+    echo "install.sh: no ${asset_os}-${asset_arch} archive for ${VERSION} at ${DOWNLOAD_BASE}/${TAG}/" >&2
+    exit 1
+  fi
+  expected="$(curl -fsSL "${URL}.sha256")"
+  expected="${expected%%[[:space:]]*}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive")"
+  else
+    need shasum
+    actual="$(shasum -a 256 "$archive")"
+  fi
+  actual="${actual%%[[:space:]]*}"
+  if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+    echo "install.sh: SHA-256 mismatch for ${ASSET}" >&2
+    exit 1
+  fi
 fi
 tar -xzf "$archive" -C "$tmpdir"
 
@@ -85,43 +145,32 @@ if [[ ! -f "${src_dir}/bobby" ]]; then
   exit 1
 fi
 
-install_binary() {
+stage_component() {
   local source="$1"
   local destination="$2"
-  local pending="${destination}.new.$$"
-  install -m 755 "$source" "$pending"
-  mv -f "$pending" "$destination"
-}
-
-replace_tree() {
-  local source="$1"
-  local destination="$2"
-  local pending="${destination}.new.$$"
-  local previous="${destination}.old.$$"
-  rm -rf "$pending" "$previous"
+  local slot
   mkdir -p "$(dirname "$destination")"
-  cp -R "$source" "$pending"
-  if [[ -e "$destination" || -L "$destination" ]]; then
-    mv "$destination" "$previous"
-  fi
-  if mv "$pending" "$destination"; then
-    rm -rf "$previous"
-  else
-    if [[ -e "$previous" || -L "$previous" ]]; then
-      mv "$previous" "$destination"
+  if [[ -e "$destination" && ! -L "$destination" ]]; then
+    if [[ -d "$source" && ! -d "$destination" || ! -d "$source" && ! -f "$destination" ]]; then
+      echo "install.sh: unexpected destination type: ${destination}" >&2
+      return 1
     fi
-    return 1
+  fi
+  slot="$(mktemp -d "${destination}.install.XXXXXX")"
+  destinations[component_count]="$destination"
+  slots[component_count]="$slot"
+  component_count=$((component_count + 1))
+  if [[ -d "$source" ]]; then
+    cp -R "$source" "$slot/pending"
+  else
+    install -m 755 "$source" "$slot/pending"
   fi
 }
 
-mkdir -p "$INSTALL_DIR"
-install_binary "${src_dir}/bobby" "${INSTALL_DIR}/bobby"
-echo "install.sh: installed ${INSTALL_DIR}/bobby"
-
+stage_component "${src_dir}/bobby" "${INSTALL_DIR}/bobby"
 for bin in mcp-gateway acp-gateway; do
   if [[ -f "${src_dir}/${bin}" ]]; then
-    install_binary "${src_dir}/${bin}" "${INSTALL_DIR}/${bin}"
-    echo "install.sh: installed ${INSTALL_DIR}/${bin}"
+    stage_component "${src_dir}/${bin}" "${INSTALL_DIR}/${bin}"
   else
     echo "install.sh: warn: archive missing ${bin} (older release?); MCP/ACP hosts need it beside bobby" >&2
   fi
@@ -129,15 +178,27 @@ done
 
 vision_share="${BOBBY_SHARE_DIR}/scripts/vision-mlx"
 if [[ -d "${src_dir}/scripts/vision-mlx" ]]; then
-  replace_tree "${src_dir}/scripts/vision-mlx" "$vision_share"
-  echo "install.sh: installed ${vision_share}"
+  stage_component "${src_dir}/scripts/vision-mlx" "$vision_share"
 fi
 
 companion_share="${BOBBY_SHARE_DIR}/firefox-companion"
 if [[ -d "${src_dir}/firefox-companion" ]]; then
-  replace_tree "${src_dir}/firefox-companion" "$companion_share"
-  echo "install.sh: installed ${companion_share}"
+  stage_component "${src_dir}/firefox-companion" "$companion_share"
 fi
+
+for ((index = 0; index < component_count; index++)); do
+  destination="${destinations[index]}"
+  slot="${slots[index]}"
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    mv "$destination" "$slot/previous"
+  fi
+  promoting[index]=1
+  mv "$slot/pending" "$destination"
+done
+complete=true
+for destination in "${destinations[@]}"; do
+  echo "install.sh: installed ${destination}"
+done
 
 if ! command -v bobby >/dev/null 2>&1; then
   echo "install.sh: add ${INSTALL_DIR} to PATH, then run: bobby doctor" >&2

@@ -1119,6 +1119,58 @@ fn intent_envelope(session: SessionId, page: PageId, command: IntentCommand) -> 
     }
 }
 
+#[tokio::test]
+async fn complete_form_gathers_each_present_field_once_in_action_order() {
+    let (runtime, session, page, events) = runtime(DriverMode::Succeed, None).await;
+    let fields = ["Given name", "Family name"]
+        .into_iter()
+        .map(|name| types::CompleteFormField {
+            name: name.into(),
+            purpose: name.into(),
+            hints: IntentHints {
+                role: Some("textbox".into()),
+                ..IntentHints::default()
+            },
+            value: ControlAction::Clear,
+            revealed_by: None,
+        })
+        .collect();
+    let request = intent_envelope(
+        session,
+        page,
+        IntentCommand::CompleteForm(types::CompleteFormIntent {
+            purpose: "Clear name fields".into(),
+            fields,
+        }),
+    );
+    let outcome = runtime.execute(request).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+
+    let observed = events.lock().await;
+    let actions: Vec<_> = observed
+        .iter()
+        .map(String::as_str)
+        .filter(|event| {
+            matches!(
+                *event,
+                "browser:collect_candidates" | "browser:control_action"
+            )
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "browser:collect_candidates",
+            "browser:control_action",
+            "browser:collect_candidates",
+            "browser:control_action",
+        ],
+    );
+}
+
 fn navigate() -> PrimitiveCommand {
     PrimitiveCommand::Navigate(NavigateCommand {
         url: "https://example.test/".into(),
@@ -1454,6 +1506,7 @@ async fn submit_and_verify_requires_matching_checkpoint_before_boundary_act() {
 
 fn follow(purpose: &str, boundary: bool) -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: purpose.into(),
         hints: IntentHints {
             role: Some("link".into()),

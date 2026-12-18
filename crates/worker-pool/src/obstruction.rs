@@ -14,6 +14,9 @@ pub const FIREFOX_POINTER_OUT_OF_BOUNDS: &str =
 pub const FRAME_OVERLAY_PERSISTED: &str =
     "a frame from another origin still covers the page's controls after Escape";
 
+/// How long a frame from another origin gets to close after Escape.
+pub const FRAME_OVERLAY_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Function taking `focus`: whether a frame from another origin holds focus or
 /// covers the center of a page control. With `focus`, an unfocused one is
 /// focused so a key reaches it.

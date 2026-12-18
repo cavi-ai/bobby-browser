@@ -34,6 +34,12 @@ pub trait SessionSettings: Send + Sync {
     fn humanization_enabled(&self) -> bool {
         false
     }
+
+    /// Toggle driving the windows of the extensions the operator listed for
+    /// this browser. Engines without such windows accept and ignore it.
+    async fn set_extension_windows_enabled(&self, _enabled: bool) -> Result<(), CommandError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

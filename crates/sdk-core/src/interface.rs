@@ -191,10 +191,14 @@ impl AuthenticatedRuntime {
             .map(|ownership| ownership.reserve(ctx.principal_id.clone()))
             .transpose()
             .map_err(|_| {
+                tracing::warn!(
+                    principal_id = %ctx.principal_id.as_uuid(),
+                    "session.capacity_rejected"
+                );
                 error_with(
                     ctx,
                     InterfaceErrorCode::ResourceExhausted,
-                    "session ownership capacity exhausted",
+                    "session capacity exhausted: close an idle session or raise interface.max_sessions",
                 )
             })?;
         self.create_session_dispatches
@@ -423,8 +427,18 @@ impl AuthenticatedRuntime {
         command: &RuntimeCommand,
         one_shot_vision_consent: bool,
     ) -> InterfaceResult<()> {
-        self.authorization
-            .authorize(ctx, InterfaceOperation::SubmitCommand)?;
+        let page_read = matches!(
+            command,
+            RuntimeCommand::Primitive(
+                PrimitiveCommand::Inspect(_) | PrimitiveCommand::AccessibilitySnapshot(_)
+            )
+        );
+        let operation = if page_read && ctx.capabilities.contains(Capability::PageRead) {
+            InterfaceOperation::ReadPage
+        } else {
+            InterfaceOperation::SubmitCommand
+        };
+        self.authorization.authorize(ctx, operation)?;
         if !matches!(
             command,
             RuntimeCommand::Primitive(

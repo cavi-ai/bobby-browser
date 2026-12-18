@@ -85,47 +85,17 @@ variants degrade to `{"kind": "click", "x": 0.0, "y": 0.0}` rather than failing.
 
 ## Training data
 
-Collect a sanitized corpus with `bobby serve --vision --collect-training-data`,
-then train the candidate-index adapter:
+Start with [the selector recipe](training/TRAINING_RECIPE.md). An opt-in
+engine corpus records vision decisions in `vision-corpus.jsonl`. Use
+`[vision]` with an absolute `corpus_dir` and `corpus_mode = "structural"`
+for image-free examples. The proxy's `training_data.jsonl` contains diagnostic
+request and proposal pairs. A proposal alone cannot establish the right answer.
 
 ```bash
-python training/mlx_finetune.py --schema v1 \
-  --input data/vision-corpus.jsonl --output models
+python training/corpus_lint.py --summary --input "$PRIVATE/vision-corpus.jsonl"
 ```
 
-Evaluate every required suite and write the content-bound assessment. `--heldout` is a file of journeys that are absent from the training corpus (`training/oos_split.py` writes one); an assessment is refused when a held-out journey also appears in the corpus:
-
-```bash
-python training/adapter_freshness.py \
-  --adapter models/mlx-lora-bobby-v1 \
-  --corpus data/vision-corpus.jsonl \
-  --heldout data/oos_test.jsonl \
-  --report data/adapter-assessment.json
-```
-
-Create an immutable local release after the assessment passes:
-
-```bash
-python training/model_promotion.py promote \
-  --adapter models/mlx-lora-bobby-v1 \
-  --corpus data/vision-corpus.jsonl \
-  --heldout data/oos_test.jsonl \
-  --assessment data/adapter-assessment.json \
-  --store promoted --version v1
-```
-
-Run the canary provider against `promoted/releases/v1`, then activate it:
-
-```bash
-python training/model_promotion.py activate --store promoted --version v1
-```
-
-Long-running providers can use the adapter directory at `promoted/current`.
-
-Rollback by activating a previously verified release:
-
-```bash
-python training/model_promotion.py activate --store promoted --version previous-version
-```
-
-`data/`, `models/`, and `promoted/` stay local and untracked.
+Keep private data, reports and weights outside the checkout. Train only on
+reviewed labels after reserving independent layouts and later visits.
+`training/site_shadow.py` compares a pinned base model and adapter offline.
+It has no browser or activation interface.

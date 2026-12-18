@@ -110,7 +110,47 @@ async fn mcp_over_http_initializes_and_lists_tools() {
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect::<Vec<_>>();
     assert!(names.contains(&"runtime_info"), "{names:?}");
-    assert!(names.contains(&"session_create"), "{names:?}");
+    assert!(names.contains(&"toolset_select"), "{names:?}");
+    assert!(!names.contains(&"session_create"), "{names:?}");
+
+    let (status, body) = post_mcp(
+        &app,
+        &bearer,
+        tool_call_request(3, "session_list", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["result"]["structuredContent"]["sessions"].is_array(),
+        "{body}"
+    );
+
+    let (status, body) = post_mcp(
+        &app,
+        &bearer,
+        tool_call_request(4, "runtime_info", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let calls = &body["result"]["structuredContent"]["operationalMetrics"]["workflowCalls"];
+    assert_eq!(calls["discovery"], 1, "{body}");
+    assert_eq!(calls["lifecycle"], 1, "{body}");
+
+    // The phase change must survive the next HTTP request without widening
+    // this principal's session-only grants.
+    let (status, body) = post_mcp(
+        &app,
+        &bearer,
+        tool_call_request(5, "toolset_select", json!({"toolset":"act"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["structuredContent"]["toolset"], "act");
+    let (status, body) = post_mcp(&app, &bearer, tools_list_request(6)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "session_create"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "page_open"));
 }
 
 #[tokio::test]

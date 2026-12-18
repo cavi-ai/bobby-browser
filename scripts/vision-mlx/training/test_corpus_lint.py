@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
-from corpus_lint import lint
+from corpus_lint import lint, summarize
 
 
 def record(**overrides):
@@ -21,6 +21,7 @@ def record(**overrides):
         "target_index": 0,
         "model_response": {"confidence": 1.0, "action": {"kind": "click"}},
         "success": True,
+        "label_evidence": "verifiedTarget",
         "journey": "unit",
         "step": "s",
         "privacy_version": 1,
@@ -34,13 +35,45 @@ def negative(purpose, **overrides):
         "purpose": purpose,
         "target_index": None,
         "success": False,
-        "outcome_stage": "visionRejectionFloor",
+        "label_evidence": "confirmedAbsent",
     }
     base.update(overrides)
     return record(**base)
 
 
 class CorpusLintTests(unittest.TestCase):
+    def test_reordered_controls_alone_cannot_establish_diversity(self):
+        scope = dict(site_id="site", profile_id="profile", timestamp="2026-01-01T00:00:00Z")
+        first = record(run_id="first", **scope)
+        second = negative("Other action", run_id="second",
+                          context_candidates=first["context_candidates"][::-1], **scope)
+        lines = [json.dumps(row).encode() for row in (first, second)]
+        report = summarize(lines, lines[1:])
+        self.assertEqual(report["eligible"]["layouts"], 2)
+        self.assertEqual(report["eligible"]["inventories"], 1)
+        self.assertTrue(report["insufficient_evidence"])
+        overlap = summarize(lines[:1], lines[1:])["eligible_overlap"]
+        self.assertEqual((overlap["layouts"], overlap["inventories"]), (0, 1))
+
+    def test_aggregate_summary_deduplicates_aliases_without_exposing_source_fields(self):
+        row = record(site_id="secret-site", run_id="run", profile_id="test", timestamp="2026-01-01T00:00:00Z")
+        replay = row.copy()
+        replay["contextCandidates"] = replay.pop("context_candidates")
+        replay["targetIndex"] = replay.pop("target_index")
+        replay["labelEvidence"] = replay.pop("label_evidence")
+        unsafe = dict(row)
+        del unsafe["privacy_version"]
+        lines = [json.dumps(r).encode() for r in (row, replay, unsafe)]
+        result = summarize(lines, lines[:1])
+        self.assertEqual(result["records"], 3)
+        self.assertEqual(result["usable_examples"], 1)
+        self.assertEqual(result["excluded_records"], 1)
+        self.assertEqual(result["eligible_overlap"]["tasks"], 1)
+        self.assertEqual(result["flags"]["missing_privacy_version"], 1)
+        self.assertTrue(result["insufficient_evidence"])
+        for value in ("Search", "customer", "127.0.0.1", "secret-site", "Cancel"):
+            self.assertNotIn(value, json.dumps(result))
+
     def test_clean_corpus_passes(self):
         rows = [record(step=f"s{i}") for i in range(4)] + [negative("the widget in the corner")]
         errors, _ = lint(rows)

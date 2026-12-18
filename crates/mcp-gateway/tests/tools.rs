@@ -67,6 +67,34 @@ async fn initialize(server: &Server) {
 }
 
 #[tokio::test]
+async fn structured_only_tool_output_is_opt_in_per_request() {
+    let server = fixture_server(vec![Capability::SessionRead]).await;
+    let compact = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_list","_meta":{"cavi-ai.xyz/structuredOnly":true}}),
+        ))
+        .await
+        .unwrap();
+    let legacy = server
+        .handle_message(request(3, "tools/call", json!({"name":"session_list"})))
+        .await
+        .unwrap();
+
+    let value = &compact["result"]["structuredContent"];
+    assert_eq!(value, &json!({"sessions":[]}));
+    assert_eq!(compact["result"]["content"], json!([]));
+    assert_eq!(compact["result"]["isError"], false);
+    assert_eq!(legacy["result"]["structuredContent"], *value);
+    assert_eq!(
+        legacy["result"]["content"],
+        json!([{"type":"text","text":value.to_string()}]),
+    );
+    assert!(compact.to_string().len() < legacy.to_string().len());
+}
+
+#[tokio::test]
 async fn challenge_tools_answer_a_call_instead_of_dropping_the_connection() {
     let server = fixture_server(vec![
         Capability::BrowserMutate,
@@ -1844,6 +1872,7 @@ async fn command_execute_schema_accepts_follow_intent_envelope() {
         page_id: Some(page_id),
         deadline: types::WireTimestamp::now() + Duration::from_secs(30),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: Some(0),
             purpose: "Details".to_owned(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {
@@ -1885,6 +1914,7 @@ async fn command_execute_schema_rejects_follow_missing_expected_destination() {
         page_id: None,
         deadline: types::WireTimestamp::now() + Duration::from_secs(30),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: None,
             purpose: "Details".to_owned(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {
@@ -2357,6 +2387,79 @@ async fn form_snapshot_is_a_read_only_page_tool() {
             .iter()
             .all(|tool| tool["name"] != "form_snapshot"),
         "browser mutation authority must not imply page read authority"
+    );
+}
+
+#[tokio::test]
+async fn page_read_can_observe_an_owned_page_without_browser_mutation() {
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000017")),
+            [
+                Capability::SessionWrite,
+                Capability::PageWrite,
+                Capability::PageRead,
+            ],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let live = common::live_adaptive_server(handle).await;
+    common::initialize(&live.server).await;
+    let (session, page) = common::create_session_and_page(&live.server, &mut 2).await;
+    let tools = live
+        .server
+        .handle_message(request(5, "tools/list", json!({})))
+        .await
+        .unwrap();
+    let names = tools["result"]["tools"].as_array().unwrap();
+    for (id, name) in [
+        (6, "a11y_snapshot"),
+        (7, "inspect"),
+        (8, "workflow_observe"),
+        (9, "form_snapshot"),
+    ] {
+        assert!(names.iter().any(|tool| tool["name"] == name), "{name}");
+        let observed = live
+            .server
+            .handle_message(request(
+                id,
+                "tools/call",
+                json!({"name":name,"arguments":{"sessionId":session,"pageId":page}}),
+            ))
+            .await
+            .unwrap();
+        let outcome = &observed["result"]["structuredContent"];
+        if name == "form_snapshot" {
+            assert_eq!(outcome["pageId"], json!(page), "{observed}");
+        } else {
+            assert_eq!(outcome["status"], "completed", "{observed}");
+        }
+    }
+    let denied = live
+        .server
+        .handle_message(request(
+            10,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session,"pageId":page,"selector":"button"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    let other = live
+        .server
+        .handle_message(request(
+            11,
+            "tools/call",
+            json!({"name":"a11y_snapshot","arguments":{"sessionId":SessionId::new(),"pageId":page}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        other["error"]["data"]["interfaceError"]["code"], "notFound",
+        "{other}"
     );
 }
 
@@ -3095,7 +3198,6 @@ async fn intent_complete_form_never_snapshots_for_a_plain_field_name() {
                     "purpose":"enter contact details",
                     "fields":[{
                         "name":"email",
-                        "purpose":"applicant email",
                         "value":{"kind":"setText","value":"a@example.test"}
                     }]
                 }
@@ -3103,12 +3205,60 @@ async fn intent_complete_form_never_snapshots_for_a_plain_field_name() {
         ))
         .await
         .unwrap();
-    assert!(response["error"].is_null(), "{response}");
+    let outcome = &response["result"]["structuredContent"];
+    assert_eq!(outcome["error"]["code"], "targetNotFound", "{response}");
+    assert!(
+        outcome["evidence"].as_array().unwrap().iter().any(|item| {
+            item["kind"] == "intentExecution" && item["record"]["purpose"] == "email"
+        }),
+        "{response}"
+    );
     assert_eq!(
         live.form_calls(),
         0,
         "a plain field name must never trigger a form snapshot"
     );
+}
+
+#[tokio::test]
+async fn intent_extract_uses_the_field_name_only_when_purpose_is_omitted() {
+    let live = live_server_for_control_id_resolution().await;
+    common::initialize(&live.server).await;
+    let mut next_id = 1030;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    for (field, purpose) in [
+        (json!({"name":"Display name"}), "Display name"),
+        (
+            json!({"name":"displayName","purpose":"Full name"}),
+            "Full name",
+        ),
+    ] {
+        next_id += 1;
+        let response = live
+            .server
+            .handle_message(request(
+                next_id,
+                "tools/call",
+                json!({"name":"intent_extract","arguments":{
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "purpose":"read profile",
+                    "fields":[field]
+                }}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["status"], "completed",
+            "{response}"
+        );
+        let target = live.probe.last_collect_candidates_target.lock().unwrap();
+        assert_eq!(
+            target.as_ref().and_then(|target| target.text.as_ref()),
+            Some(&types::TextMatch::Contains(purpose.to_owned())),
+        );
+    }
 }
 
 // `intent_fill`'s top-level `hints` shape also parses on
@@ -3380,7 +3530,7 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
                     "purpose":"product fields",
                     "fields":[
                         {"name":"title","purpose":"product title","value":{"kind":"text"}},
-                        {"name":"link"}
+                        {"purpose":"product link"}
                     ]
                 }
             }),
@@ -3389,7 +3539,7 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         .unwrap();
     assert_eq!(
         nested["error"]["data"]["pointer"],
-        json!("/fields/1/purpose"),
+        json!("/fields/1/name"),
         "{nested}"
     );
     assert_eq!(nested["error"]["data"]["constraint"], json!("required"));

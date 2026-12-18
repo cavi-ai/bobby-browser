@@ -230,7 +230,7 @@ impl SessionManager {
                         // detail cross to an external agent. Preserve the concrete
                         // factory/companion/lease error body after the prefix.
                         RuntimeError::EngineUnreachable(format!(
-                            "browser launch failed: {}; run `bobby doctor` -- check Firefox BiDi endpoint readiness and companion bind (configured may be ephemeral 127.0.0.1:0; install default is 127.0.0.1:9876)",
+                            "browser launch failed: {}",
                             error.message
                         ))
                     } else {
@@ -248,9 +248,35 @@ impl SessionManager {
     }
 
     pub async fn delete(&self, id: &SessionId) -> Result<(), RuntimeError> {
-        if !self.inner.read().await.contains_key(id) {
-            return Err(RuntimeError::NotFound("session".into()));
+        self.remove_session(id, None)
+            .await
+            .map(|_| ())
+            .ok_or_else(|| RuntimeError::NotFound("session".into()))
+    }
+
+    async fn remove_session(
+        &self,
+        id: &SessionId,
+        idle_cutoff: Option<(types::WireTimestamp, jiff::SignedDuration)>,
+    ) -> Option<SessionState> {
+        let mut sessions = self.inner.write().await;
+        if let Some((now, ttl)) = idle_cutoff {
+            let session = sessions.get(id)?;
+            if now.duration_since(session.last_used_at) < ttl {
+                return None;
+            }
         }
+        let session = sessions.remove(id)?;
+        if let Some(ledger) = &self.ledger {
+            ledger
+                .owners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(id);
+        }
+        self.persist(&sessions);
+        drop(sessions);
+
         // The session is unregistered whatever the browser does: a dead or hung
         // browser must not keep a closed session listed and holding capacity.
         if let Some(workers) = &self.workers {
@@ -265,19 +291,8 @@ impl SessionManager {
             }
             workers.forget_session_engine(id).await;
         }
-        let mut sessions = self.inner.write().await;
-        sessions.remove(id);
-        if let Some(ledger) = &self.ledger {
-            ledger
-                .owners
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(id);
-        }
-        self.persist(&sessions);
-        drop(sessions);
         tracing::info!(session_id = %id.0, "session.deleted");
-        Ok(())
+        Some(session)
     }
 
     /// Passive inspection never leases or launches a worker.
@@ -302,6 +317,38 @@ impl SessionManager {
             .get(id)
             .cloned()
             .ok_or_else(|| RuntimeError::NotFound("session".to_string()))
+    }
+
+    pub async fn touch(&self, id: &SessionId) {
+        if let Some(session) = self.inner.write().await.get_mut(id) {
+            session.last_used_at = types::WireTimestamp::now();
+        }
+    }
+
+    pub async fn reap_idle_at(
+        &self,
+        max_idle: Duration,
+        now: types::WireTimestamp,
+    ) -> Vec<(SessionId, Vec<PageId>)> {
+        let Ok(ttl) = jiff::SignedDuration::try_from(max_idle) else {
+            return Vec::new();
+        };
+        let expired: Vec<SessionId> = {
+            let sessions = self.inner.read().await;
+            sessions
+                .values()
+                .filter(|session| now.duration_since(session.last_used_at) >= ttl)
+                .map(|session| session.id.clone())
+                .collect()
+        };
+        let mut reaped = Vec::new();
+        for id in expired {
+            if let Some(session) = self.remove_session(&id, Some((now, ttl))).await {
+                tracing::info!(session_id = %id.0, "session.idle_reaped");
+                reaped.push((id, session.page_ids));
+            }
+        }
+        reaped
     }
 
     pub async fn add_page(&self, id: &SessionId, page_id: PageId) -> Result<(), RuntimeError> {
@@ -359,5 +406,55 @@ impl SessionManager {
             self.persist(&guard);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reap_idle_removes_expired_sessions_and_keeps_touched_ones() {
+        let manager = SessionManager::default();
+        let req = || CreateSessionRequest {
+            profile: "default".into(),
+            proxy: None,
+            execution_policy: ExecutionPolicy::default(),
+            zigzagzig: false,
+        };
+        let s1 = manager.create(req()).await.unwrap();
+        let s2 = manager.create(req()).await.unwrap();
+        let p1 = PageId::new();
+        manager.add_page(&s1.id, p1.clone()).await.unwrap();
+
+        let future = types::WireTimestamp::now() + jiff::SignedDuration::from_secs(600);
+        let kept = manager
+            .reap_idle_at(Duration::from_secs(1_800), future)
+            .await;
+        assert!(kept.is_empty());
+        assert_eq!(manager.list().await.len(), 2);
+
+        {
+            let mut sessions = manager.inner.write().await;
+            sessions.get_mut(&s1.id).unwrap().last_used_at =
+                types::WireTimestamp::now() - jiff::SignedDuration::from_secs(3_600);
+        }
+        manager.touch(&s2.id).await;
+        assert!(manager
+            .reap_idle_at(
+                Duration::from_secs(i64::MAX as u64),
+                types::WireTimestamp::now()
+            )
+            .await
+            .is_empty());
+
+        let reaped = manager
+            .reap_idle_at(Duration::from_secs(1_800), types::WireTimestamp::now())
+            .await;
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].0, s1.id);
+        assert_eq!(reaped[0].1, vec![p1]);
+        assert!(manager.get(&s1.id).await.is_err());
+        assert!(manager.get(&s2.id).await.is_ok());
     }
 }

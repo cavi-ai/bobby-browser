@@ -53,7 +53,7 @@ pub fn queried_element_state(state: types::ElementState, query: &str) -> String 
         }
         types::ElementState::Detached => format!("!{query}"),
         types::ElementState::Enabled => {
-            format!("!{query}?.matches(':disabled,[aria-disabled=\"true\"]')")
+            format!("(()=>{{const el={query};return Boolean(el)&&el.isConnected&&!el.matches(':disabled,[aria-disabled=\"true\"]');}})()")
         }
         types::ElementState::Disabled => {
             format!("Boolean({query}?.matches(':disabled,[aria-disabled=\"true\"]'))")
@@ -61,10 +61,18 @@ pub fn queried_element_state(state: types::ElementState, query: &str) -> String 
     }
 }
 
-/// Read `innerText` or `value`. A missing element is null, distinct from a present empty control.
+pub fn bound_text_read(is_value: bool) -> &'static str {
+    if is_value {
+        "el.isContentEditable?(el.innerText||''):(el.value??'')"
+    } else {
+        "el.innerText??''"
+    }
+}
+
+/// A missing element is null, distinct from a present empty control.
 pub fn text_read_expression(query: &str, is_value: bool) -> String {
-    let property = if is_value { "value" } else { "innerText" };
-    format!("(()=>{{const el={query};return el?(el.{property}??''):null;}})()")
+    let read = bound_text_read(is_value);
+    format!("(()=>{{const el={query};return el?({read}):null;}})()")
 }
 
 /// A transport observation, before condition matching or evidence truncation.
@@ -557,12 +565,16 @@ mod tests {
         assert!(queried_element_state(types::ElementState::Visible, query)
             .contains(&format!("const el={query};return {visible}")));
         assert_eq!(
+            queried_element_state(types::ElementState::Enabled, query),
+            "(()=>{const el=query(selector);return Boolean(el)&&el.isConnected&&!el.matches(':disabled,[aria-disabled=\"true\"]');})()"
+        );
+        assert_eq!(
             text_read_expression(query, false),
             "(()=>{const el=query(selector);return el?(el.innerText??''):null;})()"
         );
         assert_eq!(
             text_read_expression(query, true),
-            "(()=>{const el=query(selector);return el?(el.value??''):null;})()"
+            "(()=>{const el=query(selector);return el?(el.isContentEditable?(el.innerText||''):(el.value??'')):null;})()"
         );
     }
 }

@@ -96,3 +96,83 @@ pub fn limit(engine: &str, journey: &str) -> Option<Budget> {
         response_bytes,
     })
 }
+
+/// A task-only measurement, independent of the existing total wire budgets.
+/// Compare like-scoped observations of an unchanged page. A mutation without
+/// an available post-state invalidates the previous observation.
+#[derive(Default)]
+pub struct Trial {
+    pub structured_only: bool,
+    pub calls: usize,
+    pub text_bytes: usize,
+    pub structured_bytes: usize,
+    pub image_base64_bytes: usize,
+    pub repeated_reads: usize,
+    previous: Option<serde_json::Value>,
+}
+
+impl Trial {
+    pub fn structured_only() -> Self {
+        Self {
+            structured_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn record(&mut self, tool: &str, response: &serde_json::Value) {
+        let result = &response["result"];
+        self.calls += 1;
+        if let Some(content) = result["content"].as_array() {
+            for item in content {
+                if item["type"] == "text" {
+                    self.text_bytes += item["text"].as_str().unwrap().len();
+                } else if item["type"] == "image" {
+                    self.image_base64_bytes += item["data"].as_str().unwrap().len();
+                }
+            }
+        }
+        let data = &result["structuredContent"];
+        if data.is_object() {
+            self.structured_bytes += serde_json::to_vec(data).unwrap().len();
+        }
+        let observed = if tool == "workflow_observe" {
+            Some(data)
+        } else if data["postStateStatus"]["status"] == "available" {
+            data.get("postState")
+        } else {
+            None
+        };
+        let view = observed
+            .filter(|s| s["status"] == "completed" && s["pageId"].is_string())
+            .map(|s| {
+                // Command IDs, timings and handle rotations do not change page content.
+                serde_json::json!([
+                    s["sessionId"],
+                    s["pageId"],
+                    s["source"],
+                    s["retainedAnswer"],
+                    s["observationOutcome"]["evidence"],
+                    s["formSnapshot"]
+                ])
+            });
+        if tool == "workflow_observe" && view.is_some() && view == self.previous {
+            self.repeated_reads += 1;
+        }
+        self.previous = view;
+    }
+
+    pub fn check(&self, max_calls: usize) -> Result<(), String> {
+        if (self.structured_only && self.text_bytes != 0)
+            || self.repeated_reads != 0
+            || self.calls == 0
+            || self.calls > max_calls
+            || self.structured_bytes == 0
+        {
+            return Err(format!(
+                "{} calls, {} redundant observations, {} structured bytes",
+                self.calls, self.repeated_reads, self.structured_bytes
+            ));
+        }
+        Ok(())
+    }
+}

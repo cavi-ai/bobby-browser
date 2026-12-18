@@ -19,9 +19,21 @@
 - `download_url` advertises the downloads root that `saveAs` resolves against in its `saveAs` description.
 - Chromium `upload_files` on a button that opens the file chooser, with no file input in the page, sets the files on the input the chooser opens.
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
+- Chromium exposes a listed extension's approval window to an opted-in session when the session owns its opener tab or the one open tab on the site the window names. Field values stay private.
 
 ### Fixed
 
+- Chromium explains every hidden window of a listed extension in `page_list` and in `click_and_wait_for_popup` failures, including a request shown in a window that was already open, and `click_and_wait_for_popup` keeps its full timeout through MCP.
+- Rich-text `setText` verifies whitespace-equivalent paragraph text while preserving the value read from the editor.
+- Form and extraction intents use the same duplicate-field-name error message.
+- Custom listboxes omit unsupported native `selectMany` and `clear` operations from `supportedOperations`.
+- `intent_extract` reads unnamed `main` and `table` regions from role-only hints and retains purpose-based named-link matching.
+- Chromium page settlement counts initial text-only loading updates until content structure or controls appear.
+- Chromium `selectOne` keeps waiting for its option when a loading row appears alongside other options.
+- Chromium `selectOne` verifies committed single-select values when options expose `aria-selected` highlight state.
+- Chromium `selectOne` closes a menu another combobox left open over the control, and accepts an unchanged display that shows the full option label.
+- `setText` verifies the value after leaving the field and suggests `selectOne` if the page empties the field.
+- Role and ordinal targets skip an unfocusable element clipped to one pixel, such as a screen-reader-only heading.
 - The TypeScript SDK accepts candidate ordinals in locate and fill evidence so clients can use the retry target.
 - The Python SDK requests lost session IDs in both runtime info methods.
 - MCP advertises `screenshot` as write-capable because `saveAs` can write to disk.
@@ -48,6 +60,7 @@
 - A `schemaViolation` inside a nullable argument points at the broken field, so a `text` target or `nearText` hint without a matcher `kind` gets `allowedKinds` `exact`, `contains` and `regex`.
 - Chromium resolves a `css`-only target that matches no action candidate as a CSS selector, so `inspect`, `a11y_snapshot` and element `screenshot` reach landmarks, containers, class and combinator selectors.
 - Chromium element scripts that return `null` decode as null and script exceptions surface as JavaScript errors, so `control_action` on a tab, option or other element outside `form_snapshot` says it is not a form control instead of `call_js_fn_by_value returned no value`.
+- Open sessions no longer count against `browser.max_active`; `interface.max_sessions` (default 64) bounds them, so idle agents stop blocking new sessions.
 - `form_snapshot` and `control_action` read a native select's selected options past the 512-option cap, so `selectOne` on a long select verifies the chosen option.
 - The `recovery_status` output schema accepts the session listing `{sessionId, workflows}` with workflow ids, so MCP clients that validate output no longer reject it.
 - Chromium `selectOne` on a combobox whose suggestions carry no option role leaves live-region and visually hidden announcements out of the options it reads and lists.
@@ -55,6 +68,9 @@
 - `intent_enter_code` on a code field that leaves the page as the code goes in judges the code by the page that follows instead of failing `targetDetached` or `verificationFailed`.
 - Chromium `click_and_wait_for_download` associates downloads with the clicked page or its new tab and returns the finished file with `savedTo` and `sha256`.
 - The MCP tools reference names the Rust `regex` syntax of `regex` matchers and states that `download_url` `saveAs` names a file directly in the downloads directory.
+- A session's `fingerprint`, `humanize` and `extensionWindows` policy applies before its first page opens, so a session that did not opt in never gets the spoofed persona.
+- Chromium no longer enables the CDP `Runtime` domain on pages, which pages could detect through console argument serialization; execution contexts resolve on demand.
+- Chromium keeps IPC flooding protection and popup blocking on, and `evaluate_javascript` runs as a user gesture so its `window.open` still opens a popup.
 
 ## 0.28.0 - 2026-11-23
 

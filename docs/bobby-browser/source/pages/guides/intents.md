@@ -89,6 +89,16 @@ to retry its wait.
 | `framePath`, `shadowPath` | Paths into frames and shadow roots |
 | `allowBestMatch` | Accept a best-effort match |
 
+For `intent_follow`, leave `allowBestMatch` off when the requested role matters
+or the page may still render a matching control. With vision assistance enabled
+and authorized, setting it to `true` lets the runtime ask for help sooner if
+a link has become a button or a button has become a link. The `purpose` and
+`accessibleName` must match, and three consecutive scans must find the same
+unique, visible, enabled control at the top level. The requested role takes
+priority during those scans. By default, missing names, scoped targets,
+`nearText`, ordinal or attribute hints and boundary actions keep the normal
+wait.
+
 When `intent_locate` or a fill finds no control, its evidence lists up to ten candidates, before any vision step, ranked by how many purpose words match each control's role, name or label. Fill suggestions are filtered for the requested action. A row those words single out reads `purposeOverlap` and carries a score. To retry a visible candidate, copy its `role` and any `ordinal` into hints, use its `name` as `accessibleName`, and keep any original `framePath` or `shadowPath`.
 
 Copy a snapshot node's `target` into hints so `ordinal` is kept. In TypeScript, use `intentHintsFromAccessibilityTarget(node.target)`. With `role` and exact `nearText`, `nearText` is the accessible name and `purpose` stays a free-text task description. A `purpose` is required and bounded. With no hints, `submitAndVerify` targets the button named by `purpose`. With no hints and no control matching `purpose`, `dismissObstruction` fails `obstructionSuspected` naming the open dialog; with `visionAssist` on, vision closes it and the dialog must close for the intent to complete. On Chromium, a `dismissObstruction` with no hints first closes a frame from another origin that holds focus or covers the page's controls, such as an inline menu, with Escape and no vision; it completes `frameOverlayClosed`, or fails `obstructionSuspected` when the frame stays.
@@ -175,7 +185,32 @@ Read the code from your own mail or SMS tool (bobby never reads either), then ca
 
 ## Follow
 
-`intent_follow` replaces a click followed by a wait. Give it `expectedState` (alias `expectedDestination`; send exactly one). Set `boundary: true` when the activation changes state, such as signing out. Evidence is compact by default.
+`intent_follow` replaces a click followed by a wait. Send either `expectedState`
+or its alias `expectedDestination`. Set `boundary: true` when the activation
+changes state, such as signing out. Evidence is compact by default.
+
+Leave `targetWaitMs` out when controls may still appear. The runtime normally
+polls for a missing control for up to five seconds. On a settled page, use
+`targetWaitMs: 0` to check once or choose an integer up to 5000 to limit
+polling. Boundary actions reject this option.
+
+```json
+{"name": "intent_follow", "arguments": {
+  "workflowHandle": "wf_0123456789abcdef0123456789abcdef",
+  "purpose": "Details",
+  "hints": {"role": "link", "accessibleName": "Details"},
+  "targetWaitMs": 0,
+  "expectedState": {
+    "condition": {"kind": "url", "matcher": {"kind": "contains", "value": "/details"}},
+    "timeoutMs": 10000
+  }
+}}
+```
+
+Here the link gets one scan. If activated, its destination still has up to
+ten seconds to appear. A short wait can miss a late control and bring
+forward an authorized selector call. It does not enable vision assistance
+or establish that a control is absent for training.
 
 ## Extract
 

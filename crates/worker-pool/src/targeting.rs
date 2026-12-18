@@ -404,7 +404,7 @@ impl ResolvedTarget {
 
     /// The element's text, a listbox or menu reading one option per line.
     pub async fn listed_text(&self, page: &Page) -> Result<String, CommandError> {
-        self.eval(page, LISTED_TEXT_SCRIPT).await
+        self.eval(page, crate::combobox::LISTED_TEXT_SCRIPT).await
     }
 
     /// The control's value, or an editable region's text; empty for an element
@@ -641,6 +641,13 @@ impl ResolvedTarget {
         eval_scoped(self.execution_page(page), &self.locator.scope, expression).await
     }
 
+    /// Moves focus off the target as a user leaving the field does; returns
+    /// whether it had focus.
+    pub async fn leave(&self, page: &Page) -> Result<bool, CommandError> {
+        self.eval(page, crate::typed_focus::LEAVE_FIELD_SCRIPT)
+            .await
+    }
+
     /// Types into the target and returns whether a page-swapped replacement
     /// control took focus, and the keys, instead of the target.
     pub async fn type_text(
@@ -651,15 +658,16 @@ impl ResolvedTarget {
     ) -> Result<bool, CommandError> {
         // Keys go to the focused control: a native target is clicked into, any
         // other is focused through its locator.
-        match &self.native {
+        let mut replaced = match &self.native {
             Some(element) => {
                 element.click().await.map_err(cdp_error)?;
+                self.settle_focus(page).await?
             }
             None => {
-                self.eval::<bool>(page, "el.focus(); return true").await?;
+                self.eval(page, crate::typed_focus::FOCUS_AND_SETTLE_SCRIPT)
+                    .await?
             }
-        }
-        let mut replaced = self.settle_focus(page).await?;
+        };
         // A frame from another origin that took focus with the field, such as
         // an inline menu, gets Escape; the field is then focused again.
         if self
@@ -671,9 +679,10 @@ impl ResolvedTarget {
                 .press_key("Escape")
                 .await
                 .map_err(cdp_error)?;
-            tokio::time::sleep(FRAME_OVERLAY_CLOSE_WAIT).await;
-            self.eval::<bool>(page, "el.focus(); return true").await?;
-            replaced = self.settle_focus(page).await?;
+            tokio::time::sleep(crate::FRAME_OVERLAY_CLOSE_WAIT).await;
+            replaced = self
+                .eval(page, crate::typed_focus::FOCUS_AND_SETTLE_SCRIPT)
+                .await?;
         }
         if clear_first && replaced {
             self.clear_focused(page).await?;
@@ -720,25 +729,24 @@ impl ResolvedTarget {
         Ok(replaced)
     }
 
-    pub async fn is_select(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(page, "return el instanceof HTMLSelectElement")
-            .await
-    }
-
-    /// Anchors with a `download` attribute trigger a download on click, which
-    /// a plain click would otherwise drop silently in headless Chromium.
-    pub async fn is_download_link(&self, page: &Page) -> Result<bool, CommandError> {
+    pub async fn prepare_click(
+        &self,
+        page: &Page,
+    ) -> Result<(bool, Option<String>, bool), CommandError> {
+        let scroll = if self.native.is_some() {
+            "el.scrollIntoViewIfNeeded();"
+        } else {
+            "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+        };
         self.eval(
             page,
-            "return el instanceof HTMLAnchorElement && el.hasAttribute('download')",
-        )
-        .await
-    }
-
-    pub async fn is_checkable(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(
-            page,
-            "return el instanceof HTMLInputElement && (el.type==='checkbox'||el.type==='radio')",
+            &format!(
+                "const download = el instanceof HTMLAnchorElement && el.hasAttribute('download');
+                 if (download) return [true, null, false];
+                 const text = el.innerText || '';
+                 try {{ {scroll} }} catch {{ return [false, text, false]; }}
+                 return [false, text, true];"
+            ),
         )
         .await
     }
@@ -778,273 +786,23 @@ impl ResolvedTarget {
     }
 
     /// Chooses the option of an ARIA combobox, menu button or text box whose
-    /// text is `value` (ignoring case and spacing). Uses matching results
-    /// already open in the text field's popup or types to filter them. For
-    /// a button, opens its menu. Verifies the choice after pressing the option.
+    /// text is `value`; see [`crate::combobox::select_option`].
     pub async fn select_combobox_option(
         &self,
         page: &Page,
         value: &str,
     ) -> Result<String, CommandError> {
-        let takes_text = self.eval::<bool>(page, COMBOBOX_TAKES_TEXT_SCRIPT).await?;
-        let wanted = option_json(value)?;
-        self.eval::<bool>(page, &format!("{COMBOBOX_OPTIONS} {COMBOBOX_MARK_SCRIPT}"))
-            .await?;
-        let already_open = takes_text
-            && self
-                .eval::<bool>(
-                    page,
-                    &format!(
-                        "const wanted={wanted}; {COMBOBOX_OPTIONS}
-                         if (!ids.length || el.getAttribute('aria-expanded') === 'false') return false;
-                         {COMBOBOX_ROLELESS} rolelessOptions(true); {COMBOBOX_PICK}
-                         return Boolean(match);"
-                    ),
-                )
-                .await?;
-        if takes_text {
-            if !already_open {
-                // Typing a newline emits Enter. Option labels use normalized spaces.
-                self.type_text(page, &value.replace(['\r', '\n'], " "), true)
-                    .await?;
-            }
-        } else {
-            self.click(page).await?;
-        }
-        let roleless = format!("{COMBOBOX_ROLELESS} rolelessOptions({already_open});");
-        let find = format!(
-            "const wanted={wanted}; {COMBOBOX_OPTIONS} {roleless} {COMBOBOX_PICK} {COMBOBOX_OPTION_FOUND}"
-        );
-        let started = Instant::now();
-        let option = loop {
-            let found: ComboboxOption = self.eval(page, &find).await?;
-            if found.ambiguous {
-                return Err(ambiguous_roleless_option());
-            }
-            let wait = if found.loading {
-                COMBOBOX_LOADING_WAIT
-            } else {
-                COMBOBOX_OPTION_WAIT
-            };
-            if found.text.is_some() || started.elapsed() >= wait {
-                break found;
-            }
-            tokio::time::sleep(COMBOBOX_POLL).await;
-        };
-        let Some(text) = option.text else {
-            let offered = if takes_text {
-                self.offered_options(page).await?
-            } else {
-                Vec::new()
-            };
-            return Err(target_error(
-                ErrorCode::TargetNotFound,
-                format!(
-                    "no option of the combobox reads {value:?}; options: {:?}",
-                    if offered.is_empty() {
-                        option.shown
-                    } else {
-                        offered
-                    }
-                ),
-            ));
-        };
-        let readback = format!(
-            "const chosen={}; {COMBOBOX_OPTIONS} {roleless} {} {COMBOBOX_CHOICE_STATE}",
-            option_json(&text)?,
-            crate::form_snapshot::SHOWN_VALUE_FUNCTION
-        );
-        let before = if takes_text {
-            self.eval::<serde_json::Value>(
-                page,
-                &format!("{readback} return {{own, shown, selected}};"),
-            )
-            .await?
-        } else {
-            serde_json::Value::Null
-        };
-        self.press_option(page, option.x.zip(option.y), &wanted, &roleless)
-            .await?;
-        // Older text suggestions without a selection state signal selection
-        // by dismissing the results while retaining the chosen text.
-        let allow_dismissal = !already_open && !option.tracks_selection;
-        let shows = format!(
-            "{readback} const before={before}; const allowDismissal={allow_dismissal}; {COMBOBOX_SHOWS_SCRIPT}"
-        );
-        let deadline = Instant::now() + COMBOBOX_OPTION_WAIT;
-        loop {
-            let shown: ComboboxShown = self.eval(page, &shows).await?;
-            if shown.chosen {
-                if !takes_text {
-                    self.close_menu(page).await?;
-                }
-                return Ok(text);
-            }
-            if Instant::now() >= deadline {
-                return Err(target_error(
-                    ErrorCode::VerificationFailed,
-                    format!(
-                        "the combobox shows {:?} after choosing the option {text:?}",
-                        shown.value
-                    ),
-                ));
-            }
-            tokio::time::sleep(COMBOBOX_POLL).await;
-        }
+        crate::combobox::select_option(&ChromiumCombobox { target: self, page }, value).await
     }
 
-    /// Sets the checked items of a menu button's menu to exactly `values`,
-    /// one press at a time, reopening the menu when a press closes it; closes
-    /// the menu and returns the checked item texts.
+    /// Sets the checked items of a menu button's menu to exactly `values`;
+    /// see [`crate::combobox::select_options`].
     pub async fn select_combobox_options(
         &self,
         page: &Page,
         values: &[String],
     ) -> Result<Vec<String>, CommandError> {
-        let chosen = serde_json::to_string(values).map_err(|error| {
-            target_error(
-                ErrorCode::InvalidRequest,
-                format!("invalid option values: {error}"),
-            )
-        })?;
-        let read = format!("const chosen={chosen}; {COMBOBOX_OPTIONS} {COMBOBOX_ITEMS_STATE}");
-        let mut opens = 0;
-        let mut presses = 0;
-        loop {
-            let mut state: ComboboxItems = self.eval(page, &read).await?;
-            if state.items.is_empty() {
-                if opens > values.len() + 1 {
-                    return Err(target_error(
-                        ErrorCode::TargetNotFound,
-                        "the menu shows no items",
-                    ));
-                }
-                self.click(page).await?;
-                opens += 1;
-                let deadline = Instant::now() + COMBOBOX_OPTION_WAIT;
-                while state.items.is_empty() && Instant::now() < deadline {
-                    tokio::time::sleep(COMBOBOX_POLL).await;
-                    state = self.eval(page, &read).await?;
-                }
-                continue;
-            }
-            if !state.missing.is_empty() {
-                return Err(target_error(
-                    ErrorCode::TargetNotFound,
-                    format!(
-                        "no item of the menu reads {:?}; items: {:?}",
-                        state.missing, state.items
-                    ),
-                ));
-            }
-            let Some(next) = state.next else {
-                self.close_menu(page).await?;
-                return Ok(state.checked);
-            };
-            presses += 1;
-            if presses > state.items.len() * 2 {
-                return Err(target_error(
-                    ErrorCode::VerificationFailed,
-                    format!("the menu keeps {:?} checked", state.checked),
-                ));
-            }
-            let was = state.checked.contains(&next);
-            self.press_option(page, state.x.zip(state.y), &option_json(&next)?, "")
-                .await?;
-            // The next read waits for the press to land, so an item is never
-            // pressed twice.
-            let deadline = Instant::now() + COMBOBOX_OPTION_WAIT;
-            loop {
-                tokio::time::sleep(COMBOBOX_POLL).await;
-                let after: ComboboxItems = self.eval(page, &read).await?;
-                if after.items.is_empty()
-                    || after.checked.contains(&next) != was
-                    || Instant::now() >= deadline
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// A trusted press where the option holds still in the top-level viewport;
-    /// otherwise the page's own event sequence.
-    async fn press_option(
-        &self,
-        page: &Page,
-        point: Option<(f64, f64)>,
-        wanted: &str,
-        roleless: &str,
-    ) -> Result<(), CommandError> {
-        let settled =
-            if point.is_some() && self.frame_path.is_empty() && self.frame_owners.is_empty() {
-                self.settled_option_point(page, wanted, roleless).await?
-            } else {
-                None
-            };
-        match settled {
-            Some((x, y)) => {
-                page.click(Point { x, y }).await.map_err(cdp_error)?;
-            }
-            None => {
-                let press = format!(
-                    "const wanted={wanted}; {COMBOBOX_OPTIONS} {roleless} {COMBOBOX_PICK} {COMBOBOX_OPTION_PRESS}"
-                );
-                if !self.eval::<bool>(page, &press).await? {
-                    return Err(ambiguous_roleless_option());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The option's center once two reads agree and the point hits the option.
-    async fn settled_option_point(
-        &self,
-        page: &Page,
-        wanted: &str,
-        roleless: &str,
-    ) -> Result<Option<(f64, f64)>, CommandError> {
-        let read = format!(
-            "const wanted={wanted}; {COMBOBOX_OPTIONS} {roleless} {COMBOBOX_PICK} {COMBOBOX_OPTION_POINT}"
-        );
-        let mut last = None;
-        for _ in 0..COMBOBOX_SETTLE_READS {
-            let point: Option<ComboboxPoint> = self.eval(page, &read).await?;
-            let point = point.ok_or_else(ambiguous_roleless_option)?;
-            let current = point.hit.then_some((point.x, point.y));
-            if current.is_some() && current == last {
-                return Ok(current);
-            }
-            last = current;
-            tokio::time::sleep(COMBOBOX_SETTLE_POLL).await;
-        }
-        Ok(None)
-    }
-
-    /// Empties the text that filtered the options and reads every option the
-    /// control then offers.
-    async fn offered_options(&self, page: &Page) -> Result<Vec<String>, CommandError> {
-        self.clear_editable(page).await?;
-        let read = format!(
-            "{COMBOBOX_OPTIONS} {COMBOBOX_ROLELESS} rolelessOptions(false); {COMBOBOX_OFFERED}"
-        );
-        let deadline = Instant::now() + COMBOBOX_OPTION_WAIT / 2;
-        loop {
-            let offered: Vec<String> = self.eval(page, &read).await?;
-            if !offered.is_empty() || Instant::now() >= deadline {
-                return Ok(offered);
-            }
-            tokio::time::sleep(COMBOBOX_POLL).await;
-        }
-    }
-
-    /// Closes the menu a menu button left open after a choice.
-    async fn close_menu(&self, page: &Page) -> Result<(), CommandError> {
-        if self.eval::<bool>(page, COMBOBOX_MENU_OPEN_SCRIPT).await? {
-            self.click(page).await?;
-        }
-        Ok(())
+        crate::combobox::select_options(&ChromiumCombobox { target: self, page }, values).await
     }
 
     pub async fn select_options(
@@ -1219,9 +977,10 @@ impl ResolvedTarget {
         chosen
     }
 
-    /// Whether the target takes typed text; see [`ACCEPTS_TEXT_SCRIPT`].
-    pub async fn accepts_text(&self, page: &Page) -> Result<bool, CommandError> {
-        self.eval(page, ACCEPTS_TEXT_SCRIPT).await
+    pub(crate) async fn typing_target(&self, page: &Page) -> Result<TypingTarget, CommandError> {
+        let script = crate::typed_focus::TYPING_TARGET_SCRIPT;
+        self.eval(page, &format!("{script}\nreturn typingTargetKind(el);"))
+            .await
     }
 
     async fn eval<T: DeserializeOwned>(
@@ -1305,231 +1064,42 @@ async fn set_input_files(
     Ok(())
 }
 
-/// How long an ARIA combobox may take to show the wanted option, and to show
-/// the choice once the option is pressed.
-const COMBOBOX_OPTION_WAIT: Duration = Duration::from_secs(3);
-/// How long a combobox that shows only a loading state may take to list options.
-const COMBOBOX_LOADING_WAIT: Duration = Duration::from_secs(15);
-const COMBOBOX_POLL: Duration = Duration::from_millis(100);
-const COMBOBOX_SETTLE_READS: usize = 10;
-const COMBOBOX_SETTLE_POLL: Duration = Duration::from_millis(50);
-
-#[derive(Deserialize)]
-struct ComboboxOption {
-    text: Option<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-    #[serde(default)]
-    shown: Vec<String>,
-    #[serde(default)]
-    loading: bool,
-    #[serde(default)]
-    ambiguous: bool,
-    #[serde(default)]
-    tracks_selection: bool,
+/// [`crate::combobox::ComboboxControl`] over a resolved Chromium target.
+struct ChromiumCombobox<'a> {
+    target: &'a ResolvedTarget,
+    page: &'a Page,
 }
 
-#[derive(Deserialize)]
-struct ComboboxPoint {
-    x: f64,
-    y: f64,
-    hit: bool,
-}
-
-#[derive(Deserialize)]
-struct ComboboxShown {
-    chosen: bool,
-    value: String,
-}
-
-#[derive(Deserialize)]
-struct ComboboxItems {
-    items: Vec<String>,
-    missing: Vec<String>,
-    checked: Vec<String>,
-    next: Option<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-}
-
-fn ambiguous_roleless_option() -> CommandError {
-    target_error(
-        ErrorCode::TargetAmbiguous,
-        "more than one roleless option matches the requested value",
-    )
-}
-
-fn option_json(value: &str) -> Result<String, CommandError> {
-    serde_json::to_string(value).map_err(|error| {
-        target_error(
-            ErrorCode::InvalidRequest,
-            format!("invalid option value: {error}"),
-        )
-    })
-}
-
-/// Function body with `el` bound: whether the combobox is a text field.
-const COMBOBOX_TAKES_TEXT_SCRIPT: &str = "return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable;";
-
-/// Records rendered elements in the document and the field's shadow root so
-/// the roleless fallback can recognize suggestions that appear after typing.
-const COMBOBOX_MARK_SCRIPT: &str = r#"
-    const shown = new WeakSet();
-    for (const root of pageRoots) {
-        for (const node of root.querySelectorAll('*')) {
-            if (node.getClientRects().length) shown.add(node);
-        }
+#[async_trait::async_trait]
+impl crate::combobox::ComboboxControl for ChromiumCombobox<'_> {
+    async fn eval_json(&self, body: &str) -> Result<serde_json::Value, CommandError> {
+        self.target.eval(self.page, body).await
     }
-    el[Symbol.for('bobby.shownBeforeOptions')] = shown;
-    return true;
-"#;
 
-/// Shared by the option scripts, with `el` bound: the visible, enabled
-/// options and menu items of the control's own popup (`aria-controls` or
-/// `aria-owns`), else of its document.
-const COMBOBOX_OPTIONS: &str = r#"
-    const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
-    const key = s => norm(s).toLowerCase();
-    const doc = el.ownerDocument;
-    const home = el.getRootNode();
-    const pageRoots = home === doc ? [doc] : [home, doc];
-    const visible = o => {
-        const r = o.getBoundingClientRect();
-        const s = getComputedStyle(o);
-        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-    };
-    const ids = ['aria-controls', 'aria-owns']
-        .flatMap(a => (el.getAttribute(a) || '').split(/\s+/)).filter(Boolean);
-    const roots = ids.length
-        ? [...new Set(ids.map(id => home.getElementById?.(id) || doc.getElementById(id)).filter(Boolean))]
-        : pageRoots;
-    const listed = roots.flatMap(r => [...r.querySelectorAll(
-        '[role="option"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="menuitem"]'
-    )]);
-    let options = listed.filter(o => visible(o) && o.getAttribute('aria-disabled') !== 'true');
-    let inferredOptions = false;
-"#;
-
-/// After [`COMBOBOX_OPTIONS`], detects roleless rows. Only a popup associated
-/// with the field can supply rows that were visible before the operation.
-/// Visible live containers can hold options alongside announcement nodes.
-const COMBOBOX_ROLELESS: &str = r#"
-    const rolelessOptions = includeExisting => {
-        if (options.length) return;
-        const useExisting = includeExisting && ids.length > 0 && el.getAttribute('aria-expanded') !== 'false';
-        const before = el[Symbol.for('bobby.shownBeforeOptions')];
-        if (!before && !useExisting) return;
-        const row = n => {
-            const own = norm(n.textContent);
-            if (!own || own.length > 200) return false;
-            const kids = [...n.children].filter(c => norm(c.textContent));
-            return kids.length === 0 || (kids.length === 1 && norm(kids[0].textContent) !== own);
-        };
-        const tiny = n => {
-            const r = n.getBoundingClientRect();
-            return r.width <= 1 || r.height <= 1;
-        };
-        const spoken = n => {
-            const region = n.closest('[aria-live]');
-            const live = region?.getAttribute('aria-live').trim().toLowerCase();
-            const announcement = (live === 'polite' || live === 'assertive')
-                && (region === n || tiny(region));
-            return tiny(n) || announcement
-                || Boolean(n.closest('[role="status"],[role="alert"],[role="log"]'));
-        };
-        inferredOptions = true;
-        options = roots.flatMap(r => [...r.querySelectorAll('*')]).filter(n =>
-            (useExisting || !before.has(n)) && n !== el && !n.contains(el) && visible(n) && !spoken(n) && row(n));
-    };
-"#;
-
-/// After the option lists: prefer exact text, then ignore case. Inferred
-/// rows have no semantic identity to break a tie.
-const COMBOBOX_PICK: &str = r#"
-    const exact = options.filter(o => norm(o.textContent) === norm(wanted));
-    const matches = exact.length ? exact : options.filter(o => key(o.textContent) === key(wanted));
-    const ambiguous = inferredOptions && matches.length > 1;
-    const match = ambiguous ? null : matches[0];
-"#;
-
-/// After [`COMBOBOX_PICK`]: the matching option's text and viewport center,
-/// or the texts of the options shown.
-const COMBOBOX_OPTION_FOUND: &str = r#"
-    if (ambiguous) return {ambiguous};
-    if (!match) {
-        const busy = n => n.getAttribute?.('aria-busy') === 'true';
-        const loading = busy(el) || roots.some(busy) ||
-            (options.length > 0 && options.every(o => /^(loading|searching|please wait)\b/i.test(norm(o.textContent))));
-        return {shown: options.slice(0, 10).map(o => norm(o.textContent).slice(0, 80)), loading};
+    async fn type_text(&self, text: &str, clear_first: bool) -> Result<(), CommandError> {
+        self.target
+            .type_text(self.page, text, clear_first)
+            .await
+            .map(|_| ())
     }
-    match.scrollIntoView({block: 'nearest'});
-    const r = match.getBoundingClientRect();
-    return {
-        text: norm(match.textContent), x: r.left + r.width / 2, y: r.top + r.height / 2,
-        tracks_selection: match.hasAttribute('aria-selected') || match.hasAttribute('aria-checked')
-    };
-"#;
 
-/// After [`COMBOBOX_PICK`]: the matching option's viewport center and whether
-/// that point hits the option.
-const COMBOBOX_OPTION_POINT: &str = "if(ambiguous) return null; if(!match) return {x:0,y:0,hit:false}; const r=match.getBoundingClientRect(); const x=r.left+r.width/2; const y=r.top+r.height/2; const at=doc.elementFromPoint(x,y); return {x,y,hit:Boolean(at&&(at===match||match.contains(at)))};";
-
-/// Function body with `el` bound: its text, a listbox or menu reading one
-/// option per line so adjacent options never run together.
-const LISTED_TEXT_SCRIPT: &str = "const items=el.matches('[role=\"listbox\"],[role=\"menu\"]')?[...el.querySelectorAll('[role=\"option\"],[role=\"menuitem\"],[role=\"menuitemradio\"],[role=\"menuitemcheckbox\"]')]:[]; return items.length?items.map(o=>String(o.innerText||o.textContent||'').replace(/\\s+/g,' ').trim()).filter(Boolean).join('\\n'):(el.innerText||'');";
-
-/// After [`COMBOBOX_PICK`]: hovers, then presses the matching option with the
-/// pointer and mouse events a person's click fires, so a list that commits
-/// its highlighted option commits this one.
-const COMBOBOX_OPTION_PRESS: &str = "if(ambiguous) return false; if(!match) throw new Error('the combobox option is gone'); const r=match.getBoundingClientRect(); const at={clientX:r.left+r.width/2,clientY:r.top+r.height/2}; for(const type of ['pointerover','pointerenter','mouseover','mouseenter','pointermove','mousemove','pointerdown','mousedown','pointerup','mouseup','click']){const E=type.startsWith('pointer')?PointerEvent:MouseEvent; match.dispatchEvent(new E(type,{...at,bubbles:!type.endsWith('enter'),cancelable:true,composed:true,view:doc.defaultView}))} return true;";
-
-/// After the option lists: the texts of every option offered.
-const COMBOBOX_OFFERED: &str =
-    "return options.slice(0,50).map(o=>norm(o.textContent).slice(0,120));";
-
-/// With `chosen` bound, after [`COMBOBOX_OPTIONS`]: the menu's items, the
-/// chosen values no item reads, the checked items, and the first item whose
-/// checked state differs from `chosen`, with its viewport center.
-const COMBOBOX_ITEMS_STATE: &str = "const want=new Set(chosen.map(key)); const on=o=>o.getAttribute('aria-checked')==='true'||o.getAttribute('aria-selected')==='true'; const items=options.map(o=>({o,text:norm(o.textContent),on:on(o)})); const missing=items.length?chosen.filter(v=>!items.some(i=>key(i.text)===key(v))):[]; const next=items.find(i=>want.has(key(i.text))!==i.on); let x=null,y=null; if(next){next.o.scrollIntoView({block:'nearest'}); const r=next.o.getBoundingClientRect(); x=r.left+r.width/2; y=r.top+r.height/2;} return {items:items.slice(0,50).map(i=>i.text.slice(0,120)), missing, checked:items.filter(i=>i.on).map(i=>i.text), next:next?next.text:null, x, y};";
-
-/// Function body with `el` bound: whether the control's menu is still open.
-const COMBOBOX_MENU_OPEN_SCRIPT: &str = "if(el.getAttribute('aria-expanded')==='false') return false; const visible=o=>{const r=o.getBoundingClientRect(); return r.width>0&&r.height>0&&getComputedStyle(o).visibility!=='hidden'}; return [...el.ownerDocument.querySelectorAll('[role=\"menuitemradio\"],[role=\"menuitemcheckbox\"],[role=\"menuitem\"],[role=\"option\"]')].some(visible);";
-
-/// Reads a choice's text, adjacent visible value, and selection state within its popup.
-const COMBOBOX_CHOICE_STATE: &str = r#"
-    const own = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
-        ? el.value : el.innerText ?? el.textContent;
-    const label = key(chosen);
-    const readsChoice = o => key(o.textContent) === label;
-    // In a single-select popup aria-selected can follow the highlighted row.
-    const selected = listed.some(o => readsChoice(o) &&
-        (o.getAttribute('aria-checked') === 'true' || (o.getAttribute('aria-selected') === 'true' &&
-            o.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true')));
-    const shown = key(shownValue(el));
-"#;
-
-/// A text field must show evidence beyond the query typed before the press.
-/// A button may display the choice in its own text or adjacent visible text.
-const COMBOBOX_SHOWS_SCRIPT: &str = r#"
-    const value = key(own);
-    if (selected && (!before || !before.selected)) return {chosen: true, value: label};
-    if (value === label && (!before || own !== before.own ||
-        (allowDismissal && !options.some(readsChoice)))) return {chosen: true, value};
-    const words = s => s.split(' ').filter(Boolean);
-    const compact = s => s.replace(/\s/g, '');
-    const showsLabel = shown && (shown === label || (!value &&
-        (words(shown).every(w => words(label).includes(w)) || compact(label).includes(compact(shown)))));
-    if (showsLabel && (!before || shown !== before.shown)) return {chosen: true, value: shown};
-    if (before) return {chosen: false, value};
-
-    let node = el.parentElement;
-    for (let hop = 0; node && hop < 3; hop++, node = node.parentElement) {
-        if (node.querySelector('[role="option"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="menuitem"]')) break;
-        const text = key(node.innerText);
-        if (text.length <= label.length + 200 && text.includes(label)) return {chosen: true, value: text};
+    async fn clear_editable(&self) -> Result<(), CommandError> {
+        self.target.clear_editable(self.page).await
     }
-    return {chosen: false, value};
-"#;
+
+    async fn click(&self) -> Result<(), CommandError> {
+        self.target.click(self.page).await
+    }
+
+    async fn click_point(&self, x: f64, y: f64) -> Result<(), CommandError> {
+        self.page.click(Point { x, y }).await.map_err(cdp_error)?;
+        Ok(())
+    }
+
+    fn top_level(&self) -> bool {
+        self.target.frame_path.is_empty() && self.target.frame_owners.is_empty()
+    }
+}
 
 /// Function body with `el` bound: the page rectangle to capture for `el`,
 /// scrolled into view. An element under 4 px a side (a hidden file input)
@@ -1541,9 +1111,14 @@ const ELEMENT_SHOT_SCRIPT: &str = "const tiny=n=>{const r=n.getBoundingClientRec
 /// input inside it or inside the nearest of four ancestors holding just one.
 const FILE_INPUT_OF_SCRIPT: &str = "const isFile=n=>n instanceof HTMLInputElement&&n.type==='file'; if(isFile(el)) return el; if(isFile(el.control)) return el.control; const inside=n=>[...n.querySelectorAll('input[type=\"file\"]')]; const own=inside(el); if(own.length===1) return own[0]; for(let node=el.parentElement,hop=0; node&&hop<4; node=node.parentElement,hop++){ const found=inside(node); if(found.length===1) return found[0]; if(found.length>1) break; } return el;";
 
-/// Function body with `el` bound: whether `el` takes typed text. Checked
-/// before any key is dispatched.
-pub(crate) const ACCEPTS_TEXT_SCRIPT: &str = "return !el.disabled && !el.closest('fieldset[disabled]') && ((el instanceof HTMLInputElement && !el.readOnly && !['hidden','button','submit','reset','image','file'].includes((el.type||'text').toLowerCase())) || (el instanceof HTMLTextAreaElement && !el.readOnly) || el instanceof HTMLSelectElement || el.isContentEditable);";
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TypingTarget {
+    Uneditable,
+    Checkable,
+    Select,
+    Text,
+}
 
 /// The DOM backend node id for a gathered candidate, for correlating it with
 /// a CDP frame owner (`DOM.getFrameOwner`'s `backend_node_id`) or an AX tree
@@ -1677,7 +1252,8 @@ pub(crate) async fn iframe_candidates(
     context_id: Option<ExecutionContextId>,
 ) -> Result<Vec<Candidate>, CommandError> {
     let scope_id = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let raw = collect_candidates(page, context_id, &[], scope_id, true).await?;
+    let raw =
+        collect_candidates(page, context_id, &[], scope_id, GatherOptions::plain(true)).await?;
     Ok(raw
         .into_iter()
         .map(into_candidate)
@@ -1728,12 +1304,13 @@ pub async fn gather_candidates(
 ) -> Result<Vec<Candidate>, CommandError> {
     let scope = open_target_scope(page, target, browser).await?;
     let scope_ref = scope.locator_scope();
+    let options = GatherOptions::for_target(target);
     let (raw, _owners) = collect_candidates_merged(
         &scope.execution_page,
         &scope_ref,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        options,
     )
     .await?;
     let mut candidates =
@@ -1754,7 +1331,9 @@ pub async fn gather_candidates(
             .map(|frame| (frame.clone(), frame_hop(frame, &candidates)))
             .collect();
         for (frame, hop) in frames {
-            let gathered = gather_frame_candidates(&scope, &frame, &hop, browser).await;
+            let gathered =
+                gather_frame_candidates(&scope, &frame, &hop, browser, options.absolute_links)
+                    .await;
             if let Ok(mut gathered) = gathered {
                 candidates.append(&mut gathered);
             }
@@ -1816,6 +1395,7 @@ async fn gather_frame_candidates(
     frame: &Candidate,
     hop: &TargetSpec,
     browser: Option<&BrowserHandle>,
+    absolute_links: bool,
 ) -> Result<Vec<Candidate>, CommandError> {
     let locator_scope = scope.locator_scope();
     let Some(child) = owned_frame(
@@ -1835,7 +1415,17 @@ async fn gather_frame_candidates(
         .await
         .map_err(cdp_error)?;
     let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let raw = collect_candidates(&child.session, context_id, &[], nested_scope, true).await?;
+    let raw = collect_candidates(
+        &child.session,
+        context_id,
+        &[],
+        nested_scope,
+        GatherOptions {
+            pierce_roots: true,
+            absolute_links,
+        },
+    )
+    .await?;
     Ok(raw
         .into_iter()
         .map(|item| {
@@ -1899,8 +1489,14 @@ async fn open_target_scope(
     let mut frame_owners = Vec::new();
 
     for (index, frame_target) in target.frame_path.iter().enumerate() {
-        let raw =
-            collect_candidates(&execution_page, context_id, &shadow_hosts, scope_id, true).await?;
+        let raw = collect_candidates(
+            &execution_page,
+            context_id,
+            &shadow_hosts,
+            scope_id,
+            GatherOptions::plain(true),
+        )
+        .await?;
         // A hop stamped for an unnamed iframe carries `accessibleName: ""`
         // (see `descend_a11y_iframes`); normalize it to `None` here so
         // `choose` does not filter out every unnamed candidate.
@@ -1971,12 +1567,24 @@ async fn open_target_scope(
         for pierce in [false, true] {
             let raw = match &scope_ref {
                 LocatorScope::Context(_) => {
-                    collect_candidates(&execution_page, context_id, &shadow_hosts, scope_id, pierce)
-                        .await?
+                    collect_candidates(
+                        &execution_page,
+                        context_id,
+                        &shadow_hosts,
+                        scope_id,
+                        GatherOptions::plain(pierce),
+                    )
+                    .await?
                 }
                 LocatorScope::ClosedRoot(element) => {
                     let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-                    collect_candidates_within(element, &shadow_hosts, nested_scope, pierce).await?
+                    collect_candidates_within(
+                        element,
+                        &shadow_hosts,
+                        nested_scope,
+                        GatherOptions::plain(pierce),
+                    )
+                    .await?
                 }
             };
             let candidates: Vec<_> = raw.into_iter().map(into_candidate).collect();
@@ -2143,7 +1751,7 @@ pub async fn resolve_target_with_visibility(
         &base_scope,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        GatherOptions::for_target(target),
     )
     .await?;
     let raw =
@@ -2261,7 +1869,7 @@ pub async fn resolve_ambiguous_wait_values(
         &base_scope,
         &scope.shadow_hosts,
         scope.scope_id,
-        !dom_engine::is_unnamed_file_target(target),
+        GatherOptions::for_target(target),
     )
     .await?;
     let candidates: Vec<Candidate> = raw.into_iter().map(into_candidate).collect();
@@ -2525,14 +2133,57 @@ fn choose(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GatherOptions {
+    pierce_roots: bool,
+    absolute_links: bool,
+}
+
+impl GatherOptions {
+    fn plain(pierce_roots: bool) -> Self {
+        Self {
+            pierce_roots,
+            absolute_links: false,
+        }
+    }
+
+    // A snapshot URL identifies a destination, while ordinary attribute
+    // queries match the literal HTML. Only opt into destination matching
+    // for a strict, named link without an occurrence or best-match override.
+    fn for_target(target: &TargetSpec) -> Self {
+        let absolute_links = target
+            .role
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("link"))
+            && target
+                .accessible_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            && target.ordinal.is_none()
+            && !target.allow_best_match
+            && target.attributes.get("href").is_some_and(|href| {
+                url::Url::parse(href).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.as_str() == href
+                })
+            });
+        Self {
+            pierce_roots: !dom_engine::is_unnamed_file_target(target),
+            absolute_links,
+        }
+    }
+}
+
 async fn collect_candidates(
     page: &Page,
     context_id: Option<ExecutionContextId>,
     shadow_hosts: &[String],
     scope: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<Vec<BrowserCandidate>, CommandError> {
-    let operation = candidate_collector_operation(scope, pierce_roots)?;
+    let operation = candidate_collector_operation(scope, options)?;
     evaluate_in_context(
         page,
         context_id,
@@ -2548,9 +2199,9 @@ async fn collect_candidates_within(
     element: &Element,
     shadow_hosts: &[String],
     scope: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<Vec<BrowserCandidate>, CommandError> {
-    let operation = candidate_collector_operation(scope, pierce_roots)?;
+    let operation = candidate_collector_operation(scope, options)?;
     let function_declaration = closed_root_scope_expression(shadow_hosts, &operation)?;
     let value = element
         .call_js_fn_by_value(function_declaration, false)
@@ -2569,38 +2220,63 @@ async fn collect_candidates_merged(
     scope: &LocatorScope,
     shadow_hosts: &[String],
     gather_scope_id: u64,
-    pierce_roots: bool,
+    options: GatherOptions,
 ) -> Result<(Vec<BrowserCandidate>, HashMap<String, Arc<Element>>), CommandError> {
     let mut candidates = match scope {
         LocatorScope::Context(context_id) => {
-            collect_candidates(
-                page,
-                *context_id,
-                shadow_hosts,
-                gather_scope_id,
-                pierce_roots,
-            )
-            .await?
+            collect_candidates(page, *context_id, shadow_hosts, gather_scope_id, options).await?
         }
         LocatorScope::ClosedRoot(element) => {
-            collect_candidates_within(element, shadow_hosts, gather_scope_id, pierce_roots).await?
+            collect_candidates_within(element, shadow_hosts, gather_scope_id, options).await?
         }
     };
 
     let mut owners = HashMap::new();
-    if !pierce_roots {
-        return Ok((candidates, owners));
-    }
-    let closed_roots = discover_closed_shadow_roots(page, scope, shadow_hosts).await?;
-    for root in closed_roots {
-        let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
-        let mut nested = collect_candidates_within(&root, &[], nested_scope, true).await?;
-        for candidate in &nested {
-            owners.insert(candidate.id.clone(), Arc::clone(&root));
+    if options.pierce_roots {
+        let closed_roots = discover_closed_shadow_roots(page, scope, shadow_hosts).await?;
+        for root in closed_roots {
+            let nested_scope = TARGET_SCOPE.fetch_add(1, Ordering::Relaxed);
+            let mut nested = collect_candidates_within(&root, &[], nested_scope, options).await?;
+            for candidate in &nested {
+                owners.insert(candidate.id.clone(), Arc::clone(&root));
+            }
+            candidates.append(&mut nested);
         }
-        candidates.append(&mut nested);
+    }
+    if crate::chromium::is_extension_page(page).await {
+        candidates.iter_mut().for_each(withhold_field_contents);
     }
     Ok((candidates, owners))
+}
+
+/// An extension window's text field keeps its label but not its value, nor a
+/// name read from the text inside it.
+fn withhold_field_contents(candidate: &mut BrowserCandidate) {
+    let field = match candidate.tag.as_deref() {
+        Some("textarea") => true,
+        Some("input") => !matches!(
+            candidate.attributes.get("type").map(String::as_str),
+            Some("button" | "submit" | "reset" | "image" | "file" | "checkbox" | "radio")
+        ),
+        _ => matches!(
+            candidate.role.as_deref(),
+            Some("textbox" | "searchbox" | "spinbutton")
+        ),
+    };
+    if !field {
+        return;
+    }
+    candidate.text.clear();
+    candidate.name = [
+        candidate.label.as_deref(),
+        candidate.attributes.get("aria-label").map(String::as_str),
+        candidate.attributes.get("placeholder").map(String::as_str),
+        candidate.attributes.get("title").map(String::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| !name.trim().is_empty())
+    .map(str::to_owned);
 }
 
 /// Discovers every closed shadow root reachable within the given scope.
@@ -2937,11 +2613,18 @@ async fn discover_closed_root_for_candidate(
         .map(|root| root.backend_node_id))
 }
 
-fn candidate_collector_operation(scope: u64, pierce_roots: bool) -> Result<String, CommandError> {
+fn candidate_collector_operation(
+    scope: u64,
+    options: GatherOptions,
+) -> Result<String, CommandError> {
+    let GatherOptions {
+        pierce_roots,
+        absolute_links,
+    } = options;
     let prefix = serde_json::to_string(&format!("bobby-{scope}-"))
         .map_err(|error| target_error(ErrorCode::InvalidRequest, error))?;
     Ok(format!(
-        "return ({}) (root, {{prefix:{prefix},pierceOpen:{pierce_roots}}}).candidates",
+        "return ({}) (root, {{prefix:{prefix},pierceOpen:{pierce_roots},absoluteLinks:{absolute_links}}}).candidates",
         dom_engine::candidate_gather_function()
     ))
 }
@@ -3054,9 +2737,6 @@ pub(crate) async fn page_frames(
     }
 }
 
-/// How long a frame overlay gets to close after Escape.
-const FRAME_OVERLAY_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
-
 /// Closes a frame from another origin that holds focus or covers the page's
 /// controls with Escape. `Ok(false)` when there is none; an error when it stays.
 pub(crate) async fn close_frame_overlay(page: &Page) -> Result<bool, CommandError> {
@@ -3074,7 +2754,7 @@ pub(crate) async fn close_frame_overlay(page: &Page) -> Result<bool, CommandErro
         return Ok(false);
     }
     page.press_key("Escape").await.map_err(cdp_error)?;
-    tokio::time::sleep(FRAME_OVERLAY_CLOSE_WAIT).await;
+    tokio::time::sleep(crate::FRAME_OVERLAY_CLOSE_WAIT).await;
     if found(false).await? {
         return Err(target_error(
             ErrorCode::ObstructionSuspected,
@@ -3413,7 +3093,7 @@ fn cdp_error(error: chromiumoxide::error::CdpError) -> CommandError {
     target_error(ErrorCode::BrowserCommandFailed, message)
 }
 
-fn target_error(code: ErrorCode, message: impl std::fmt::Display) -> CommandError {
+pub(crate) fn target_error(code: ErrorCode, message: impl std::fmt::Display) -> CommandError {
     CommandError {
         code,
         message: message.to_string(),
@@ -3459,6 +3139,20 @@ mod tests {
         ));
         assert!(!super::is_sign_in_control("button", "Dismiss banner"));
         assert!(!super::is_sign_in_control("StaticText", "Sign in"));
+    }
+
+    #[test]
+    fn every_password_manager_prompt_is_refused_as_an_extension_window() {
+        for frame in super::PASSWORD_MANAGER_PROMPT_FRAMES {
+            let id = frame
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.split('/').next())
+                .expect("a password manager prompt is an extension page");
+            assert!(
+                config::PASSWORD_MANAGER_EXTENSION_IDS.contains(&id),
+                "{id} may be listed in extensionWindows"
+            );
+        }
     }
 
     #[test]
@@ -3784,7 +3478,8 @@ mod tests {
 
     #[test]
     fn implicit_role_covers_headings_lists_images_and_tables() {
-        let operation = candidate_collector_operation(1, true).expect("collector operation");
+        let operation = candidate_collector_operation(1, GatherOptions::plain(true))
+            .expect("collector operation");
         for mapping in [
             "if(/^H[1-6]$/.test(el.tagName))return 'heading';",
             "if(el.tagName==='UL'||el.tagName==='OL'||el.tagName==='MENU'||el.tagName==='DL')return 'list';",

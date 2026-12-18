@@ -17,14 +17,14 @@ from evaluate_adapter import (
     parse_v1_response,
     v1_metrics,
 )
-from mlx_finetune import build_completion, build_prompt, load_examples
+from mlx_finetune import build_completion, build_prompt, load_examples, supervised_examples
 
 
 class MixedActionEvaluationTests(unittest.TestCase):
     def test_generate_predictions_skips_diagnostics_before_prompt_and_completion(self):
         diagnostic = {"success": False, "targetIndex": 1, "modelResponse": {"action": {"kind": "typeIntoCandidate", "index": 1}}}
         successful = {
-            "success": True,
+            "success": True, "privacyVersion": 1, "labelEvidence": "verifiedTarget",
             "purpose": "Choose B",
             "intentKind": "locate",
             "stuck": "targetAmbiguous",
@@ -55,14 +55,59 @@ class MixedActionEvaluationTests(unittest.TestCase):
                 corpus.flush()
                 self.assertEqual(load_examples(corpus.name), [])
 
-    def test_v1_keeps_abstain_negatives_as_supervised(self):
-        # V1's abstain class is trained on failed records with no target:
-        # their completion is "-1". A schema-blind success filter silently
-        # drops the class (whitepaper §4e/§4f).
+    def test_only_independent_labels_produce_v1_completions(self):
+        row = {
+            "privacyVersion": 1, "purpose": "Select Save", "intentKind": "locate",
+            "contextCandidates": [{"role": "button", "name": "Save"}],
+        }
+        verified = dict(row, labelEvidence="verifiedTarget", success=True, targetIndex=0)
+        absent = dict(row, labelEvidence="confirmedAbsent", success=False, purpose="Select Cancel")
+        excluded = [
+            dict(row, success=False, outcomeStage="visionActFailed"),
+            dict(row, success=None),
+            dict(row, success=True),
+            dict(row, success=True, targetIndex=0),
+            dict(row, success=False, outcomeStage="visionRejectionFloor"),
+            dict(verified, targetIndex=True),
+            dict(verified, targetIndex=1),
+            dict(verified, contextCandidates=row["contextCandidates"] * 2),
+            dict(verified, intentKind="extract"),
+            dict(verified, contextCandidates=row["contextCandidates"] * 6),
+            dict(absent, targetIndex=0),
+            dict(absent, outcomeStage="scriptedAmbiguous"),
+        ]
+        for example in excluded:
+            with self.subTest(example=example), self.assertRaises(ValueError):
+                build_completion(example, "v1")
+        reasons = {}
+        rows = supervised_examples([*excluded, verified, absent], "v1", reasons)
+        self.assertEqual([build_completion(e, "v1") for e in rows], ["0", "-1"])
+        self.assertEqual(sum(reasons.values()), len(excluded))
+        self.assertEqual(reasons["ambiguous"], 2)
+
+    def test_structural_labels_require_visible_controls_purpose_and_independent_evidence(self):
+        row = {
+            "corpusSchema": "selector/1", "privacyVersion": 1,
+            "purpose": "Click Continue", "intentKind": "locate", "success": True, "targetIndex": 0,
+            "contextCandidates": [{"role": "button", "name": "Continue"}],
+        }
+        good = dict(row, labelEvidence="verifiedTarget")
+        excluded = [
+            row, dict(row, labelEvidence="unknown"),
+            dict(good, purpose="Click [redacted]"),
+            dict(good, contextCandidates=[{"role": "button", "name": "[redacted]"}]),
+        ]
+        self.assertEqual(supervised_examples(excluded, "v1"), [])
+        self.assertEqual(build_completion(good, "v1"), "0")
+        for example in excluded:
+            with self.assertRaises(ValueError):
+                build_completion(example, "v1")
+
+    def test_v1_keeps_confirmed_negatives_as_supervised(self):
         negative = {
             "privacyVersion": 1,
             "success": False,
-            "outcomeStage": "visionRejectionFloor",
+            "labelEvidence": "confirmedAbsent",
             "purpose": "the button that moves forward",
             "intentKind": "locate",
             "contextCandidates": [{"role": "button", "name": "Cancel"}],
@@ -210,6 +255,7 @@ class MixedActionEvaluationTests(unittest.TestCase):
 
     def test_production_camel_case_record_scores_calibration_and_v1_positive(self):
         record = {
+            "purpose": "Select B", "intentKind": "locate", "labelEvidence": "verifiedTarget",
             "success": True,
             "targetIndex": 1,
             "contextCandidates": [
@@ -336,36 +382,22 @@ class MixedActionEvaluationTests(unittest.TestCase):
     def test_v1_parser_accepts_explicit_abstention(self):
         self.assertEqual(parse_v1_response("-1", 3), -1)
 
-    def test_v1_parse_failure_does_not_count_as_a_correct_abstention(self):
+    def test_v1_parse_failure_and_ambiguous_diagnostics_get_no_credit(self):
+        absent = {
+            "purpose": "Select B", "intentKind": "locate", "success": False,
+            "labelEvidence": "confirmedAbsent", "contextCandidates": [{"role": "button", "name": "A"}],
+        }
         result = v1_metrics(
-            [{"prediction": None}],
-            [{"negative": True, "target_index": None}],
+            [{"prediction": None}, {"prediction": {"action": {"index": -1}}},
+             {"prediction": {"action": {"index": 0}}}],
+            [absent, dict(absent, outcomeStage="scriptedAmbiguous"), dict(absent, outcomeStage="realSiteAbsent")],
         )
-
         self.assertEqual(result["abstain_recall"], 0.0)
-
-    def test_v1_excludes_camel_case_scripted_ambiguous_from_production_recall(self):
-        result = v1_metrics(
-            [
-                {"prediction": {"action": {"kind": "v1", "index": 0}}},
-                {"prediction": {"action": {"kind": "v1", "index": -1}}},
-            ],
-            [
-                {
-                    "success": False,
-                    "outcomeStage": "scriptedAmbiguous",
-                    "targetIndex": None,
-                },
-                {
-                    "success": False,
-                    "outcomeStage": "visionRejectionFloor",
-                    "targetIndex": None,
-                },
-            ],
-        )
-
-        self.assertEqual(result["abstain_recall"], 0.5)
-        self.assertEqual(result["abstain_recall_production"], 1.0)
+        self.assertEqual(result["invalid_outputs"], 1)
+        self.assertEqual(result["false_selections"], 1)
+        self.assertEqual(result["excluded"], {"ambiguous": 1})
+        self.assertEqual(result["negative_examples"], 2)
+        self.assertTrue(result["insufficient_evidence"])
 
 
 if __name__ == "__main__":

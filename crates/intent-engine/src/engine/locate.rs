@@ -29,6 +29,23 @@ pub(super) async fn decide(
     Ok(Decision { census, resolution })
 }
 
+// A model index identifies a slot in a ranked window, never a DOM ordinal.
+// Check at most the bounded shortlist against the full original census,
+// including hidden and disabled siblings, with the resolver's name rules.
+fn unique_follow_control(candidate: &Candidate, census: &[Candidate]) -> bool {
+    let target = TargetSpec {
+        role: candidate.role.clone(),
+        accessible_name: candidate.name.clone(),
+        ..TargetSpec::default()
+    };
+    let policy = ResolutionPolicy {
+        require_visible: false,
+        ..ResolutionPolicy::default()
+    };
+    dom_engine::rank_candidates(&target, census, &policy)
+        .is_ok_and(|matches| matches.len() == 1 && std::ptr::eq(matches[0].0, candidate))
+}
+
 pub(super) fn decide_candidates(
     target: &TargetSpec,
     census: &[Candidate],
@@ -74,9 +91,16 @@ pub(super) fn decide_file_candidates(
 
 pub(super) enum LocateMode<'a> {
     Standard,
+    Follow {
+        expected: &'a WaitForCommand,
+        boundary: bool,
+    },
     Purpose,
     SubmitPurpose,
-    Fill(&'a ControlAction),
+    Fill {
+        action: &'a ControlAction,
+        prefill_key: Option<&'a str>,
+    },
     Reveal,
 }
 
@@ -119,6 +143,49 @@ pub(super) fn open_dialogs(census: &[Candidate]) -> Vec<types::CandidateEvidence
 struct RetryMatches {
     unnumbered: Option<Box<Candidate>>,
     numbered: Option<Vec<Candidate>>,
+}
+
+/// Exact duplicates already went through role/name accessibility alignment.
+/// For this unfiltered tie the resolver consumes an ordinal in exactly the
+/// order it returned. A partial match or a narrower query cannot promise that.
+fn number_follow_matches(
+    target: &TargetSpec,
+    census: &[Candidate],
+    rows: &mut [types::CandidateEvidence],
+) {
+    if rows.len() < 2
+        || !matches!(target.role.as_deref(), Some("button" | "link"))
+        || target
+            .accessible_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        || target.ordinal.is_some()
+        || target.css.is_some()
+        || target.test_id.is_some()
+        || target.text.is_some()
+        || target.label.is_some()
+        || !target.attributes.is_empty()
+        || !target.frame_path.is_empty()
+        || !target.shadow_path.is_empty()
+        || rows
+            .iter()
+            .any(|row| row.role != target.role || row.name != target.accessible_name)
+    {
+        return;
+    }
+    let eligible = census.iter().filter(|candidate| {
+        candidate.role == target.role
+            && candidate.name == target.accessible_name
+            && candidate.state.attached
+            && candidate.state.visible
+            && candidate.state.enabled
+            && candidate.frame_path.is_empty()
+    });
+    if eligible.count() == rows.len() {
+        for (ordinal, row) in rows.iter_mut().enumerate() {
+            row.ordinal = Some(ordinal);
+        }
+    }
 }
 
 async fn near_miss_evidence(
@@ -228,9 +295,8 @@ pub(super) async fn locate(
             )),
         )
     };
-    browser.await_target(page_id, request.target).await;
     let census = browser
-        .collect_candidates(page_id, request.target)
+        .wait_and_collect_candidates(page_id, request.target)
         .await
         .map_err(|error| {
             failure(
@@ -242,9 +308,12 @@ pub(super) async fn locate(
                 },
             )
         })?;
-    let action = match request.mode {
-        LocateMode::Fill(action) => Some(action),
-        _ => None,
+    let (action, prefill_key) = match request.mode {
+        LocateMode::Fill {
+            action,
+            prefill_key,
+        } => (Some(action), prefill_key),
+        _ => (None, None),
     };
     let pool = resolution_pool(&census, action);
     let pool = pool.as_ref();
@@ -279,7 +348,7 @@ pub(super) async fn locate(
             }),
         _ => decision,
     };
-    let (kind, candidates, verification) = match decision {
+    let (kind, mut candidates, verification) = match decision {
         ResolutionDecision::Resolved {
             candidate,
             evidence,
@@ -293,7 +362,7 @@ pub(super) async fn locate(
             });
         }
         ResolutionDecision::NotFound => {
-            if let LocateMode::Fill(action) = request.mode {
+            if let Some(action) = action {
                 if !matches!(action, ControlAction::SetFiles { .. })
                     && targets_file_control(request.target, &census)
                 {
@@ -304,12 +373,11 @@ pub(super) async fn locate(
                     ));
                 }
             }
-            let candidates =
-                if request.intent_kind == "locate" || matches!(request.mode, LocateMode::Fill(_)) {
-                    near_miss_evidence(page_id, browser, &request, &census, action).await
-                } else {
-                    Vec::new()
-                };
+            let candidates = if request.intent_kind == "locate" || action.is_some() {
+                near_miss_evidence(page_id, browser, &request, &census, action).await
+            } else {
+                Vec::new()
+            };
             (
                 StuckKind::TargetMissing,
                 candidates,
@@ -330,14 +398,45 @@ pub(super) async fn locate(
             },
         ),
     };
-    let fill_payload = match request.mode {
-        LocateMode::Fill(action) if !matches!(action, ControlAction::Activate) => {
-            Some(VisionFillPayload {
-                action: action.clone(),
-            })
-        }
+    let follow = match request.mode {
+        LocateMode::Follow { expected, boundary } => Some(FollowCheck {
+            target: request.target,
+            expected,
+            boundary,
+            open_dialogs: open_dialogs(&census),
+        }),
         _ => None,
     };
+    let mut follow_candidates = Vec::new();
+    if let Some(check) = &follow {
+        let can_assist = vision.session_ok
+            && vision.capability_ok
+            && vision.assist.is_some()
+            && !vision.defer_escalation
+            && !constrained_follow(request.target);
+        if kind == StuckKind::TargetAmbiguous {
+            if !can_assist || check.target.role.is_some() {
+                number_follow_matches(request.target, &census, &mut candidates);
+            }
+        } else if can_assist {
+            // Give assisted navigation a bounded window from the existing
+            // census. Candidate clicks re-resolve by role and name at the
+            // top level, so nested controls cannot be represented here.
+            let required_role = check.required_role();
+            candidates = ranked_window_for(&census, request.purpose, |candidate, role, name| {
+                candidate.frame_path.is_empty()
+                    && candidate.state.attached
+                    && candidate.state.visible
+                    && candidate.state.enabled
+                    && follow_eligible(required_role, role, name)
+            })
+            .into_iter()
+            .filter(|(candidate, _)| unique_follow_control(candidate, &census))
+            .inspect(|(candidate, _)| follow_candidates.push(*candidate))
+            .map(|(_, row)| row)
+            .collect();
+        }
+    }
     Err(stuck_outcome(
         StuckReport {
             intent_kind: request.intent_kind,
@@ -346,7 +445,12 @@ pub(super) async fn locate(
             plan_summary: request.plan_summary.to_owned(),
             candidates,
             verification,
-            fill_payload,
+            action_context: ActionContext {
+                fill: action.filter(|action| !matches!(action, ControlAction::Activate)),
+                follow,
+                follow_candidates,
+            },
+            prefill_key,
         },
         page_id,
         browser,

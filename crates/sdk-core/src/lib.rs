@@ -345,6 +345,17 @@ impl RuntimeService {
         factory: Arc<dyn WorkerFactory>,
         profile_id: &str,
     ) -> Result<Self, RuntimeError> {
+        Self::build_with_profile_and_vision(config, factory, profile_id, None).await
+    }
+
+    /// A durable runtime with an optional in-process selector. Use the same
+    /// trusted profile for control memory and opt-in structural capture.
+    pub async fn build_with_profile_and_vision(
+        config: &AppConfig,
+        factory: Arc<dyn WorkerFactory>,
+        profile_id: &str,
+        assist: Option<Arc<dyn VisionAssist>>,
+    ) -> Result<Self, RuntimeError> {
         let promotion = match &config.context.dir {
             Some(dir) => match context_store::ContextStore::open_with_limits_and_ttl(
                 dir,
@@ -378,7 +389,7 @@ impl RuntimeService {
             },
             None => None,
         };
-        Self::build_inner(config, factory, None, None, None)
+        Self::build_inner(config, factory, None, assist, Some(profile_id))
             .await
             .map(|runtime| runtime.with_promotion(promotion))
     }
@@ -407,7 +418,7 @@ impl RuntimeService {
         factory: Arc<dyn WorkerFactory>,
         observer: Option<Arc<dyn ExecutionPhaseObserver>>,
         vision_assist: Option<Arc<dyn VisionAssist>>,
-        structured_extractor: Option<Arc<dyn intent_engine::StructuredExtractor>>,
+        profile_id: Option<&str>,
     ) -> Result<Self, RuntimeError> {
         let ledger_path = session_ledger_path(&config.storage)?;
         let operational_metrics = OperationalMetrics::with_health_budget(
@@ -503,8 +514,7 @@ impl RuntimeService {
         .with_downloads_root(&config.browser.downloads_dir)
         .with_operational_metrics(operational_metrics.clone());
         let nodes = Arc::new(NodeRegistry::from_config(config));
-        let provider: Option<Arc<dyn intent_engine::StructuredExtractor>> =
-            structured_extractor.or_else(|| nodes.http_structured_extractor());
+        let provider = nodes.http_structured_extractor();
         // A session that names no node escalates to this host's own vision node.
         let vision_assist = vision_assist.or_else(|| nodes.local_vision_assist());
         let vision_assist_present = vision_assist.is_some();
@@ -517,7 +527,13 @@ impl RuntimeService {
         }
         if let Some(corpus_dir) = &config.vision.corpus_dir {
             match intent_engine::VisionCorpus::new(corpus_dir) {
-                Ok(corpus) => adaptive = adaptive.with_vision_corpus(corpus),
+                Ok(corpus) => {
+                    let corpus = match config.vision.corpus_mode {
+                        config::VisionCorpusMode::Masked => corpus,
+                        config::VisionCorpusMode::Structural => corpus.structural(profile_id),
+                    };
+                    adaptive = adaptive.with_vision_corpus(corpus);
+                }
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -645,9 +661,40 @@ impl RuntimeService {
         self.sessions.list().await
     }
 
+    pub async fn reap_idle_sessions(&self, max_idle: std::time::Duration) -> Vec<types::SessionId> {
+        let reaped = self
+            .sessions
+            .reap_idle_at(max_idle, types::WireTimestamp::now())
+            .await;
+        let mut ids = Vec::with_capacity(reaped.len());
+        let mut all_pages = Vec::new();
+        for (session_id, pages) in reaped {
+            ids.push(session_id);
+            all_pages.extend(pages);
+        }
+        if !all_pages.is_empty() {
+            self.pages.context().forget_all(&all_pages);
+        }
+        if !ids.is_empty() {
+            if let Some(promotion) = self.pages.context_promotion() {
+                promotion.flush().await;
+            }
+        }
+        ids
+    }
+
     pub async fn open_page(&self, req: OpenPageRequest) -> Result<PageState, RuntimeError> {
-        self.sessions.get(&req.session_id).await?;
-        let page = self.pages.open_browser(req.session_id).await?;
+        let policy = self.sessions.get(&req.session_id).await?.execution_policy;
+        let gate = SessionGate {
+            fingerprint: policy.fingerprint,
+            humanize: policy.humanize,
+            extension_windows: policy.extension_windows,
+            ..SessionGate::default()
+        };
+        let page = self
+            .pages
+            .open_browser_with_gate(req.session_id, &gate)
+            .await?;
         self.sync_live_page(&page.session_id, &page.id).await?;
         Ok(page)
     }
@@ -886,6 +933,9 @@ impl RuntimeService {
         // flag is false: no vision escalation, fingerprint spoofing, or
         // humanized input.
         let session = self.sessions.get(&envelope.session_id).await;
+        if session.is_ok() {
+            self.sessions.touch(&envelope.session_id).await;
+        }
         let policy = session
             .as_ref()
             .map(|session| session.execution_policy.clone())
@@ -915,6 +965,7 @@ impl RuntimeService {
             fingerprint: policy.fingerprint,
             humanize: policy.humanize,
             collect_training_data: self.collect_training_data,
+            extension_windows: policy.extension_windows,
             vision_node,
         };
         enum PageLifecycleSync {

@@ -1,3 +1,4 @@
+mod events;
 mod locate;
 mod wait_observer;
 mod web_state;
@@ -2618,6 +2619,38 @@ impl FirefoxCompanionWorker {
         }
     }
 
+    async fn read_form_projection(
+        &self,
+        page_id: &PageId,
+        expression: String,
+    ) -> Result<String, CommandError> {
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": expression,
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        response
+            .pointer("/result/value")
+            .or_else(|| response.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox BiDi returned an invalid form projection",
+                    false,
+                )
+            })
+    }
+
     async fn descend_frame_context(
         &self,
         context: &str,
@@ -2715,6 +2748,7 @@ impl FirefoxCompanionWorker {
         let mut local_target = target.clone();
         local_target.frame_path.clear();
         let target_selector = dom_engine::shadow_segment_descriptor(&local_target)?;
+        let read_values;
         let (max_matches, finish) = match read {
             ShadowRead::Selector => (
                 2,
@@ -2724,14 +2758,11 @@ impl FirefoxCompanionWorker {
                 2,
                 "if(matches.length!==1)return 'target-ambiguous';return matches[0];",
             ),
-            ShadowRead::Text => (
-                10000,
-                "return JSON.stringify(matches.map(el=>el.innerText??''));",
-            ),
-            ShadowRead::Value => (
-                10000,
-                "return JSON.stringify(matches.map(el=>el.value??''));",
-            ),
+            ShadowRead::Text | ShadowRead::Value => {
+                let expression = worker_pool::wait::bound_text_read(matches!(read, ShadowRead::Value));
+                read_values = format!("return JSON.stringify(matches.map(el=>({expression})));");
+                (10000, read_values.as_str())
+            }
         };
         let hosts_json = serde_json::to_string(&hosts)
             .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
@@ -3080,13 +3111,15 @@ impl FirefoxCompanionWorker {
         Ok(())
     }
 
+    /// Scrolls the target to the viewport center and checks that a press there
+    /// reaches it. A background tab paints rarely, so nothing here waits for a frame.
     async fn preflight_pointer_target(
         &self,
         context: &str,
         shared_id: &str,
     ) -> Result<String, CommandError> {
         let function_declaration = format!(
-            "async(element)=>{{if(!(element instanceof Element)||!element.isConnected)return 'detached';element.scrollIntoView({{block:'center',inline:'center'}});await new Promise(resolve=>requestAnimationFrame(()=>resolve()));const verdict=({})(element);if(verdict!=='ok')return verdict;return element;}}",
+            "async(element)=>{{if(!(element instanceof Element)||!element.isConnected)return 'detached';element.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});const verdict=({})(element);if(verdict!=='ok')return verdict;return element;}}",
             worker_pool::pointer_hit_function(),
         );
         let response = self
@@ -4584,6 +4617,86 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
             })
     }
 
+    async fn element_at_point(
+        &self,
+        page_id: &PageId,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<(String, String)>, CommandError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(driver_error(
+                ErrorCode::InvalidRequest,
+                "point coordinates must be finite",
+                false,
+            ));
+        }
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!(
+                        "JSON.stringify({})",
+                        worker_pool::element_at_point_expression(x, y)
+                    ),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        let encoded = response
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox element at point was unavailable",
+                    false,
+                )
+            })?;
+        serde_json::from_str(encoded).map_err(|error| {
+            driver_error(
+                ErrorCode::BrowserCommandFailed,
+                format!("Firefox element at point was malformed: {error}"),
+                false,
+            )
+        })
+    }
+
+    async fn close_frame_overlay(&self, page_id: &PageId) -> Result<bool, CommandError> {
+        let context = self.context(page_id).await?;
+        if !self.frame_overlay_found(&context, true).await? {
+            return Ok(false);
+        }
+        self.transport
+            .send(
+                "input.performActions",
+                json!({
+                    "context": context,
+                    "actions": [{
+                        "type": "key",
+                        "id": "automation-runtime-overlay-escape",
+                        "actions": [
+                            {"type": "keyDown", "value": "\u{E00C}"},
+                            {"type": "keyUp", "value": "\u{E00C}"}
+                        ]
+                    }]
+                }),
+            )
+            .await?;
+        tokio::time::sleep(worker_pool::FRAME_OVERLAY_CLOSE_WAIT).await;
+        if self.frame_overlay_found(&context, false).await? {
+            return Err(driver_error(
+                ErrorCode::ObstructionSuspected,
+                worker_pool::FRAME_OVERLAY_PERSISTED,
+                false,
+            ));
+        }
+        Ok(true)
+    }
+
     async fn collect_candidates(
         &self,
         page_id: &PageId,
@@ -4693,31 +4806,13 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         max_controls: Option<u32>,
     ) -> Result<Vec<Evidence>, CommandError> {
         let max_controls = max_controls.unwrap_or(512) as usize;
-        let context = self.context(page_id).await?;
-        let response = self
-            .transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": worker_pool::form_snapshot_expression_with_limit(page_id, max_controls),
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
+        let encoded = self
+            .read_form_projection(
+                page_id,
+                worker_pool::form_snapshot_expression_with_limit(page_id, max_controls),
             )
             .await?;
-        let encoded = response
-            .pointer("/result/value")
-            .or_else(|| response.get("value"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox BiDi returned an invalid form snapshot",
-                    false,
-                )
-            })?;
-        let snapshot = worker_pool::decode_form_snapshot(page_id.clone(), encoded, max_controls)?;
+        let snapshot = worker_pool::decode_form_snapshot(page_id.clone(), &encoded, max_controls)?;
         Ok(vec![
             Evidence::FormSnapshot { snapshot },
             self.evidence(InteractionPath::EngineNative),
@@ -5444,28 +5539,81 @@ impl worker_pool::InputEngine for FirefoxCompanionWorker {
             .target
             .as_ref()
             .is_some_and(|target| !target.frame_path.is_empty());
-        let selection = self.transport.send("script.evaluate", json!({
-            "expression": format!("(()=>{{const element={COMPOSED_QUERY}({selector_json});if(element instanceof HTMLInputElement&&(element.type==='checkbox'||element.type==='radio')){{if({value_json}!=='true'&&{value_json}!=='false')return 'invalid-checked';const checked={value_json}==='true';if(element.type==='radio'&&!checked)return 'radio-uncheck';if(element.checked!==checked)element.click();return `checked:${{element.checked}}`;}}if(!(element instanceof HTMLSelectElement))return 'not-select';const wanted={value_json};const norm=s=>s.trim().toLowerCase();const byValue=[...element.options].filter(option=>option.value===wanted);const options=byValue.length?byValue:[...element.options].filter(option=>norm(option.label)===norm(wanted)||norm(option.textContent)===norm(wanted));if(options.length===0)return 'missing';if(options.length!==1)return 'ambiguous';if(options[0].disabled)return 'disabled';element.value=options[0].value;element.dispatchEvent(new Event('input',{{bubbles:true}}));element.dispatchEvent(new Event('change',{{bubbles:true}}));return element.value===options[0].value?({private_frame}?'selected:[redacted]':`selected:${{element.value}}`):'missing';}})()"),
-            "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-            "awaitPromise": false,
-            "resultOwnership": "none",
-        })).await?;
+        let classify = worker_pool::typed_focus::TYPING_TARGET_SCRIPT;
+        let selection_script = format!(
+            r#"(() => {{
+                {classify}
+                const element = {COMPOSED_QUERY}({selector_json});
+                if (!element) return 'missing-target';
+                const kind = typingTargetKind(element);
+                if (kind === 'uneditable') return kind;
+                if (kind === 'text') return 'not-select';
+                const wanted = {value_json};
+                if (kind === 'checkable') {{
+                    if (wanted !== 'true' && wanted !== 'false') return 'invalid-checked';
+                    const checked = wanted === 'true';
+                    if (element.type === 'radio' && !checked) return 'radio-uncheck';
+                    if (element.checked !== checked) element.click();
+                    return `checked:${{element.checked}}`;
+                }}
+                const norm = s => s.trim().toLowerCase();
+                const byValue = [...element.options].filter(option => option.value === wanted);
+                const options = byValue.length ? byValue : [...element.options].filter(option =>
+                    norm(option.label) === norm(wanted) || norm(option.textContent) === norm(wanted));
+                if (!options.length) return 'missing';
+                if (options.length !== 1) return 'ambiguous';
+                if (options[0].disabled) return 'disabled';
+                element.value = options[0].value;
+                element.dispatchEvent(new Event('input', {{bubbles: true}}));
+                element.dispatchEvent(new Event('change', {{bubbles: true}}));
+                if (element.value !== options[0].value) return 'missing';
+                return {private_frame} ? 'selected:[redacted]' : `selected:${{element.value}}`;
+            }})()"#
+        );
+        let selection = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": selection_script,
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
         match selection.pointer("/result/value").and_then(Value::as_str) {
+            Some("missing-target") => {
+                return Err(driver_error(
+                    if command.target.is_some() {
+                        ErrorCode::TargetNotFound
+                    } else {
+                        ErrorCode::NotFound
+                    },
+                    "native input target was not found",
+                    false,
+                ))
+            }
+            Some("uneditable") => {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    worker_pool::typed_focus::NOT_EDITABLE_MESSAGE,
+                    false,
+                ))
+            }
             Some(value) if value.starts_with("selected:") => {
                 let selected_value = value.trim_start_matches("selected:");
-                let selected_value = if command
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| !target.frame_path.is_empty())
-                {
-                    "[redacted]"
-                } else {
-                    selected_value
-                };
                 let mut evidence = vec![
                     Evidence::Element {
                         selector: command.selector.clone(),
-                        text: Some(selected_value.to_owned()),
+                        text: Some(
+                            if private_frame {
+                                "[redacted]"
+                            } else {
+                                selected_value
+                            }
+                            .into(),
+                        ),
                     },
                     Evidence::Configuration {
                         name: "typedControlKind".into(),
@@ -5640,6 +5788,125 @@ pub struct FirefoxPreparedControl {
     spec: TargetSpec,
 }
 
+/// [`worker_pool::combobox::ComboboxControl`] over a resolved Firefox control.
+struct FirefoxCombobox<'a> {
+    worker: &'a FirefoxCompanionWorker,
+    page_id: &'a PageId,
+    prepared: &'a FirefoxPreparedControl,
+    top_level: bool,
+}
+
+#[async_trait]
+impl worker_pool::combobox::ComboboxControl for FirefoxCombobox<'_> {
+    async fn eval_json(&self, body: &str) -> Result<Value, CommandError> {
+        let selector = serde_json::to_string(&self.prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let response = self
+            .worker
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!(
+                        "(async()=>{{const el={COMPOSED_QUERY}({selector});if(!el)throw new Error('the control is gone');const value=await (async()=>{{{body}\n}})();return JSON.stringify(value===undefined?null:value)}})()"
+                    ),
+                    "target": {"context": self.prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        if let Some(exception) = response.get("exceptionDetails") {
+            let message = exception
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("Firefox option script failed");
+            return Err(driver_error(
+                ErrorCode::BrowserCommandFailed,
+                message.to_owned(),
+                false,
+            ));
+        }
+        let encoded = response
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox option script returned no value",
+                    false,
+                )
+            })?;
+        serde_json::from_str(encoded).map_err(|error| {
+            driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
+        })
+    }
+
+    async fn type_text(&self, text: &str, clear_first: bool) -> Result<(), CommandError> {
+        worker_pool::InputEngine::type_text(
+            self.worker,
+            self.page_id,
+            &TypeTextCommand {
+                selector: String::new(),
+                target: Some(self.prepared.spec.clone()),
+                value: text.to_owned(),
+                clear_first,
+                expected_url: None,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn clear_editable(&self) -> Result<(), CommandError> {
+        self.type_text("", true).await
+    }
+
+    async fn click(&self) -> Result<(), CommandError> {
+        self.worker
+            .click_target(
+                self.page_id,
+                &ClickCommand {
+                    selector: String::new(),
+                    target: Some(self.prepared.spec.clone()),
+                    boundary: false,
+                    expected_url: None,
+                    modifiers: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn click_point(&self, x: f64, y: f64) -> Result<(), CommandError> {
+        worker_pool::InputEngine::click_xy(self.worker, self.page_id, x, y)
+            .await
+            .map(|_| ())
+    }
+
+    fn top_level(&self) -> bool {
+        self.top_level
+    }
+}
+
+impl FirefoxCompanionWorker {
+    /// The option driver's view of `prepared`.
+    async fn combobox<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        prepared: &'a FirefoxPreparedControl,
+    ) -> Result<FirefoxCombobox<'a>, CommandError> {
+        let top_level = self.context(page_id).await? == prepared.context;
+        Ok(FirefoxCombobox {
+            worker: self,
+            page_id,
+            prepared,
+            top_level,
+        })
+    }
+}
+
 #[async_trait]
 impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanionWorker {
     type Prepared = FirefoxPreparedControl;
@@ -5652,29 +5919,14 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         )
     }
 
-    async fn read_snapshot(
+    async fn read_control_structure(
         &self,
         page_id: &PageId,
-        after: bool,
-    ) -> Result<types::FormSnapshot, CommandError> {
-        let evidence = worker_pool::ObservationEngine::form_snapshot(self, page_id, None).await?;
-        evidence
-            .into_iter()
-            .find_map(|item| match item {
-                Evidence::FormSnapshot { snapshot } => Some(snapshot),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    if after {
-                        "missing post-action form snapshot"
-                    } else {
-                        "missing form snapshot"
-                    },
-                    after,
-                )
-            })
+    ) -> Result<Vec<types::RevealedControl>, CommandError> {
+        let encoded = self
+            .read_form_projection(page_id, worker_pool::form_structure_expression())
+            .await?;
+        worker_pool::decode_form_structure(&encoded)
     }
 
     async fn resolve(
@@ -5710,11 +5962,38 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         target: &FormControlTarget,
         require_visible: bool,
         _activated: bool,
-    ) -> Result<Option<FormControl>, CommandError> {
+    ) -> Result<Option<(FirefoxPreparedControl, FormControl)>, CommandError> {
         match self.resolve(page_id, target, require_visible).await {
-            Ok(prepared) => Ok(self.describe(&prepared, target).await.ok().flatten()),
+            Ok(prepared) => Ok(self
+                .describe(&prepared, target)
+                .await
+                .ok()
+                .flatten()
+                .map(|control| (prepared, control))),
             Err(_) => Ok(None),
         }
+    }
+
+    async fn leave(&self, prepared: &FirefoxPreparedControl) -> Result<bool, CommandError> {
+        let selector = serde_json::to_string(&prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let script = worker_pool::typed_focus::LEAVE_FIELD_SCRIPT;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return false;{script}}})()"),
+                    "target": {"context": prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        Ok(response
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     async fn type_text(
@@ -5770,8 +6049,12 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         prepared: &FirefoxPreparedControl,
         _target: &FormControlTarget,
         value: &str,
-        _kind: types::FormControlKind,
+        kind: types::FormControlKind,
     ) -> Result<String, CommandError> {
+        if worker_pool::presses_options(kind) {
+            let control = self.combobox(page_id, prepared).await?;
+            return worker_pool::combobox::select_option(&control, value).await;
+        }
         self.select_option_committed(page_id, &prepared.spec, value)
             .await
     }
@@ -5782,8 +6065,14 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         prepared: &FirefoxPreparedControl,
         _target: &FormControlTarget,
         values: &[String],
-        _kind: types::FormControlKind,
+        kind: types::FormControlKind,
     ) -> Result<Option<Vec<String>>, CommandError> {
+        if kind == types::FormControlKind::Combobox {
+            let control = self.combobox(page_id, prepared).await?;
+            return worker_pool::combobox::select_options(&control, values)
+                .await
+                .map(Some);
+        }
         self.evaluate_control_script(page_id, &prepared.spec, &format!("const requested=new Set({});if(!(el instanceof HTMLSelectElement)||!el.multiple)return false;const norm=s=>s.trim().toLowerCase();const wanted=new Map();for(const value of requested){{const byValue=[...el.options].filter(option=>option.value===value);const matches=byValue.length?byValue:[...el.options].filter(option=>norm(option.label)===norm(value)||norm(option.textContent)===norm(value));if(matches.length!==1||matches[0].disabled)return false;wanted.set(matches[0].value,true)}}for(const option of el.options)option.selected=wanted.has(option.value);", serde_json::to_string(values).map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?)).await?;
         Ok(None)
     }
@@ -5878,444 +6167,33 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         Ok(())
     }
 
-    fn decorate(&self, mut evidence: Vec<Evidence>) -> Vec<Evidence> {
-        evidence.push(self.evidence(InteractionPath::EngineNative));
-        evidence
-    }
-}
-
-#[async_trait]
-impl worker_pool::EventsEngine for FirefoxCompanionWorker {
-    async fn click_and_wait_for_popup(
+    async fn take_peer_new_password(
         &self,
-        page_id: &PageId,
-        command: &ClickAndWaitForPopupCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let opener = self.context(page_id).await?;
-        let mut events = self.transport.subscribe_events().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox BiDi transport cannot observe popup contexts",
-                false,
-            )
-        })?;
-        // Capture the discovery generation before the click creates the popup.
-        // A ticket opened afterward treats that already-known target as stale.
-        let popup_page_id = PageId::new();
-        let binding = self
-            .observer
-            .begin_page_binding(&self.current_lease(), &popup_page_id)
-            .await?;
-        let click_command = ClickCommand {
-            selector: command.selector.clone(),
-            target: command.target.clone(),
-            boundary: true,
-            expected_url: None,
-            modifiers: Vec::new(),
-        };
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(command.timeout_ms.max(1));
-        let click = worker_pool::InputEngine::click(self, page_id, &click_command);
-        // Consume contextCreated while the popup is still blank. Waiting for
-        // native click completion lets its navigation outrun the title proof.
-        let bind_popup = async {
-            let (popup_context, popup_url) = tokio::time::timeout_at(deadline, async {
-                loop {
-                    let event = events.recv().await.map_err(|_| {
-                        driver_error(
-                            ErrorCode::BrowserCommandFailed,
-                            "Firefox popup event stream closed",
-                            false,
-                        )
-                    })?;
-                    if let Some(popup) = popup_context_from_event(&event, &opener) {
-                        return Ok::<_, CommandError>(popup);
-                    }
-                }
-            })
-            .await
-            .map_err(|_| {
-                driver_error(
-                    ErrorCode::WaitConditionTimedOut,
-                    format!(
-                        "Firefox popup did not open within {} ms",
-                        command.timeout_ms
-                    ),
-                    false,
-                )
-            })??;
-            tokio::task::yield_now().await;
-            while let Ok(event) = events.try_recv() {
-                if popup_context_from_event(&event, &opener).is_some() {
-                    return Err(driver_error(
-                        ErrorCode::TargetAmbiguous,
-                        "Firefox click opened multiple popup contexts",
-                        false,
-                    ));
-                }
-            }
-            let (popup_page_id, title) = self
-                .bind_existing_popup(&popup_context, popup_page_id, binding)
-                .await?;
-            Ok::<_, CommandError>((popup_page_id, title, popup_url))
-        };
-        let (click_evidence, (popup_page_id, title, popup_url)) =
-            tokio::try_join!(click, bind_popup)?;
-        let budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(worker_pool::navigation_settle::NAVIGATION_SETTLE_CAP);
-        let settled = if budget.is_zero() {
-            None
-        } else {
-            // A BiDi read can outlast the settle loop's own budget.
-            tokio::time::timeout_at(
-                deadline,
-                worker_pool::NavigationEngine::settle_page(
-                    self,
-                    &popup_page_id,
-                    budget,
-                    Some(&popup_url),
-                ),
-            )
-            .await
-            .ok()
-            .flatten()
-        };
-        // Settlement can return a cached read after the context was destroyed.
-        let fate = match self.context(&popup_page_id).await {
-            Ok(_) => {
-                let (url, title) =
-                    settled.unwrap_or_else(|| (popup_url, page_title_evidence(title)));
-                worker_pool::PopupFate::Open {
-                    page_id: popup_page_id,
-                    url,
-                    title,
-                }
-            }
-            Err(error) if error.code == ErrorCode::NotFound => worker_pool::PopupFate::Closed {
-                page_id: popup_page_id,
-            },
-            Err(error) => return Err(error),
-        };
-        Ok(worker_pool::popup_evidence(
-            page_id.clone(),
-            fate,
-            click_evidence,
-        ))
-    }
-
-    async fn click_and_wait_for_download(
-        &self,
-        page_id: &PageId,
-        command: &ClickAndWaitForDownloadCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let context = self.context(page_id).await?;
-        let session = self.session_id.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download requires a runtime session",
-                false,
-            )
-        })?;
-        let artifacts = self.artifacts.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download artifact store is not configured",
-                false,
-            )
-        })?;
-        let root = self.downloads_dir.as_ref().ok_or_else(|| {
-            driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox download directory is not configured",
-                false,
-            )
-        })?;
-        let destination = root.join(session.0.to_string());
-        std::fs::create_dir_all(&destination).map_err(|_| {
-            driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download directory is unavailable",
-                false,
-            )
-        })?;
-        let destination = std::fs::canonicalize(&destination).map_err(|_| {
-            driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download directory is invalid",
-                false,
-            )
-        })?;
-        self.transport
+        prepared: &FirefoxPreparedControl,
+    ) -> Result<bool, CommandError> {
+        let selector = serde_json::to_string(&prepared.selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let response = self
+            .transport
             .send(
-                "browser.setDownloadBehavior",
+                "script.evaluate",
                 json!({
-                    "downloadBehavior": {"type": "allowed", "destinationFolder": destination},
+                    "expression": format!(
+                        "(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return false;{}}})()",
+                        worker_pool::control_action_fill::PEER_NEW_PASSWORD_SCRIPT
+                    ),
+                    "target": {"context": prepared.context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
                 }),
             )
             .await?;
-        let mut events = self.transport.subscribe_events().ok_or_else(|| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox BiDi transport cannot observe downloads",
-                false,
-            )
-        })?;
-        // A frame reports its downloads under its own browsing context.
-        let contexts = tree_contexts(
-            &self
-                .transport
-                .send("browsingContext.getTree", json!({"root": context}))
-                .await?,
-        );
-        let ours = |event: &crate::bidi::BidiEvent| {
-            event
-                .params
-                .get("context")
-                .and_then(Value::as_str)
-                .is_some_and(|context| contexts.contains(context))
-        };
-        let click_evidence = self
-            .click_target(
-                page_id,
-                &ClickCommand {
-                    selector: command.selector.clone(),
-                    target: command.target.clone(),
-                    boundary: true,
-                    expected_url: None,
-                    modifiers: Vec::new(),
-                },
-                false,
-            )
-            .await?;
-        let timeout = Duration::from_millis(command.timeout_ms.max(1));
-        let (navigation, filename) = tokio::time::timeout(timeout, async {
-            loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
-                if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
-                    let navigation = event
-                        .params
-                        .get("navigation")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let filename = event
-                        .params
-                        .get("suggestedFilename")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            driver_error(
-                                ErrorCode::BrowserCommandFailed,
-                                "Firefox download event has no filename",
-                                false,
-                            )
-                        })?;
-                    return Ok::<_, CommandError>((navigation, filename.to_owned()));
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            driver_error(
-                ErrorCode::WaitConditionTimedOut,
-                "Firefox download did not begin before timeout",
-                false,
-            )
-        })??;
-        tokio::time::timeout(timeout, async {
-            loop {
-                let event = events.recv().await.map_err(|_| {
-                    driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "Firefox download event stream closed",
-                        false,
-                    )
-                })?;
-                if event.method == "browsingContext.downloadWillBegin" && ours(&event) {
-                    return Err(driver_error(
-                        ErrorCode::TargetAmbiguous,
-                        "Firefox click began multiple downloads",
-                        false,
-                    ));
-                }
-                if event.method == "browsingContext.downloadEnd"
-                    && ours(&event)
-                    && event.params.get("navigation").and_then(Value::as_str)
-                        == navigation.as_deref()
-                {
-                    return match event.params.get("status").and_then(Value::as_str) {
-                        Some("complete") => Ok(()),
-                        _ => Err(driver_error(
-                            ErrorCode::BrowserCommandFailed,
-                            "Firefox download was canceled or failed",
-                            false,
-                        )),
-                    };
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            driver_error(
-                ErrorCode::WaitConditionTimedOut,
-                "Firefox download did not complete before timeout",
-                false,
-            )
-        })??;
-        let safe_name = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| *name == filename && !name.is_empty())
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox suggested an unsafe download filename",
-                    false,
-                )
-            })?;
-        let path = destination.join(safe_name);
-        let canonical = std::fs::canonicalize(&path).map_err(|_| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox completed download file is unavailable",
-                false,
-            )
-        })?;
-        if !canonical.starts_with(&destination) {
-            return Err(driver_error(
-                ErrorCode::PolicyDenied,
-                "Firefox download escaped its owned directory",
-                false,
-            ));
-        }
-        let bytes = std::fs::read(&canonical).map_err(|_| {
-            driver_error(
-                ErrorCode::BrowserCommandFailed,
-                "Firefox completed download cannot be read",
-                false,
-            )
-        })?;
-        let record = artifacts
-            .put(
-                session,
-                page_id,
-                "application/octet-stream",
-                "bin",
-                &bytes,
-                MAX_UPLOAD_BYTES as usize,
-            )
-            .await
-            .map_err(|error| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    format!("Firefox download artifact failed: {error}"),
-                    false,
-                )
-            })?;
-        let mut evidence = vec![Evidence::Download {
-            filename: safe_name.to_owned(),
-            path: format!("artifact://{}", record.artifact_id),
-            bytes: record.bytes,
-            sha256: record.sha256,
-            saved_to: Some(safe_name.to_owned()),
-        }];
-        evidence.extend(click_evidence);
-        Ok(evidence)
+        Ok(response.pointer("/result/value").and_then(Value::as_bool) == Some(true))
     }
 
-    async fn network_log(
-        &self,
-        page_id: &PageId,
-        command: &types::NetworkLogCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let entries = self.har_recorder.take(command.clear).await;
-        let page_url = String::new();
-        let document = worker_pool::har_document(&entries, &page_url);
-        let bytes = serde_json::to_vec(&document)
-            .map_err(|error| driver_error(ErrorCode::Internal, error.to_string(), false))?;
-        let record = self
-            .artifacts
-            .as_ref()
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox HAR artifact storage is not configured",
-                    false,
-                )
-            })?
-            .put(
-                self.session_id.as_ref().ok_or_else(page_missing)?,
-                page_id,
-                "application/json",
-                "har",
-                &bytes,
-                MAX_SCREENSHOT_BYTES,
-            )
-            .await
-            .map_err(|error| {
-                driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
-            })?;
-        Ok(vec![Evidence::HarArtifact {
-            artifact_id: record.artifact_id,
-            media_type: record.media_type,
-            bytes: record.bytes,
-            sha256: record.sha256,
-            entries: entries.len() as u32,
-        }])
-    }
-
-    async fn handle_dialog(
-        &self,
-        page_id: &PageId,
-        command: &types::HandleDialogCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let timeout = std::time::Duration::from_millis(
-            command.timeout_ms.unwrap_or(30_000).clamp(1, 300_000),
-        );
-        let context = self.context(page_id).await?;
-        let deadline = std::time::Instant::now() + timeout;
-        let prompt = loop {
-            let pending = self.pending_prompts.write().await.remove(&context);
-            if let Some(prompt) = pending {
-                break prompt;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(driver_error(
-                    ErrorCode::DeadlineExceeded,
-                    format!("no user prompt opened within {}ms", timeout.as_millis()),
-                    true,
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        };
-        let accept = matches!(command.action, types::DialogAction::Accept);
-        self.transport
-            .send(
-                "browsingContext.handleUserPrompt",
-                json!({"context": context, "accept": accept}),
-            )
-            .await
-            .map_err(|error| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    format!("Firefox user prompt handling failed: {}", error.message),
-                    false,
-                )
-            })?;
-        Ok(vec![Evidence::Dialog {
-            dialog_type: prompt.prompt_type,
-            message: prompt.message,
-            action: if accept {
-                "accept".into()
-            } else {
-                "dismiss".into()
-            },
-        }])
+    fn decorate(&self, mut evidence: Vec<Evidence>) -> Vec<Evidence> {
+        evidence.push(self.evidence(InteractionPath::EngineNative));
+        evidence
     }
 }
 
@@ -8257,6 +8135,33 @@ impl FirefoxCompanionWorker {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a frame from another origin holds focus or covers a page
+    /// control; with `focus`, an unfocused one is focused so a key reaches it.
+    async fn frame_overlay_found(&self, context: &str, focus: bool) -> Result<bool, CommandError> {
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("({})({focus})", worker_pool::FRAME_OVERLAY_SCRIPT),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        response
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                driver_error(
+                    ErrorCode::BrowserCommandFailed,
+                    "Firefox frame overlay probe returned no result",
+                    false,
+                )
+            })
     }
 }
 

@@ -11,6 +11,9 @@ pub use types::{ProviderHealthSnapshot, ProviderHealthStatus};
 use crate::ProviderMode;
 
 const NO_LATENCY: u64 = u64::MAX;
+const RECENT_WINDOW_SIZE: u32 = 16;
+const RECENT_FAILURE_MIN_SAMPLES: u32 = 8;
+const RECENT_WINDOW_MASK: u64 = (1 << RECENT_WINDOW_SIZE) - 1;
 
 /// Outcome class of one provider round-trip. A below-floor or unverified
 /// proposal is still a `Success` here: the provider answered; the verdict is
@@ -37,6 +40,7 @@ struct ProviderHealthInner {
     budget_violations: [AtomicU64; 3],
     consecutive_budget_violations: [AtomicU64; 3],
     last_latency_ms: [AtomicU64; 3],
+    recent_outcomes: [AtomicU64; 3],
 }
 
 impl Default for ProviderHealthTracker {
@@ -60,6 +64,7 @@ impl ProviderHealthTracker {
                 budget_violations: atomic_array(),
                 consecutive_budget_violations: atomic_array(),
                 last_latency_ms: std::array::from_fn(|_| AtomicU64::new(NO_LATENCY)),
+                recent_outcomes: atomic_array(),
             }),
         }
     }
@@ -71,10 +76,12 @@ impl ProviderHealthTracker {
             ProviderCallOutcome::Success => {
                 increment(&self.inner.successes[index]);
                 self.inner.consecutive_failures[index].store(0, Ordering::Release);
+                record_recent_outcome(&self.inner.recent_outcomes[index], false);
             }
             ProviderCallOutcome::Failure => {
                 increment(&self.inner.failures[index]);
                 increment(&self.inner.consecutive_failures[index]);
+                record_recent_outcome(&self.inner.recent_outcomes[index], true);
             }
         }
         let over_budget = self
@@ -117,9 +124,14 @@ impl ProviderHealthTracker {
             NO_LATENCY => None,
             value => Some(value),
         };
+        let (recent_samples, recent_failures) =
+            read_recent_outcomes(&self.inner.recent_outcomes[index]);
+        let high_failure_rate = recent_samples >= RECENT_FAILURE_MIN_SAMPLES
+            && recent_failures.saturating_mul(2) >= recent_samples;
         let status = if consecutive_failures >= self.inner.failure_threshold {
             ProviderHealthStatus::Unhealthy
-        } else if consecutive_budget_violations >= self.inner.failure_threshold {
+        } else if consecutive_budget_violations >= self.inner.failure_threshold || high_failure_rate
+        {
             ProviderHealthStatus::Degraded
         } else {
             ProviderHealthStatus::Healthy
@@ -163,6 +175,29 @@ fn increment(counter: &AtomicU64) {
             Err(current) => value = current,
         }
     }
+}
+
+fn record_recent_outcome(slot: &AtomicU64, failed: bool) {
+    let mut packed = slot.load(Ordering::Acquire);
+    loop {
+        let count = ((packed >> 32) as u32)
+            .saturating_add(1)
+            .min(RECENT_WINDOW_SIZE);
+        let mask = ((packed << 1) | u64::from(failed)) & RECENT_WINDOW_MASK;
+        let next = (u64::from(count) << 32) | mask;
+        match slot.compare_exchange_weak(packed, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(current) => packed = current,
+        }
+    }
+}
+
+fn read_recent_outcomes(slot: &AtomicU64) -> (u32, u32) {
+    let packed = slot.load(Ordering::Acquire);
+    let count = ((packed >> 32) as u32).min(RECENT_WINDOW_SIZE);
+    let valid_mask = if count == 0 { 0 } else { (1u64 << count) - 1 };
+    let failures = (packed & valid_mask).count_ones();
+    (count, failures)
 }
 
 #[cfg(test)]
@@ -258,5 +293,23 @@ mod tests {
         assert_eq!(provider_mode_name(ProviderMode::Http), "http");
         assert_eq!(provider_mode_name(ProviderMode::Acp), "acp");
         assert_eq!(provider_mode_name(ProviderMode::DirectLocal), "directLocal");
+    }
+
+    #[test]
+    fn high_recent_failure_rate_reports_degraded_until_window_recovers() {
+        let tracker = ProviderHealthTracker::new(None, 3);
+        for _ in 0..3 {
+            tracker.record(ProviderMode::Http, ProviderCallOutcome::Failure, 50);
+            tracker.record(ProviderMode::Http, ProviderCallOutcome::Failure, 50);
+            tracker.record(ProviderMode::Http, ProviderCallOutcome::Success, 50);
+        }
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot[0].consecutive_failures, 0);
+        assert_eq!(snapshot[0].status, ProviderHealthStatus::Degraded);
+
+        for _ in 0..10 {
+            tracker.record(ProviderMode::Http, ProviderCallOutcome::Success, 50);
+        }
+        assert_eq!(tracker.snapshot()[0].status, ProviderHealthStatus::Healthy);
     }
 }

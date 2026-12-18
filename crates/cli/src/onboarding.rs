@@ -1284,7 +1284,7 @@ fn configure_mlx_model_interactive(state: &mut VisionInstallState) -> Result<boo
 fn configure_model_server_interactive(state: &mut VisionInstallState) -> Result<()> {
     let theme = ColorfulTheme::default();
     let url = dialoguer::Input::<String>::with_theme(&theme)
-        .with_prompt("Model server URL")
+        .with_prompt("Model server URL or mlx-workbench")
         .default(
             state
                 .model_server
@@ -1871,6 +1871,16 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         find_companion_dist(extension)?;
     }
 
+    let check_vision = vision_state.enabled && (readiness_requested || interactive || pick_model);
+    let model_server = if check_vision {
+        crate::vision_readiness::resolve_model_server_url(
+            &vision_state.provider,
+            &vision_state.profile.model,
+            vision_state.model_server.as_deref(),
+        )?
+    } else {
+        None
+    };
     let mut ran = 0;
     if configure_vision || interactive {
         if vision_state.enabled
@@ -1926,9 +1936,9 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
             }
         }
     }
-    if vision_state.enabled && (readiness_requested || interactive || pick_model) {
+    if check_vision {
         let profile = &vision_state.profile;
-        let outcome = match &vision_state.model_server {
+        let outcome = match model_server.as_deref() {
             Some(url) => crate::vision_readiness::check_model_server_readiness(
                 url,
                 &profile.model,

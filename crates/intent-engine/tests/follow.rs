@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use dom_engine::{Candidate, CandidateState};
-use intent_engine::{IntentBrowser, IntentEngine, IntentOutcome, VisionContext};
+use intent_engine::{
+    IntentBrowser, IntentEngine, IntentOutcome, VisionAction, VisionAssist, VisionContext,
+    VisionPromptCandidate, VisionProposal, VisionProposeRequest,
+};
 use types::{
     CaptureScreenshotCommand, ClickCommand, CommandError, ErrorCode, Evidence, FollowIntent,
     IntentCommand, IntentHints, IntentResolutionPath, PageId, TargetSpec, TextMatch,
@@ -139,6 +142,7 @@ fn follow(
     boundary: bool,
 ) -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: purpose.into(),
         hints: IntentHints {
             role: role.map(str::to_owned),
@@ -217,6 +221,58 @@ async fn follow_clicks_target_then_waits_for_destination_without_boundary() {
 }
 
 #[tokio::test]
+async fn follow_numbers_only_unfiltered_exact_duplicates_without_clicking() {
+    for (other, filtered, enabled, expected) in [
+        ("Details", false, true, [Some(0), Some(1)]),
+        ("Details", true, true, [None, None]),
+        ("Details", false, false, [None, None]),
+        ("Details ", false, true, [None, None]),
+    ] {
+        let mut candidates = vec![link("Details"), link(other)];
+        candidates[1].id = "second".into();
+        candidates[1].state.enabled = enabled;
+        let mut command = follow("Details", Some("link"), details_wait(), false);
+        if filtered {
+            let IntentCommand::Follow(intent) = &mut command else {
+                unreachable!()
+            };
+            intent.hints.accessible_name = Some("Details".into());
+            intent
+                .hints
+                .attributes
+                .insert("title".into(), "Item".into());
+            for candidate in &mut candidates {
+                candidate.attributes = intent.hints.attributes.clone();
+            }
+        }
+        let browser = FakeBrowser {
+            candidates: Arc::new(candidates),
+            calls: Arc::default(),
+            click_evidence: vec![],
+            wait_evidence: vec![],
+            wait_error: None,
+        };
+        let outcome = IntentEngine::execute(
+            &command,
+            &PageId::new(),
+            &browser,
+            &VisionContext::default(),
+        )
+        .await;
+        let IntentOutcome::Failed { error, evidence } = outcome else {
+            panic!("expected ambiguity, got {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TargetAmbiguous);
+        let Some(Evidence::IntentExecution { record }) = evidence.last() else {
+            panic!("missing resolution evidence {evidence:?}");
+        };
+        let ordinals: Vec<_> = record.candidates.iter().map(|row| row.ordinal).collect();
+        assert_eq!(ordinals, expected);
+        assert!(browser.calls.lock().unwrap().clicks.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn follow_keeps_the_ordinal_for_a_candidate_without_a_css_identity() {
     let calls = Arc::new(Mutex::new(CallLog::default()));
     let expected_destination = details_wait();
@@ -233,6 +289,7 @@ async fn follow_keeps_the_ordinal_for_a_candidate_without_a_css_identity() {
         wait_error: None,
     };
     let command = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Open the second Widget Pro".into(),
         hints: IntentHints {
             role: Some("link".into()),
@@ -385,6 +442,171 @@ async fn follow_sets_expected_url_from_exact_wait() {
         log.clicks[0].expected_url.as_deref(),
         Some("https://example.test/details")
     );
+}
+
+struct Selector(observability::OperationalMetrics);
+
+#[async_trait]
+impl VisionAssist for Selector {
+    async fn needs_image(&self, _: &str, _: &[VisionPromptCandidate]) -> bool {
+        false
+    }
+
+    async fn propose(&self, request: VisionProposeRequest) -> Result<VisionProposal, CommandError> {
+        assert_eq!(request.intent_kind, "follow");
+        assert!(request.screenshot_png.is_none());
+        assert_eq!(request.context.unwrap().candidates[0].name, "Details");
+        Ok(VisionProposal {
+            confidence: 0.96,
+            action: VisionAction::ClickCandidate { index: 0 },
+        })
+    }
+
+    fn operational_metrics(
+        &self,
+    ) -> Option<(
+        observability::OperationalMetrics,
+        observability::ProviderMode,
+    )> {
+        Some((self.0.clone(), observability::ProviderMode::DirectLocal))
+    }
+}
+
+#[tokio::test]
+async fn assisted_follow_keeps_boundary_and_verifies_before_accepting_the_proposal() {
+    let url = "https://example.test/details";
+    let destination = WaitForCommand {
+        condition: WaitCondition::Url {
+            matcher: TextMatch::Exact(url.into()),
+        },
+        timeout_ms: 1_000,
+    };
+    for blocked in [false, true] {
+        let calls = Arc::new(Mutex::new(CallLog {
+            candidates_after_click: blocked.then(|| vec![dialog("Existing"), dialog("Sign in")]),
+            ..CallLog::default()
+        }));
+        let mut details = link("Details");
+        details.attributes.insert("href".into(), "/details".into());
+        details
+            .attributes
+            .insert("aria-expanded".into(), "true".into());
+        let browser = FakeBrowser {
+            candidates: Arc::new(vec![details, dialog("Existing")]),
+            calls: calls.clone(),
+            click_evidence: Vec::new(),
+            wait_evidence: vec![Evidence::Wait {
+                condition: destination.condition.clone(),
+                elapsed_ms: 84,
+                observations: 3,
+                excluded_classes: Vec::new(),
+                observed: None,
+            }],
+            wait_error: blocked.then(timed_out),
+        };
+        let metrics = observability::OperationalMetrics::default();
+        let outcome = IntentEngine::execute(
+            &follow("Details", Some("button"), destination.clone(), true),
+            &PageId::new(),
+            &browser,
+            &VisionContext {
+                session_ok: true,
+                capability_ok: true,
+                assist: Some(Arc::new(Selector(metrics.clone()))),
+                ..VisionContext::default()
+            },
+        )
+        .await;
+        let log = calls.lock().unwrap();
+        assert_eq!(log.clicks.len(), 1);
+        assert!(log.clicks[0].boundary);
+        assert_eq!(log.clicks[0].expected_url.as_deref(), Some(url));
+        let selected = log.clicks[0].target.as_ref().unwrap();
+        assert_eq!(selected.ordinal, None);
+        assert_eq!(
+            selected.attributes,
+            BTreeMap::from([("href".into(), "/details".into())])
+        );
+        let mut changed = link("Details");
+        changed.attributes.insert("href".into(), "/other".into());
+        assert!(matches!(
+            dom_engine::resolve_candidates(selected, &[changed], &Default::default()).unwrap(),
+            dom_engine::ResolutionDecision::NotFound
+        ));
+        assert_eq!(log.waits, std::slice::from_ref(&destination));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.vision.accepted, u64::from(!blocked));
+        assert_eq!(snapshot.vision.rejected, u64::from(blocked));
+        assert_eq!(snapshot.verification.accepted, u64::from(!blocked));
+        let evidence = match outcome {
+            IntentOutcome::Failed { error, evidence } if blocked => {
+                assert_eq!(error.code, ErrorCode::ObstructionSuspected);
+                assert!(!error.retryable);
+                evidence
+            }
+            IntentOutcome::Completed { evidence } if !blocked => evidence,
+            other => panic!("unexpected result {other:?}"),
+        };
+        let Some(Evidence::IntentExecution { record }) = evidence.last() else {
+            panic!("missing follow evidence {evidence:?}");
+        };
+        assert_eq!(record.resolution_path, IntentResolutionPath::VisionFallback);
+        assert!(record.vision_proposal_sha256.is_some());
+        if blocked {
+            assert_eq!(record.verification, "dialogOpened");
+            assert_eq!(
+                record.candidates.last().unwrap().name.as_deref(),
+                Some("Sign in")
+            );
+            assert!(!record
+                .candidates
+                .iter()
+                .any(|c| c.name.as_deref() == Some("Existing")));
+        } else {
+            assert_eq!(record.wait_elapsed_ms, Some(84));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_follow_constraints_do_not_fall_back_to_the_remaining_link() {
+    let browser = FakeBrowser {
+        candidates: Arc::new(vec![link("Details")]),
+        calls: Default::default(),
+        click_evidence: Vec::new(),
+        wait_evidence: Vec::new(),
+        wait_error: None,
+    };
+    let vision = VisionContext {
+        session_ok: true,
+        capability_ok: true,
+        assist: Some(Arc::new(Selector(Default::default()))),
+        ..VisionContext::default()
+    };
+    for ordinal in [None, Some(1)] {
+        let mut hints = IntentHints {
+            role: Some("link".into()),
+            accessible_name: Some("Details".into()),
+            ordinal,
+            ..Default::default()
+        };
+        if ordinal.is_none() {
+            hints.attributes.insert("href".into(), "/gone".into());
+        }
+        let command = IntentCommand::Follow(FollowIntent {
+            target_wait_ms: Some(0),
+            purpose: "Details".into(),
+            hints,
+            expected_destination: details_wait(),
+            boundary: false,
+        });
+        let result = IntentEngine::execute(&command, &PageId::new(), &browser, &vision).await;
+        let IntentOutcome::Failed { error, .. } = result else {
+            panic!("unexpected activation: {result:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TargetNotFound);
+    }
+    assert!(browser.calls.lock().unwrap().clicks.is_empty());
 }
 
 #[tokio::test]

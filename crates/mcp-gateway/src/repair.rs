@@ -70,7 +70,7 @@ pub(crate) fn candidate_limit_repair() -> Value {
 }
 
 pub(crate) fn browser_launch_repair() -> Value {
-    repair("Environment problem, not a bad argument: run `bobby doctor`; another runtime (bobby serve/cdp/mcp-stdio or a stray mcp-gateway) may own the Firefox companion port (default 127.0.0.1:9876) or the BiDi endpoint. Stop it, start and Pair the companion if needed, or point this runtime at a free companionBind, then retry session_create.")
+    repair("Run `bobby doctor` to check the configured engine. Preserve existing sessions. Retry session creation only after resolving the reported launch issue.")
 }
 
 pub(crate) fn duplicate_request_id_repair() -> Value {
@@ -135,6 +135,43 @@ pub(crate) fn repair_for_rpc_code(code: i64) -> Value {
 const INTERNAL_ACTION: &str =
     "Nothing caller-side to fix; treat as non-retryable and escalate if it recurs.";
 
+// Duplicate link labels can belong to separate focusable controls, even
+// when one contains the other. Never pick a candidate or echo a page URL.
+fn repeated_link_matches(item: &Value) -> bool {
+    let record = &item["record"];
+    if item["kind"] != "intentExecution"
+        || record["verification"] != "targetAmbiguous"
+        || !matches!(record["intentKind"].as_str(), Some("locate" | "follow"))
+    {
+        return false;
+    }
+    let Some(rows) = record["candidates"].as_array() else {
+        return false;
+    };
+    rows.len() >= 2
+        && rows[0]["name"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && rows
+            .iter()
+            .all(|row| row["role"] == "link" && row["name"] == rows[0]["name"])
+}
+
+pub(crate) fn repair_for_outcome(outcome: &Value) -> Option<Value> {
+    let error = outcome.get("error")?;
+    let code = error.get("code")?.as_str()?;
+    if code == "targetAmbiguous"
+        && outcome["evidence"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(repeated_link_matches))
+    {
+        return Some(repair(
+            "Keep role, accessibleName and framePath. For a known Chromium destination, copy the snapshot's public HTTP(S) URL into hints.attributes.href without ordinal or allowBestMatch. Exclude credentials and private tokens. Use an ordinal only for a known occurrence on an unchanged page.",
+        ));
+    }
+    repair_for_failure(code, error.get("retryable").and_then(Value::as_bool))
+}
+
 /// [`repair_for_code`], except a failure marked non-retryable is never told to
 /// retry the same call.
 pub(crate) fn repair_for_failure(code: &str, retryable: Option<bool>) -> Option<Value> {
@@ -156,9 +193,7 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
         "deadlineExceeded" => {
             "Confirm the condition is reachable, then retry with a longer timeout or deadline."
         }
-        "browserLaunchFailed" => {
-            "Environment problem, not a bad call; retry session_create and escalate if it persists."
-        }
+        "browserLaunchFailed" | "engineUnreachable" => return Some(browser_launch_repair()),
         "browserCommandFailed" => {
             "Retry the same call; recreate the session or page if it keeps failing."
         }
@@ -186,7 +221,7 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
             "Take a fresh a11y_snapshot (form_snapshot for typed controls) and pass the new target."
         }
         "targetAmbiguous" => {
-            "Narrow the purpose or hints until exactly one candidate matches, or allow best-match resolution."
+            "Narrow the target. For duplicate follow matches on an unchanged page, add the intended candidate's zero-based ordinal from intentExecution to the same hints if present. If unsure, observe before acting."
         }
         "frameNotFound" => "Re-resolve the target from a fresh snapshot.",
         "shadowRootUnavailable" => {
@@ -257,9 +292,6 @@ pub(crate) fn repair_for_code(code: &str) -> Option<Value> {
             "Match the client's interface version to the one runtime_info advertises."
         }
         "unsupportedOperation" => "Check the tool name against tools/list.",
-        "engineUnreachable" => {
-            "The configured browser engine did not answer; the call itself was fine. Run `bobby doctor`, start or re-point the engine it names, then resubmit unchanged."
-        }
         _ => return None,
     };
     Some(repair(action))
@@ -345,7 +377,7 @@ pub(crate) fn repair_for_protocol_reason(reason: &str) -> Option<Value> {
             "Pass the inputs bobby://workflows lists for the workflow: each required one, of its type, and no others."
         }
         "workflowRun" => {
-            "Rerun with the runId of an earlier run of this workflow in this connection and from naming a step it reached, or leave both out to run from the start."
+            "Check error.data.detail and the destination first. Use runId and from only within the same file workflow and scope with an unchanged prefix. Never replay a stopped loop or uncertain action."
         }
         _ => return None,
     };
