@@ -1199,34 +1199,18 @@
       ]
     },
     "ExecutionPath": {
-      "description": "Which strategy served a command: the direct-HTTP reader, or the live\nbrowser. The browser variants name the *strategy*, never an engine — a\nFirefox-companion run reports `browser`, and reporting `chromium` there\ncontradicted the `browserExecution` evidence sitting beside it. The old\nwire names still deserialize so recorded journals keep replaying.",
+      "description": "Which strategy served a command: the direct-HTTP reader, or the live\nbrowser. `Browser` names the *strategy*, never an engine — a\nFirefox-companion run reports `browser`, and reporting `chromium` there\ncontradicted the `browserExecution` evidence sitting beside it. The old\nwire names still deserialize so recorded journals keep replaying.",
       "type": "string",
       "enum": [
         "directHttp",
-        "browser",
-        "browserFallback"
+        "browser"
       ]
     },
     "ExecutionReason": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "eligibleStaticDocument",
-            "eligibleExplicitDownload",
-            "ineligibleCommand",
-            "semanticTargetRequired",
-            "javascriptRequired",
-            "unsupportedContentType",
-            "stateConflict",
-            "policyRequired"
-          ]
-        },
-        {
-          "description": "The page has mutated since load (a non-read-only command ran against\nit), so a whole-page read must come from the live DOM, not a refetch.",
-          "type": "string",
-          "const": "pageMutated"
-        }
+      "type": "string",
+      "enum": [
+        "eligibleExplicitDownload",
+        "ineligibleCommand"
       ]
     },
     "SubmitSettlementOutcome": {
