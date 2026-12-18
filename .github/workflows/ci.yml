@@ -148,9 +148,6 @@ jobs:
       - name: Python SDK
         run: python3 -m unittest discover -s packages/python-sdk/tests
 
-      - name: Install script
-        run: pnpm install:test
-
       - name: Docs artifact
         run: |
           pnpm docs:build
