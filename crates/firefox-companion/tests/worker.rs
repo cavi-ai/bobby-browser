@@ -4247,7 +4247,16 @@ async fn download_correlates_bidi_events_after_one_click_and_returns_artifact_re
     })
     .await
     .unwrap();
-    let destination = downloads.join(session.0.to_string());
+    let destination = bidi
+        .calls()
+        .await
+        .iter()
+        .find(|call| call.method == "browser.setDownloadBehavior")
+        .and_then(|call| call.params["downloadBehavior"]["destinationFolder"].as_str())
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    assert!(destination
+        .starts_with(std::fs::canonicalize(downloads.join(session.0.to_string())).unwrap()));
     std::fs::write(destination.join("receipt.txt"), b"download fixture").unwrap();
     bidi.emit(
         "browsingContext.downloadWillBegin",
