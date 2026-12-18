@@ -886,7 +886,7 @@ impl CommandOutcome {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 /// Which strategy served a command: the direct-HTTP reader, or the live
-/// browser. `Browser` names the *strategy*, never an engine — a
+/// browser. The browser variants name the *strategy*, never an engine — a
 /// Firefox-companion run reports `browser`, and reporting `chromium` there
 /// contradicted the `browserExecution` evidence sitting beside it. The old
 /// wire names still deserialize so recorded journals keep replaying.
@@ -894,14 +894,27 @@ pub enum ExecutionPath {
     DirectHttp,
     #[serde(alias = "chromium")]
     Browser,
+    // Historical evidence can still be returned by command recovery.
+    #[serde(alias = "chromiumFallback")]
+    BrowserFallback,
 }
 
+// Preserve the historical reasons when replaying stored outcomes and checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionReason {
+    EligibleStaticDocument,
     EligibleExplicitDownload,
     IneligibleCommand,
+    SemanticTargetRequired,
+    JavascriptRequired,
+    UnsupportedContentType,
+    StateConflict,
+    PolicyRequired,
+    /// The page has mutated since load (a non-read-only command ran against
+    /// it), so a whole-page read must come from the live DOM, not a refetch.
+    PageMutated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
