@@ -19,9 +19,9 @@ Each release publishes the CLI archives, the TypeScript, Python and Rust SDKs, a
 | Artifact | Location |
 |---|---|
 | Hosted docs | https://cavi-ai.xyz/docs/bobby-browser |
-| Changelog | [CHANGELOG.md](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/CHANGELOG.md) |
-| Security policy | [SECURITY.md](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/SECURITY.md) |
-| CDP method allowlist | [`docs/cdp-support.json`](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/docs/cdp-support.json) |
+| Changelog | [CHANGELOG.md](https://github.com/cavi-ai/bobby-browser/blob/main/CHANGELOG.md) |
+| Security policy | [SECURITY.md](https://github.com/cavi-ai/bobby-browser/blob/main/SECURITY.md) |
+| CDP method allowlist | [`docs/cdp-support.json`](https://github.com/cavi-ai/bobby-browser/blob/main/docs/cdp-support.json) |
 
 ## Next
 
