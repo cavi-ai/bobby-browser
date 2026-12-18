@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures::channel::mpsc::{Receiver, Sender, channel, unbounded};
 use futures::channel::oneshot::channel as oneshot_channel;
@@ -73,7 +74,7 @@ impl PageHandle {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PageInner {
     target_id: TargetId,
     session_id: SessionId,
@@ -466,6 +467,20 @@ impl PageInner {
     /// script takes a one-shot binding off the global object and calls it when
     /// an isolated world of that frame dispatches a random event.
     async fn resolve_main_world(&self, frame: &FrameContext) -> Result<ExecutionContextId> {
+        let page = self.clone();
+        let frame_id = frame.frame_id.clone();
+        let timeout = frame.timeout;
+        // Dropping a timed-out caller must leave the registration task running until cleanup.
+        tokio::spawn(async move { page.capture_main_world(frame_id, timeout).await })
+            .await
+            .map_err(|error| CdpError::msg(error.to_string()))?
+    }
+
+    async fn capture_main_world(
+        &self,
+        frame_id: FrameId,
+        timeout: Duration,
+    ) -> Result<ExecutionContextId> {
         let name = binding_name();
         let (tx, rx) = unbounded();
         self.sender
@@ -475,7 +490,6 @@ impl PageInner {
             ))
             .await?;
         let mut calls = EventStream::<EventBindingCalled>::new(rx);
-        self.execute(AddBindingParams::new(name.clone())).await?;
         let capture = AddScriptToEvaluateOnNewDocumentParams::builder()
             .source(format!(
                 "(()=>{{const n={name:?};const b=globalThis[n];if(typeof b!==\"function\")return;\
@@ -484,6 +498,10 @@ impl PageInner {
             .run_immediately(true)
             .build()
             .map_err(CdpError::msg)?;
+        if let Err(error) = self.execute(AddBindingParams::new(name.clone())).await {
+            let _ = self.execute(RemoveBindingParams::new(name)).await;
+            return Err(error);
+        }
         let script = match self.execute(capture).await {
             Ok(script) => script.result.identifier,
             Err(error) => {
@@ -491,9 +509,9 @@ impl PageInner {
                 return Err(error);
             }
         };
-        let answered = tokio::time::timeout(frame.timeout, async {
+        let answered = tokio::time::timeout(timeout, async {
             let world = CreateIsolatedWorldParams::builder()
-                .frame_id(frame.frame_id.clone())
+                .frame_id(frame_id)
                 .world_name(name.clone())
                 .build()
                 .map_err(CdpError::msg)?;
@@ -635,6 +653,79 @@ mod tests {
     use chromiumoxide_cdp::cdp::browser_protocol::target::{SessionId, TargetId};
     use chromiumoxide_types::{CallId, Response};
     use futures::StreamExt;
+
+    #[tokio::test]
+    async fn cancelled_context_lookup_removes_the_temporary_registration() {
+        use std::time::Duration;
+
+        let handle = PageHandle::new(TargetId::new("target"), SessionId::new("session"), None);
+        let PageHandle { mut rx, page } = handle;
+        let (installed, installed_rx) = oneshot_channel();
+        let mut installed = Some(installed);
+        let (resume, resume_rx) = oneshot_channel();
+        let mut resume_rx = Some(resume_rx);
+        let responder = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(message) = rx.next().await {
+                match message {
+                    TargetMessage::AddEventListener(_) => {}
+                    TargetMessage::Command(command) => {
+                        let (request, sender) = command.split();
+                        let method = request.method.to_string();
+                        let result = match method.as_str() {
+                            AddScriptToEvaluateOnNewDocumentParams::IDENTIFIER => {
+                                installed.take().unwrap().send(()).unwrap();
+                                resume_rx.take().unwrap().await.unwrap();
+                                serde_json::json!({ "identifier": "temporary-script" })
+                            }
+                            CreateIsolatedWorldParams::IDENTIFIER => {
+                                serde_json::json!({ "executionContextId": 11 })
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let _ = sender.send(Ok(Response {
+                            id: CallId::new(1),
+                            result: Some(result),
+                            error: None,
+                        }));
+                        methods.push(method.clone());
+                        if method == RemoveScriptToEvaluateOnNewDocumentParams::IDENTIFIER {
+                            return methods;
+                        }
+                    }
+                    other => panic!("unexpected target message: {other:?}"),
+                }
+            }
+            methods
+        });
+        let lookup = tokio::spawn(async move {
+            page.resolve_main_world(&FrameContext {
+                frame_id: FrameId::new("frame"),
+                document: 1,
+                context: None,
+                timeout: Duration::from_millis(50),
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), installed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        lookup.abort();
+        assert!(lookup.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        let methods = tokio::time::timeout(Duration::from_secs(2), responder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            methods.ends_with(&[
+                RemoveBindingParams::IDENTIFIER.to_owned(),
+                RemoveScriptToEvaluateOnNewDocumentParams::IDENTIFIER.to_owned(),
+            ]),
+            "{methods:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_context_resolved_across_navigation_is_not_returned() {
