@@ -361,6 +361,10 @@ pub struct InterfaceConfig {
         alias = "idleSessionTtlSecs"
     )]
     pub idle_session_ttl_secs: u64,
+    /// Sessions that may be open at once, idle or busy; `browser.max_active`
+    /// separately bounds the commands driving workers at the same time.
+    #[serde(default = "default_max_sessions", alias = "maxSessions")]
+    pub max_sessions: usize,
 }
 
 const fn default_max_request_bytes() -> usize {
@@ -399,6 +403,10 @@ const fn default_idle_session_ttl_secs() -> u64 {
     1_800
 }
 
+const fn default_max_sessions() -> usize {
+    64
+}
+
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
@@ -411,6 +419,7 @@ impl Default for InterfaceConfig {
             max_principals: default_max_principals(),
             max_in_flight_per_principal: default_max_in_flight_per_principal(),
             idle_session_ttl_secs: default_idle_session_ttl_secs(),
+            max_sessions: default_max_sessions(),
         }
     }
 }
@@ -440,6 +449,9 @@ impl InterfaceConfig {
         }
         if self.max_in_flight_per_principal == 0 {
             return Err("interface max_in_flight_per_principal must be positive");
+        }
+        if self.max_sessions == 0 {
+            return Err("interface max_sessions must be positive");
         }
         Ok(())
     }
@@ -1050,6 +1062,7 @@ scheduler_journal_path = "s"
         assert_eq!(interface.max_connections, 64);
         assert_eq!(interface.max_rejection_workers, 16);
         assert_eq!(interface.max_in_flight_per_principal, 8);
+        assert_eq!(interface.max_sessions, 64);
         assert_eq!(
             interface.token_records_path,
             std::path::PathBuf::from("./data/storage/authorities.json")
@@ -1110,6 +1123,10 @@ scheduler_journal_path = "s"
             },
             InterfaceConfig {
                 max_in_flight_per_principal: 0,
+                ..InterfaceConfig::default()
+            },
+            InterfaceConfig {
+                max_sessions: 0,
                 ..InterfaceConfig::default()
             },
         ] {
