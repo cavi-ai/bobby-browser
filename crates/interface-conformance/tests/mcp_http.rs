@@ -157,7 +157,7 @@ async fn multi_principal_mcp_over_http_acceptance() {
     let root = tempfile::tempdir().expect("create acceptance root");
     let authority_path = root.path().join("authority.json");
 
-    // "research" and "career-ops" team-driver principals.
+    // Two team-driver principals.
     let principal_a = Uuid::new_v4();
     let principal_b = Uuid::new_v4();
 
