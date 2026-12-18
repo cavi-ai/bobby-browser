@@ -28,9 +28,15 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # Named in the crates.io trusted publisher for `bobby-browser-client`
+    # (cavi-ai / bobby-browser, workflow `publish-crates.yml`, environment
+    # `crates`): renaming this file or the environment stops publishing.
+    environment: crates
     permissions:
       contents: read
       actions: read
+      # crates.io exchanges this OIDC token for a short-lived publish token.
+      id-token: write
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       PUBLISH: ${{ inputs.dry_run == 'false' }}
@@ -90,14 +96,15 @@ jobs:
           set -euo pipefail
           cargo publish -p bobby-browser-client --dry-run
 
+      - name: Authenticate to crates.io
+        if: env.PUBLISH == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
       - name: Publish
         if: env.PUBLISH == 'true'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
-            echo "::error::CARGO_REGISTRY_TOKEN is required"
-            exit 1
-          fi
           cargo publish -p bobby-browser-client
