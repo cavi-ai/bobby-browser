@@ -37,6 +37,12 @@ impl DOMWorld {
         self.execution_ctx_unique_id = Some(unique_id);
     }
 
+    /// A context learned without `Runtime.enable`, which carries no unique id.
+    pub fn set_resolved_context(&mut self, ctx: ExecutionContextId) {
+        self.execution_ctx = Some(ctx);
+        self.execution_ctx_unique_id = None;
+    }
+
     pub fn take_context(&mut self) -> (Option<ExecutionContextId>, Option<String>) {
         (
             self.execution_ctx.take(),

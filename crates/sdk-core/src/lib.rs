@@ -684,8 +684,17 @@ impl RuntimeService {
     }
 
     pub async fn open_page(&self, req: OpenPageRequest) -> Result<PageState, RuntimeError> {
-        self.sessions.get(&req.session_id).await?;
-        let page = self.pages.open_browser(req.session_id).await?;
+        let policy = self.sessions.get(&req.session_id).await?.execution_policy;
+        let gate = SessionGate {
+            fingerprint: policy.fingerprint,
+            humanize: policy.humanize,
+            extension_windows: policy.extension_windows,
+            ..SessionGate::default()
+        };
+        let page = self
+            .pages
+            .open_browser_with_gate(req.session_id, &gate)
+            .await?;
         self.sync_live_page(&page.session_id, &page.id).await?;
         Ok(page)
     }

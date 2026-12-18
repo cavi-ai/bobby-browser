@@ -68,6 +68,9 @@
 - `intent_enter_code` on a code field that leaves the page as the code goes in judges the code by the page that follows instead of failing `targetDetached` or `verificationFailed`.
 - Chromium `click_and_wait_for_download` associates downloads with the clicked page or its new tab and returns the finished file with `savedTo` and `sha256`.
 - The MCP tools reference names the Rust `regex` syntax of `regex` matchers and states that `download_url` `saveAs` names a file directly in the downloads directory.
+- A session's `fingerprint`, `humanize` and `extensionWindows` policy applies before its first page opens, so a session that did not opt in never gets the spoofed persona.
+- Chromium no longer enables the CDP `Runtime` domain on pages, which pages could detect through console argument serialization; execution contexts resolve on demand.
+- Chromium keeps IPC flooding protection and popup blocking on, and `evaluate_javascript` runs as a user gesture so its `window.open` still opens a popup.
 
 ## 0.28.0 - 2026-11-23
 
