@@ -521,7 +521,7 @@ const COMBOBOX_SHOWS_SCRIPT: &str = r#"
         (words(shown).every(w => words(label).includes(w)) || compact(label).includes(compact(shown)))));
     // An unchanged display confirms a choice only when it names the full option.
     if (showsLabel && (!before || shown !== before.shown || shown === label)) return {chosen: true, value: shown};
-    if (before) return {chosen: false, value};
+    if (before) return {chosen: false, value: value || shown};
 
     let node = el.parentElement;
     for (let hop = 0; node && hop < 3; hop++, node = node.parentElement) {

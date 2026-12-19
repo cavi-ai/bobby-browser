@@ -19,10 +19,11 @@ use page_runtime::{RecoveryCoordinator, RecoveryError};
 use session_manager::SessionManager;
 use sha2::Digest;
 use types::{
-    AttemptId, CommandEnvelope, CommandError, CommandId, CommandOutcome, CreateSessionRequest,
-    ErrorCode, ErrorLayer, Evidence, NavigateCommand, NavigationRequest, NavigationResult,
-    OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision, RuntimeCommand, RuntimeError,
-    RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint, WorkflowId,
+    AttemptId, CommandClass, CommandEnvelope, CommandError, CommandId, CommandOutcome,
+    CreateSessionRequest, ErrorCode, ErrorLayer, Evidence, NavigateCommand, NavigationRequest,
+    NavigationResult, OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision,
+    RuntimeCommand, RuntimeError, RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint,
+    WorkflowId,
 };
 use worker_pool::{ChromiumWorkerFactory, WorkerFactory, WorkerPool};
 use workflow_journal::JsonlJournal;
@@ -145,6 +146,7 @@ pub struct RuntimeService {
     workers: Option<Arc<worker_pool::WorkerPool>>,
     started_at: std::time::Instant,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    page_actions: PageActionLocks,
     serialized_response_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Nodes this runtime can reach. Empty by default, so a `RuntimeService`
     /// built without configuration resolves no node for any session.
@@ -183,6 +185,38 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// One non-replayable command at a time per page: concurrent actions on one
+/// page share its focus and open popups and can land on each other's controls.
+#[derive(Clone, Default)]
+struct PageActionLocks(
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<types::PageId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+);
+
+impl PageActionLocks {
+    async fn acquire(&self, page_id: &types::PageId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(page_id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(page_id.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
+}
+
 impl Default for RuntimeService {
     fn default() -> Self {
         Self::new(SessionManager::default(), PageRuntime::default())
@@ -207,6 +241,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -232,6 +267,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -990,6 +1026,12 @@ impl RuntimeService {
             _ => None,
         };
         let _in_flight = InFlightGuard::acquire(Arc::clone(&self.in_flight));
+        let _page_action = match envelope.page_id.as_ref() {
+            Some(page_id) if envelope.command.class() != CommandClass::Replayable => {
+                Some(self.page_actions.acquire(page_id).await)
+            }
+            _ => None,
+        };
         let ladder_ready = zigzagzig
             && envelope.page_id.is_some()
             && self.recovery.is_some()
