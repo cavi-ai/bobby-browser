@@ -20,9 +20,10 @@ use session_manager::SessionManager;
 use sha2::Digest;
 use types::{
     AttemptId, CommandEnvelope, CommandError, CommandId, CommandOutcome, CreateSessionRequest,
-    ErrorCode, ErrorLayer, Evidence, NavigateCommand, NavigationRequest, NavigationResult,
-    OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision, RuntimeCommand, RuntimeError,
-    RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint, WorkflowId,
+    ErrorCode, ErrorLayer, Evidence, IntentCommand, NavigateCommand, NavigationRequest,
+    NavigationResult, OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision,
+    RuntimeCommand, RuntimeError, RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint,
+    WorkflowId,
 };
 use worker_pool::{ChromiumWorkerFactory, WorkerFactory, WorkerPool};
 use workflow_journal::JsonlJournal;
@@ -145,6 +146,7 @@ pub struct RuntimeService {
     workers: Option<Arc<worker_pool::WorkerPool>>,
     started_at: std::time::Instant,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    page_actions: PageActionLocks,
     serialized_response_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Nodes this runtime can reach. Empty by default, so a `RuntimeService`
     /// built without configuration resolves no node for any session.
@@ -183,6 +185,71 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Actions share a page's document, layout and focus, so run them one at a time.
+#[derive(Clone, Default)]
+struct PageActionLocks(
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<types::PageId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+);
+
+impl PageActionLocks {
+    fn required(command: &RuntimeCommand) -> bool {
+        // A dialog handler may wait for an action on this page to open it.
+        !matches!(
+            command,
+            RuntimeCommand::Primitive(
+                PrimitiveCommand::HandleDialog(_)
+                    | PrimitiveCommand::Inspect(_)
+                    | PrimitiveCommand::OpenPage(_)
+                    | PrimitiveCommand::ListPages(_)
+                    | PrimitiveCommand::WaitFor(_)
+                    | PrimitiveCommand::NetworkLog(_)
+                    | PrimitiveCommand::AccessibilitySnapshot(_)
+                    | PrimitiveCommand::ExtractStructured(_)
+                    | PrimitiveCommand::GetCookies(_)
+                    | PrimitiveCommand::PrintToPdf(_)
+                    | PrimitiveCommand::CaptureScreenshot(_)
+            ) | RuntimeCommand::Intent(
+                IntentCommand::Locate(_)
+                    | IntentCommand::WaitForState(_)
+                    | IntentCommand::Extract(_)
+                    | IntentCommand::DetectChallenge(_)
+            )
+        )
+    }
+
+    async fn acquire(
+        &self,
+        page_id: &types::PageId,
+        deadline: types::WireTimestamp,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let remaining =
+            std::time::Duration::try_from(deadline.duration_since(types::WireTimestamp::now()))
+                .ok()?;
+        let lock = {
+            let mut locks = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(page_id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(page_id.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        tokio::time::timeout(remaining, lock.lock_owned())
+            .await
+            .ok()
+    }
+}
+
 impl Default for RuntimeService {
     fn default() -> Self {
         Self::new(SessionManager::default(), PageRuntime::default())
@@ -207,6 +274,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -232,6 +300,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -990,6 +1059,25 @@ impl RuntimeService {
             _ => None,
         };
         let _in_flight = InFlightGuard::acquire(Arc::clone(&self.in_flight));
+        let _page_action = match envelope.page_id.as_ref() {
+            Some(page_id) if PageActionLocks::required(&envelope.command) => {
+                let Some(guard) = self.page_actions.acquire(page_id, envelope.deadline).await
+                else {
+                    return CommandOutcome::Failed {
+                        command_id: envelope.command_id,
+                        error: CommandError {
+                            code: ErrorCode::DeadlineExceeded,
+                            message: "command deadline has elapsed".into(),
+                            layer: ErrorLayer::Workflow,
+                            retryable: false,
+                        },
+                        evidence: Vec::new(),
+                    };
+                };
+                Some(guard)
+            }
+            _ => None,
+        };
         let ladder_ready = zigzagzig
             && envelope.page_id.is_some()
             && self.recovery.is_some()

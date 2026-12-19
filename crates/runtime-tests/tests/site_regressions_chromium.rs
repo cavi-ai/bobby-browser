@@ -44,6 +44,7 @@ cases::every_case!(
     element_screenshots_show_the_element,
     nested_shadow_controls_act_from_their_targets,
     a_shadow_combobox_takes_its_options_and_text,
+    a_dialog_wait_allows_the_click_that_opens_it,
     a_collect_links_workflow_reads_every_page,
     intent_extract_reads_href_and_attributes,
 );

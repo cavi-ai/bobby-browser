@@ -143,6 +143,8 @@ macro_rules! every_case {
             a_shown_value_reads_back_with_its_own_spacing,
             a_combobox_waits_through_its_loading_row,
             a_combobox_presses_an_option_that_moves_as_it_is_read,
+            concurrent_selections_on_one_page_land_their_own_options,
+            an_unconfirmed_choice_reports_the_shown_value,
             a_chosen_button_reads_as_checked,
             screenshots_name_their_session_and_page,
             a_fill_form_workflow_fills_and_submits,
@@ -9739,18 +9741,185 @@ pub async fn a_combobox_waits_through_its_loading_row(rig: &Rig) {
             }, 4500);
           });
         </script>"#;
-    let site = FixtureSite::spawn(vec![("/city", Route::Html(page("City", body)))]).await;
+    let site = FixtureSite::spawn(vec![
+        ("/city", Route::Html(page("City", body))),
+        ("/next", Route::Html(page("Next", "<h1>Next page</h1>"))),
+    ])
+    .await;
     let live = Live::open(rig, &site.url("/city")).await;
-    let picked = live
+    let pick = live.call(
+        "control_action",
+        json!({"target":{"role":"combobox","accessibleName":"City"},
+               "action":{"kind":"selectOne","value":"Miami, Florida"}}),
+    );
+    let interrupt = async {
+        let loading = live
+            .call(
+                "wait_for",
+                json!({"condition":{"kind":"element","state":"visible",
+                                   "target":{"role":"option","accessibleName":"Loading..."}},
+                       "timeoutMs":3000}),
+            )
+            .await;
+        assert_eq!(loading["status"], "completed", "{loading}");
+
+        let deadline = types::WireTimestamp::now() + jiff::SignedDuration::from_millis(500);
+        let expired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rig.tool(
+                "command_execute",
+                json!({"envelope":{
+                    "schemaVersion": types::CommandEnvelope::SCHEMA_VERSION,
+                    "commandId": types::CommandId::new(),
+                    "attemptId": types::AttemptId::new(),
+                    "workflowId": live.started["workflowId"],
+                    "sessionId": live.session_id,
+                    "pageId": live.page_id,
+                    "deadline": deadline,
+                    "command":{"kind":"primitive","input":{"kind":"click","input":{"selector":"#city","boundary":false}}}
+                }}),
+            ),
+        )
+        .await
+        .expect("queued action must return before the combobox finishes loading");
+        assert_eq!(expired["error"]["code"], "deadlineExceeded", "{expired}");
+
+        live.call("navigate", json!({"url": site.url("/next")}))
+            .await
+    };
+    let (picked, navigated) = tokio::join!(pick, interrupt);
+    assert_eq!(picked["status"], "completed", "{picked}");
+    assert_eq!(navigated["status"], "completed", "{navigated}");
+    assert_eq!(site.hits("/next"), 1);
+    live.close().await;
+}
+
+/// A dialog wait may begin before another command opens the dialog.
+pub async fn a_dialog_wait_allows_the_click_that_opens_it(rig: &Rig) {
+    let body = r#"<button onclick="alert('Ready')">Open alert</button>"#;
+    let site = FixtureSite::spawn(vec![("/dialog", Route::Html(page("Dialog", body)))]).await;
+    let live = Live::open(rig, &site.url("/dialog")).await;
+    let dialog = live.call("dialog", json!({"action":"accept","timeoutMs":2000}));
+    let click = async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        live.call("click", json!({"selector":"button"})).await
+    };
+    let (accepted, clicked) = tokio::join!(dialog, click);
+    assert_eq!(accepted["status"], "completed", "{accepted}");
+    assert_eq!(clicked["status"], "completed", "{clicked}");
+    live.close().await;
+}
+
+/// Selections sent at once to two comboboxes of one page each land their own option.
+pub async fn concurrent_selections_on_one_page_land_their_own_options(rig: &Rig) {
+    let body = r#"<form><label for="fruit">Fruit</label>
+        <input id="fruit" role="combobox" aria-autocomplete="list" autocomplete="off">
+        <label for="color">Color</label>
+        <input id="color" role="combobox" aria-autocomplete="list" autocomplete="off">
+        </form><p id="picked"></p><div id="portal"></div>
+        <script>
+          const picked = {};
+          const wire = (id, choices) => {
+            const input = document.getElementById(id);
+            const box = document.createElement("ul");
+            box.setAttribute("role", "listbox");
+            document.getElementById("portal").append(box);
+            const show = (rows, pick) => {
+              box.innerHTML = "";
+              for (const text of rows) {
+                const option = document.createElement("li");
+                option.setAttribute("role", "option");
+                option.textContent = text;
+                if (pick) option.addEventListener("mousedown", (press) => { press.preventDefault(); pick(text); });
+                box.append(option);
+              }
+            };
+            let search = 0;
+            input.addEventListener("input", () => {
+              const current = ++search;
+              show(["Loading..."]);
+              setTimeout(() => {
+                if (current !== search) return;
+                show(choices, (text) => {
+                  input.value = text;
+                  box.innerHTML = "";
+                  picked[id] = text;
+                  document.getElementById("picked").textContent = Object.keys(picked).sort()
+                    .map((key) => `${key}: ${picked[key]}`).join(", ");
+                });
+              }, 1000);
+            });
+            input.addEventListener("blur", () => { search++; box.innerHTML = ""; });
+          };
+          wire("fruit", ["Apple", "Banana"]);
+          wire("color", ["Red", "Blue"]);
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/pick", Route::Html(page("Pick", body)))]).await;
+    let live = Live::open(rig, &site.url("/pick")).await;
+    let select = |name: &'static str, value: &'static str| {
+        let live = &live;
+        async move {
+            live.call(
+                "control_action",
+                json!({"target":{"role":"combobox","accessibleName":name},
+                       "action":{"kind":"selectOne","value":value}}),
+            )
+            .await
+        }
+    };
+    let (fruit, color) =
+        futures_util::future::join(select("Fruit", "Apple"), select("Color", "Red")).await;
+    assert_eq!(fruit["status"], "completed", "{fruit}");
+    assert_eq!(color["status"], "completed", "{color}");
+    let page = live.snapshot(json!({})).await;
+    assert!(
+        page_text_contains(&page, "color: Red, fruit: Apple"),
+        "{page}"
+    );
+    live.close().await;
+}
+
+/// A choice the control cannot confirm reports the value the control shows.
+pub async fn an_unconfirmed_choice_reports_the_shown_value(rig: &Rig) {
+    let body = r#"<form><label for="code">Currency</label>
+        <div><span id="shown">USD</span>
+        <input id="code" role="combobox" aria-autocomplete="list" autocomplete="off"></div>
+        </form><div id="portal"></div>
+        <script>
+          const input = document.getElementById("code");
+          const portal = document.getElementById("portal");
+          input.addEventListener("input", () => {
+            portal.innerHTML = "";
+            const box = document.createElement("ul");
+            box.setAttribute("role", "listbox");
+            for (const [name, code] of [["United States Dollar (USD)", "USD"], ["Canadian Dollar (CAD)", "CAD"]]) {
+              const option = document.createElement("li");
+              option.setAttribute("role", "option");
+              option.textContent = name;
+              option.addEventListener("mousedown", (press) => {
+                press.preventDefault();
+                document.getElementById("shown").textContent = code;
+                input.value = "";
+                portal.innerHTML = "";
+              });
+              box.append(option);
+            }
+            portal.append(box);
+          });
+        </script>"#;
+    let site = FixtureSite::spawn(vec![("/code", Route::Html(page("Code", body)))]).await;
+    let live = Live::open(rig, &site.url("/code")).await;
+    let chosen = live
         .call(
             "control_action",
-            json!({"target":{"role":"combobox","accessibleName":"City"},
-                   "action":{"kind":"selectOne","value":"Miami, Florida"}}),
+            json!({"target":{"role":"combobox","accessibleName":"Currency"},
+                   "action":{"kind":"selectOne","value":"United States Dollar (USD)"}}),
         )
         .await;
-    assert_eq!(picked["status"], "completed", "{picked}");
-    let page = live.snapshot(json!({})).await;
-    assert!(page_text_contains(&page, "City: Miami, Florida"), "{page}");
+    assert_eq!(chosen["status"], "failed", "{chosen}");
+    assert_eq!(chosen["error"]["code"], "verificationFailed", "{chosen}");
+    let message = chosen["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(r#"shows "USD""#), "{chosen}");
     live.close().await;
 }
 

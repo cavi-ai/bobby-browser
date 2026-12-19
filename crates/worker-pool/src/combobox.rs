@@ -505,7 +505,8 @@ const COMBOBOX_CHOICE_STATE: &str = r#"
     const selected = listed.some(o => readsChoice(o) &&
         (o.getAttribute('aria-checked') === 'true' || (o.getAttribute('aria-selected') === 'true' &&
             o.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true')));
-    const shown = key(shownValue(el));
+    const shownText = shownValue(el);
+    const shown = key(shownText);
 "#;
 
 /// A text field must show evidence beyond the query typed before the press.
@@ -521,7 +522,8 @@ const COMBOBOX_SHOWS_SCRIPT: &str = r#"
         (words(shown).every(w => words(label).includes(w)) || compact(label).includes(compact(shown)))));
     // An unchanged display confirms a choice only when it names the full option.
     if (showsLabel && (!before || shown !== before.shown || shown === label)) return {chosen: true, value: shown};
-    if (before) return {chosen: false, value};
+    const display = norm(own) || shownText;
+    if (before) return {chosen: false, value: display};
 
     let node = el.parentElement;
     for (let hop = 0; node && hop < 3; hop++, node = node.parentElement) {
@@ -529,5 +531,5 @@ const COMBOBOX_SHOWS_SCRIPT: &str = r#"
         const text = key(node.innerText);
         if (text.length <= label.length + 200 && text.includes(label)) return {chosen: true, value: text};
     }
-    return {chosen: false, value};
+    return {chosen: false, value: display};
 "#;
