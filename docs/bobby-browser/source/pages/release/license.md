@@ -4,4 +4,4 @@ documentedVersion: {{PRODUCT_VERSION}}
 
 # MIT license
 
-bobby-browser is released under the MIT License. See [LICENSE](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/LICENSE) in the repository root.
+bobby-browser is released under the MIT License. See [LICENSE](https://github.com/cavi-ai/bobby-browser/blob/main/LICENSE) in the repository root.

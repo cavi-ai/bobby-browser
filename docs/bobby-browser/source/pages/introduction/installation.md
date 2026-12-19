@@ -13,7 +13,7 @@ Pick one.
 **Install script (Linux and macOS).** Installs `bobby`, `mcp-gateway` and `acp-gateway`.
 
 ```bash
-curl -fsSL https://git.cavi-ai.xyz/cavi-ai/bobby-browser/raw/branch/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cavi-ai/bobby-browser/main/scripts/install.sh | bash
 ```
 
 Set `BOBBY_VERSION` (for example `{{PRODUCT_VERSION}}`, no leading `v`) to pin a version and `INSTALL_DIR` to change the destination (default `~/.local/bin`). Rerun the script to upgrade. Files outside the managed binaries are kept.
@@ -21,7 +21,7 @@ Set `BOBBY_VERSION` (for example `{{PRODUCT_VERSION}}`, no leading `v`) to pin a
 **PowerShell (Windows x64).**
 
 ```powershell
-irm https://git.cavi-ai.xyz/cavi-ai/bobby-browser/raw/branch/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/cavi-ai/bobby-browser/main/scripts/install.ps1 | iex
 ```
 
 **Homebrew.**
@@ -36,7 +36,7 @@ brew install cavi-ai/tap/bobby-browser
 **Source.** Requires the Rust toolchain pinned in `rust-toolchain.toml`, plus Node 24 and pnpm for the Firefox companion.
 
 ```bash
-git clone https://git.cavi-ai.xyz/cavi-ai/bobby-browser.git
+git clone https://github.com/cavi-ai/bobby-browser.git
 cd bobby-browser
 pnpm install
 make install

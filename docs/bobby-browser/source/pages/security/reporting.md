@@ -4,7 +4,7 @@ documentedVersion: {{PRODUCT_VERSION}}
 
 # Reporting vulnerabilities
 
-Report security issues privately. Do not open public GitHub issues for vulnerabilities that could put operators or users at risk. The channel and response expectations are in [SECURITY.md](https://git.cavi-ai.xyz/cavi-ai/bobby-browser/src/branch/main/SECURITY.md).
+Report security issues privately. Do not open public GitHub issues for vulnerabilities that could put operators or users at risk. The channel and response expectations are in [SECURITY.md](https://github.com/cavi-ai/bobby-browser/blob/main/SECURITY.md).
 
 Include:
 
