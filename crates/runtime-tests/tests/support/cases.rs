@@ -9741,18 +9741,72 @@ pub async fn a_combobox_waits_through_its_loading_row(rig: &Rig) {
             }, 4500);
           });
         </script>"#;
-    let site = FixtureSite::spawn(vec![("/city", Route::Html(page("City", body)))]).await;
+    let site = FixtureSite::spawn(vec![
+        ("/city", Route::Html(page("City", body))),
+        ("/next", Route::Html(page("Next", "<h1>Next page</h1>"))),
+    ])
+    .await;
     let live = Live::open(rig, &site.url("/city")).await;
-    let picked = live
-        .call(
-            "control_action",
-            json!({"target":{"role":"combobox","accessibleName":"City"},
-                   "action":{"kind":"selectOne","value":"Miami, Florida"}}),
+    let pick = live.call(
+        "control_action",
+        json!({"target":{"role":"combobox","accessibleName":"City"},
+               "action":{"kind":"selectOne","value":"Miami, Florida"}}),
+    );
+    let interrupt = async {
+        let loading = live
+            .call(
+                "wait_for",
+                json!({"condition":{"kind":"element","state":"visible",
+                                   "target":{"role":"option","accessibleName":"Loading..."}},
+                       "timeoutMs":3000}),
+            )
+            .await;
+        assert_eq!(loading["status"], "completed", "{loading}");
+
+        let deadline = types::WireTimestamp::now() + jiff::SignedDuration::from_millis(500);
+        let expired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rig.tool(
+                "command_execute",
+                json!({"envelope":{
+                    "schemaVersion": types::CommandEnvelope::SCHEMA_VERSION,
+                    "commandId": types::CommandId::new(),
+                    "attemptId": types::AttemptId::new(),
+                    "workflowId": live.started["workflowId"],
+                    "sessionId": live.session_id,
+                    "pageId": live.page_id,
+                    "deadline": deadline,
+                    "command":{"kind":"primitive","input":{"kind":"click","input":{"selector":"#city","boundary":false}}}
+                }}),
+            ),
         )
-        .await;
+        .await
+        .expect("queued action must return before the combobox finishes loading");
+        assert_eq!(expired["error"]["code"], "deadlineExceeded", "{expired}");
+
+        live.call("navigate", json!({"url": site.url("/next")}))
+            .await
+    };
+    let (picked, navigated) = tokio::join!(pick, interrupt);
     assert_eq!(picked["status"], "completed", "{picked}");
-    let page = live.snapshot(json!({})).await;
-    assert!(page_text_contains(&page, "City: Miami, Florida"), "{page}");
+    assert_eq!(navigated["status"], "completed", "{navigated}");
+    assert_eq!(site.hits("/next"), 1);
+    live.close().await;
+}
+
+/// A dialog wait may begin before another command opens the dialog.
+pub async fn a_dialog_wait_allows_the_click_that_opens_it(rig: &Rig) {
+    let body = r#"<button onclick="alert('Ready')">Open alert</button>"#;
+    let site = FixtureSite::spawn(vec![("/dialog", Route::Html(page("Dialog", body)))]).await;
+    let live = Live::open(rig, &site.url("/dialog")).await;
+    let dialog = live.call("dialog", json!({"action":"accept","timeoutMs":2000}));
+    let click = async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        live.call("click", json!({"selector":"button"})).await
+    };
+    let (accepted, clicked) = tokio::join!(dialog, click);
+    assert_eq!(accepted["status"], "completed", "{accepted}");
+    assert_eq!(clicked["status"], "completed", "{clicked}");
     live.close().await;
 }
 
@@ -9827,8 +9881,8 @@ pub async fn concurrent_selections_on_one_page_land_their_own_options(rig: &Rig)
 
 /// A choice the control cannot confirm reports the value the control shows.
 pub async fn an_unconfirmed_choice_reports_the_shown_value(rig: &Rig) {
-    let body = r#"<form><label for="code">Country</label>
-        <div><span id="shown">+1</span>
+    let body = r#"<form><label for="code">Currency</label>
+        <div><span id="shown">USD</span>
         <input id="code" role="combobox" aria-autocomplete="list" autocomplete="off"></div>
         </form><div id="portal"></div>
         <script>
@@ -9838,7 +9892,7 @@ pub async fn an_unconfirmed_choice_reports_the_shown_value(rig: &Rig) {
             portal.innerHTML = "";
             const box = document.createElement("ul");
             box.setAttribute("role", "listbox");
-            for (const [name, code] of [["United States +1", "+1"], ["Canada +1", "+1"], ["France +33", "+33"]]) {
+            for (const [name, code] of [["United States Dollar (USD)", "USD"], ["Canadian Dollar (CAD)", "CAD"]]) {
               const option = document.createElement("li");
               option.setAttribute("role", "option");
               option.textContent = name;
@@ -9858,14 +9912,14 @@ pub async fn an_unconfirmed_choice_reports_the_shown_value(rig: &Rig) {
     let chosen = live
         .call(
             "control_action",
-            json!({"target":{"role":"combobox","accessibleName":"Country"},
-                   "action":{"kind":"selectOne","value":"United States +1"}}),
+            json!({"target":{"role":"combobox","accessibleName":"Currency"},
+                   "action":{"kind":"selectOne","value":"United States Dollar (USD)"}}),
         )
         .await;
     assert_eq!(chosen["status"], "failed", "{chosen}");
     assert_eq!(chosen["error"]["code"], "verificationFailed", "{chosen}");
     let message = chosen["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains(r#"shows "+1""#), "{chosen}");
+    assert!(message.contains(r#"shows "USD""#), "{chosen}");
     live.close().await;
 }
 

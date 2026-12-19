@@ -19,8 +19,8 @@ use page_runtime::{RecoveryCoordinator, RecoveryError};
 use session_manager::SessionManager;
 use sha2::Digest;
 use types::{
-    AttemptId, CommandClass, CommandEnvelope, CommandError, CommandId, CommandOutcome,
-    CreateSessionRequest, ErrorCode, ErrorLayer, Evidence, NavigateCommand, NavigationRequest,
+    AttemptId, CommandEnvelope, CommandError, CommandId, CommandOutcome, CreateSessionRequest,
+    ErrorCode, ErrorLayer, Evidence, IntentCommand, NavigateCommand, NavigationRequest,
     NavigationResult, OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision,
     RuntimeCommand, RuntimeError, RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint,
     WorkflowId,
@@ -185,8 +185,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// One non-replayable command at a time per page: concurrent actions on one
-/// page share its focus and open popups and can land on each other's controls.
+/// Actions share a page's document, layout and focus, so run them one at a time.
 #[derive(Clone, Default)]
 struct PageActionLocks(
     Arc<
@@ -197,7 +196,39 @@ struct PageActionLocks(
 );
 
 impl PageActionLocks {
-    async fn acquire(&self, page_id: &types::PageId) -> tokio::sync::OwnedMutexGuard<()> {
+    fn required(command: &RuntimeCommand) -> bool {
+        // A dialog handler may wait for an action on this page to open it.
+        !matches!(
+            command,
+            RuntimeCommand::Primitive(
+                PrimitiveCommand::HandleDialog(_)
+                    | PrimitiveCommand::Inspect(_)
+                    | PrimitiveCommand::OpenPage(_)
+                    | PrimitiveCommand::ListPages(_)
+                    | PrimitiveCommand::WaitFor(_)
+                    | PrimitiveCommand::NetworkLog(_)
+                    | PrimitiveCommand::AccessibilitySnapshot(_)
+                    | PrimitiveCommand::ExtractStructured(_)
+                    | PrimitiveCommand::GetCookies(_)
+                    | PrimitiveCommand::PrintToPdf(_)
+                    | PrimitiveCommand::CaptureScreenshot(_)
+            ) | RuntimeCommand::Intent(
+                IntentCommand::Locate(_)
+                    | IntentCommand::WaitForState(_)
+                    | IntentCommand::Extract(_)
+                    | IntentCommand::DetectChallenge(_)
+            )
+        )
+    }
+
+    async fn acquire(
+        &self,
+        page_id: &types::PageId,
+        deadline: types::WireTimestamp,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let remaining =
+            std::time::Duration::try_from(deadline.duration_since(types::WireTimestamp::now()))
+                .ok()?;
         let lock = {
             let mut locks = self
                 .0
@@ -213,7 +244,9 @@ impl PageActionLocks {
                 }
             }
         };
-        lock.lock_owned().await
+        tokio::time::timeout(remaining, lock.lock_owned())
+            .await
+            .ok()
     }
 }
 
@@ -1027,8 +1060,21 @@ impl RuntimeService {
         };
         let _in_flight = InFlightGuard::acquire(Arc::clone(&self.in_flight));
         let _page_action = match envelope.page_id.as_ref() {
-            Some(page_id) if envelope.command.class() != CommandClass::Replayable => {
-                Some(self.page_actions.acquire(page_id).await)
+            Some(page_id) if PageActionLocks::required(&envelope.command) => {
+                let Some(guard) = self.page_actions.acquire(page_id, envelope.deadline).await
+                else {
+                    return CommandOutcome::Failed {
+                        command_id: envelope.command_id,
+                        error: CommandError {
+                            code: ErrorCode::DeadlineExceeded,
+                            message: "command deadline has elapsed".into(),
+                            layer: ErrorLayer::Workflow,
+                            retryable: false,
+                        },
+                        evidence: Vec::new(),
+                    };
+                };
+                Some(guard)
             }
             _ => None,
         };
