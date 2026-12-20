@@ -42,6 +42,7 @@ auth-broker.workspace = true
 context-store.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 broker.workspace = true
 config.workspace = true

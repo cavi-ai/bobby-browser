@@ -27,7 +27,7 @@ const client = new BrowserRuntimeClient({
 const info = await client.runtimeInfo();
 ```
 
-`baseUrl` is the server origin. A trailing `/v1` is accepted. Get the token with `bobby token`.
+`baseUrl` is the runtime URL, including any path prefix. A trailing `/v1` and trailing slashes are optional. Get the token with `bobby token`.
 
 The client sends the authorization, interface version, correlation ID and deadline headers on every request. Per-call options:
 
@@ -43,9 +43,10 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with the 
 
 | Method | Route |
 |---|---|
-| `runtimeInfo()`, `runtimeInfoForEngine(engine)` | `GET /v1/runtime`, optionally scoped to an engine |
+| `runtimeInfo()`, `runtimeInfoForEngine(engine)` | `GET /v1/runtime`, optionally scoped to an engine, with `lostSessions` requested |
 | `createSession(input, options?)` | `POST /v1/sessions` |
 | `listSessions()` | `GET /v1/sessions` |
+| `sessionCapabilities(sessionId)` | `GET /v1/sessions/{session}/capabilities` |
 | `deleteSession(sessionId)` | `DELETE /v1/sessions/{id}` |
 | `openPage(input, options?)` | `POST /v1/pages` |
 | `formSnapshot(sessionId, pageId, {maxControls}?)` | `GET /v1/sessions/{session}/pages/{page}/forms` |
