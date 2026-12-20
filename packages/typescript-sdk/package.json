@@ -6,8 +6,7 @@
   "author": "Sasan Sotoodehfar",
   "homepage": "https://cavi-ai.xyz/docs/bobby-browser",
   "bugs": {
-    "url": "https://cavi-ai.xyz/about/",
-    "email": "zigzagzig@agentmail.to"
+    "url": "https://github.com/cavi-ai/bobby-browser/issues"
   },
   "keywords": [
     "browser-automation",

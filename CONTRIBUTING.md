@@ -62,6 +62,13 @@ Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 By contributing, you agree that your contributions are licensed under the MIT
 License in [LICENSE](LICENSE).
 
+## Binary releases
+
+The binary workflow runs on a version tag and builds the same commit that
+passed the tag's CI. To attach an approved Firefox companion after a release,
+dispatch **Release binaries** on that same tag using
+`gh workflow run release-binaries.yml --ref vX.Y.Z`.
+
 ## Homebrew releases
 
 The binary release workflow calls `publish-homebrew.yml` after publishing the

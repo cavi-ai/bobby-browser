@@ -85,13 +85,19 @@ test("release archives certify clean installs and upgrades on every release plat
 
   assert.doesNotMatch(releaseWorkflow, /pull_request:/);
   assert.match(releaseWorkflow, /push:\s+tags:\s+- "v\*"/);
-  assert.match(releaseWorkflow, /tag:\s+description:[^\n]+\s+required: true/);
+  assert.match(releaseWorkflow, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(releaseWorkflow, /inputs\.tag/);
   assert.match(releaseWorkflow, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.match(releaseWorkflow, /git rev-parse --verify "refs\/tags\/\$\{TAG\}\^\{commit\}"/);
-  assert.match(releaseWorkflow, /git merge-base --is-ancestor "\$sha" HEAD[\s\S]*test "\$sha" = "\$\(git rev-parse --verify "\$\{GITHUB_SHA\}\^\{commit\}"\)"[\s\S]*git checkout --detach "\$sha"/);
+  assert.match(releaseWorkflow, /test "\$GITHUB_REF_TYPE" = tag/);
+  assert.match(releaseWorkflow, /git merge-base --is-ancestor "\$sha" HEAD\s+test "\$sha" = "\$\(git rev-parse --verify "\$\{GITHUB_SHA\}\^\{commit\}"\)"\s+git checkout --detach "\$GITHUB_SHA"/);
   assert.match(releaseWorkflow, /^cache-mode: none$/m);
   assert.doesNotMatch(releaseWorkflow, /^\s+cache: /m);
-  assert.equal(releaseWorkflow.match(/ref: \$\{\{ needs\.preflight\.outputs\.sha \}\}/g)?.length, 4);
+  assert.equal(releaseWorkflow.match(/ref: \$\{\{ github\.sha \}\}/g)?.length, 4);
+  assert.match(releaseWorkflow, /cargo build --release --locked/);
+  assert.match(releaseWorkflow, /cp LICENSE "\$STAGE\/LICENSE"/);
+  assert.match(releaseWorkflow, /cmp LICENSE "\$\{STAGE_DIR\}\/LICENSE"/);
+  assert.match(releaseWorkflow, /git archive HEAD -- scripts\/vision-mlx \| tar -xf - -C "\$STAGE"/);
   assert.match(releaseWorkflow, /certify-release-install\.py/);
   assert.match(releaseWorkflow, /--asset-os "\$\{\{ matrix\.asset_os \}\}"/);
   assert.match(releaseWorkflow, /python -m zipfile -c/);

@@ -21,11 +21,17 @@
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
 - Chromium exposes a listed extension's approval window to an opted-in session when the session owns its opener tab or the one open tab on the site the window names. Field values stay private.
 
+### Changed
+
+- `inspect` reads the live page in the browser instead of refetching its URL over HTTP, so pages that render after load report their current content; `[http].max_body_bytes` and the `browserFallback` execution path are removed.
+
 ### Fixed
 
-- Commands that act on a page run one at a time per page, so concurrent `selectOne` calls no longer read or press another control's options; reads and waits still run concurrently.
-- A `selectOne` that cannot confirm its choice reports the value the combobox shows beside its empty text input.
-- `inspect` reads the live page in the browser instead of refetching its URL over HTTP, so pages that render after load report their current content; `[http].max_body_bytes` and the `browserFallback` execution path are removed.
+- Same-page browser actions, including navigation and emulation, run one at a time. Queued commands honor their deadlines. Reads, waits, and dialog handlers can run while an action is in progress.
+- A `selectOne` that cannot confirm its choice reports the value the combobox shows beside its empty text input, including its original casing.
+- The TypeScript SDK trims trailing slashes from the base URL in linear time.
+- Firefox diagnostics verify the complete WebSocket handshake before reporting an enrolled BiDi endpoint as live.
+- The Rust SDK package and platform binary archives include the MIT license text.
 - Chromium explains every hidden window of a listed extension in `page_list` and in `click_and_wait_for_popup` failures, including a request shown in a window that was already open, and `click_and_wait_for_popup` keeps its full timeout through MCP.
 - Rich-text `setText` verifies whitespace-equivalent paragraph text while preserving the value read from the editor.
 - Form and extraction intents use the same duplicate-field-name error message.
@@ -43,7 +49,6 @@
 - Chromium `selectOne` on a framed button listbox commits the named option, not the highlighted one, and no longer reports a choice the control does not show beside hidden option text.
 - Chromium `selectOne` can pick a result from a search field’s open popup and verifies that the choice was committed.
 - Chromium `upload_files` resolves an unlabeled file input's accessibility snapshot target, named after the browser's own button text.
-- `passwordManagerFill` reports `passwordManagerSubmitted` when the password manager submits and the page moves on while the password field stays: a new URL, other form fields, or a newly opened dialog, which the result lists as a candidate.
 - `passwordManagerFill` reports `passwordManagerSubmitted` when the password manager submits and the page moves on while the password field stays or can no longer be read: a new URL, other form fields, or a newly opened dialog, which the result lists as a candidate.
 - A `passwordManagerFill` intent whose manager prompt cannot be pressed completes when the field already holds the manager's value.
 - On Chromium, `setText` and non-humanized `type_text` press Escape on a frame from another origin that takes focus from the field, then focus the field again and type.
@@ -74,6 +79,12 @@
 - A session's `fingerprint`, `humanize` and `extensionWindows` policy applies before its first page opens, so a session that did not opt in never gets the spoofed persona.
 - Chromium no longer enables the CDP `Runtime` domain on pages, which pages could detect through console argument serialization; execution contexts resolve on demand.
 - Chromium keeps IPC flooding protection and popup blocking on, and `evaluate_javascript` runs as a user gesture so its `window.open` still opens a popup.
+
+### Security
+
+- The vision proxy and MCP HTTP endpoint authenticate requests before decoding their bodies. The vision proxy accepts only its supported request objects.
+- CLI diagnostics omit session and page IDs, and intent debug output summarizes outcomes without exposing page evidence.
+- Binary builds use the triggering release tag's verified commit and the locked Rust dependency set. They bundle vision scripts from the tagged tree and run with caches disabled.
 
 ## 0.28.0 - 2026-11-23
 

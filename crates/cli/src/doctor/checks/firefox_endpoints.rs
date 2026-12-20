@@ -7,8 +7,7 @@ use crate::doctor::{
 };
 
 use anyhow::Context;
-use std::io::Read;
-use std::io::Write;
+use tokio_tungstenite::tungstenite;
 pub(super) fn firefox_endpoints(
     context: &mut DoctorContext,
     report: &mut DoctorReport,
@@ -200,10 +199,10 @@ pub(in crate::doctor) fn probe_firefox_bidi(
     endpoint: &str,
 ) -> std::result::Result<(), BidiProbeFailure> {
     use BidiProbeFailure::{NotBidi, Unreachable};
-    let probe = || -> Result<std::net::TcpStream> {
+    let probe = || -> Result<(Url, std::net::TcpStream)> {
         let url = Url::parse(endpoint).context("invalid WebDriver BiDi URL")?;
         if url.scheme() != "ws" {
-            anyhow::bail!("doctor currently probes loopback ws:// BiDi endpoints only");
+            anyhow::bail!("doctor currently probes ws:// BiDi endpoints only");
         }
         let port = url
             .port_or_known_default()
@@ -213,41 +212,17 @@ pub(in crate::doctor) fn probe_firefox_bidi(
             .into_iter()
             .next()
             .context("BiDi host resolved to no addresses")?;
-        Ok(std::net::TcpStream::connect_timeout(
-            &address,
-            Duration::from_millis(500),
-        )?)
+        let stream = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+        Ok((url, stream))
     };
-    let mut stream = probe().map_err(Unreachable)?;
-    let mut handshake = || -> Result<String> {
-        let url = Url::parse(endpoint)?;
-        let host = url.host_str().context("BiDi URL has no host")?.to_owned();
-        let port = url
-            .port_or_known_default()
-            .context("BiDi URL has no port")?;
+    let (url, stream) = probe().map_err(Unreachable)?;
+    let handshake = || -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(1)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let path = if url.path().is_empty() {
-            "/".to_owned()
-        } else {
-            url.path().to_owned()
-        };
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )?;
-        let mut response = [0_u8; 4096];
-        let read = stream.read(&mut response)?;
-        let head = String::from_utf8_lossy(&response[..read]);
-        Ok(head.lines().next().unwrap_or("empty response").to_owned())
+        tungstenite::client(url.as_str(), stream).map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(())
     };
-    let status = handshake().map_err(NotBidi)?;
-    if !status.contains(" 101 ") {
-        return Err(NotBidi(anyhow::anyhow!(
-            "WebSocket handshake returned {status}"
-        )));
-    }
-    Ok(())
+    handshake().map_err(NotBidi)
 }
 
 pub(in crate::doctor) enum BidiProbeFailure {
@@ -270,8 +245,7 @@ mod bidi_probe_tests {
     use super::*;
     use std::io::{Read, Write};
 
-    #[test]
-    fn firefox_bidi_probe_rejects_an_http_service_on_the_port() {
+    fn probe_reply(reply: &'static [u8]) -> std::result::Result<(), BidiProbeFailure> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -283,18 +257,31 @@ mod bidi_probe_tests {
                 assert_ne!(read, 0, "probe closed before completing the handshake");
                 request.extend_from_slice(&chunk[..read]);
             }
-            stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
+            stream.write_all(reply).unwrap();
         });
 
-        let error = probe_firefox_bidi(&format!("ws://{address}/session")).unwrap_err();
+        let result = probe_firefox_bidi(&format!("ws://{address}/session"));
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn firefox_bidi_probe_rejects_an_http_service_on_the_port() {
+        let error =
+            probe_reply(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").unwrap_err();
         assert!(
             matches!(error, BidiProbeFailure::NotBidi(_)),
             "a live socket answering HTTP is not an unreachable endpoint: {error}"
         );
         assert!(error.to_string().contains("404"), "{error}");
-        server.join().unwrap();
+    }
+
+    #[test]
+    fn firefox_bidi_probe_rejects_an_incomplete_upgrade() {
+        let result = probe_reply(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(matches!(result, Err(BidiProbeFailure::NotBidi(_))));
     }
 
     /// A refused connection is nobody listening, which is the opposite of the
@@ -321,7 +308,6 @@ mod enrolled_firefox_tests {
     use super::*;
     use crate::doctor::DoctorColorMode;
     use config::{AppConfig, BrowserSelectionConfig, FirefoxCompanionConfig};
-    use std::io::{Read, Write};
     use std::path::Path;
     use std::time::SystemTime;
 
@@ -331,18 +317,8 @@ mod enrolled_firefox_tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut chunk = [0_u8; 256];
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => request.extend_from_slice(&chunk[..read]),
-                    }
-                }
-                let _ = stream.write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                );
+                let Ok(stream) = stream else { continue };
+                let _ = tungstenite::accept(stream);
             }
         });
         port

@@ -15,7 +15,7 @@ keywords = ["browser-automation", "cdp", "mcp", "playwright", "puppeteer", "bobb
 
 [project.urls]
 Homepage = "https://cavi-ai.xyz/docs/bobby-browser"
-Issues = "https://cavi-ai.xyz/about/"
+Issues = "https://github.com/cavi-ai/bobby-browser/issues"
 
 [tool.setuptools.packages.find]
 include = ["bobby_browser*"]

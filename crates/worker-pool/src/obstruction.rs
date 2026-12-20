@@ -87,7 +87,7 @@ mod tests {
         );
         let secret = crate::CoveringElement {
             role: None,
-            name: Some("token=AbCdEfGh12345678".into()),
+            name: Some("Pairing code: 000000".into()),
             descriptor: Some("div.banner".into()),
         };
         assert_eq!(

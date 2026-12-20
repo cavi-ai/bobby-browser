@@ -6,7 +6,7 @@ documentedVersion: {{PRODUCT_VERSION}}
 
 `bobby serve` exposes a JSON API under `/v1`. Use it from any language, or through the [TypeScript](typescript-sdk.md), [Python](python-sdk.md) and [Rust](../rust/index.md) SDKs. The machine-readable catalog is the [OpenAPI 3.1 spec](../openapi/v1.yaml). Interface version: `{{INTERFACE_VERSION}}`.
 
-`GET /healthz` needs no authentication and returns `{"ok": true}`. Every `/v1` route except `/v1/mcp` needs a bearer token and the headers in [Authentication](../guides/auth.md). Bodies use camelCase JSON unless noted.
+`GET /healthz` is public and returns `{"ok": true}`. All `/v1` routes require a bearer token. [MCP over HTTP](mcp-http.md) uses MCP headers. Other clients send the interface version, correlation ID and deadline headers in [Authentication](../guides/auth.md). Bodies use camelCase JSON unless noted.
 
 ## Routes
 
@@ -14,6 +14,7 @@ documentedVersion: {{PRODUCT_VERSION}}
 |---|---|---|---|
 | GET | `/v1/runtime` | Runtime info | `session:read` |
 | GET | `/v1/sessions` | List sessions | `session:read` |
+| GET | `/v1/sessions/{session}/capabilities` | Capabilities of an owned session | `session:read` |
 | POST | `/v1/sessions` | Create a session | `session:write` |
 | DELETE | `/v1/sessions/{session}` | Delete a session (204) | `session:write` |
 | POST | `/v1/pages` | Open a page | `page:write` |
@@ -37,7 +38,7 @@ documentedVersion: {{PRODUCT_VERSION}}
 
 ## Request details
 
-**Runtime info.** Add `?engine=chromium`, `?engine=firefox` or `?engine=webKit` to `GET /v1/runtime` to scope the browser capability report. The response includes the selected `engineScope`.
+**Runtime info.** Add `?engine=chromium`, `?engine=firefox` or `?engine=webKit` to `GET /v1/runtime` to scope the browser capability report. The response includes the selected `engineScope`. Send `x-bobby-include-lost-sessions: true` to include the caller's sessions and page IDs from the previous runtime in `lostSessions`. The SDK runtime-info methods send this header automatically.
 
 **Create a session.** `POST /v1/sessions` takes `{profile, proxy, executionPolicy?, zigzagzig?}`. All `executionPolicy` flags default to off:
 
@@ -50,6 +51,8 @@ documentedVersion: {{PRODUCT_VERSION}}
 **Open a page.** `POST /v1/pages` takes `{session_id}`. This body is snake_case; session and page state also use `id`, `session_id` and `page_ids`.
 
 **Submit a command.** `POST /v1/commands` takes an envelope with `schemaVersion: 2`, `commandId`, `workflowId`, `attemptId`, `sessionId`, `pageId`, `deadline`, and `command`. `command` is `{kind: "primitive" | "intent", input: {...}}`. Intents also need `intent:execute`. Examples are in [First session from code](../introduction/first-session.md) and [Intent commands](../guides/intents.md).
+
+Same-page actions, including navigation and emulation, run one at a time. The deadline includes time spent in the action queue. Reads, waits, and dialog handlers can run while an action is in progress.
 
 **Context reads.** `ask` and `neighbors` take query parameters `sessionId`, `pageId` and `description` (non-empty, up to 256 bytes). A hit returns `answer` or `neighbors` with `hit: true`. A miss returns `null`, `hit: false`, `reason: "notRemembered"` and `nextStep: "a11y_snapshot"`. Both set `pageDerived: true`. `context/site/{key}` returns `site` (or `null`) and `pageDerived: true`; percent-encode the key as one path segment.
 
