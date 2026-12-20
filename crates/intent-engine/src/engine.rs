@@ -61,7 +61,7 @@ pub struct VisionContext {
     pub context_store: Option<Arc<context_store::ContextStore>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum IntentOutcome {
     Completed {
         evidence: Vec<Evidence>,
@@ -70,6 +70,23 @@ pub enum IntentOutcome {
         error: CommandError,
         evidence: Vec<Evidence>,
     },
+}
+
+impl std::fmt::Debug for IntentOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Evidence and error messages can contain text from the page.
+        match self {
+            Self::Completed { evidence } => formatter
+                .debug_struct("Completed")
+                .field("evidence_count", &evidence.len())
+                .finish(),
+            Self::Failed { error, evidence } => formatter
+                .debug_struct("Failed")
+                .field("code", &error.code)
+                .field("evidence_count", &evidence.len())
+                .finish(),
+        }
+    }
 }
 
 #[async_trait]
@@ -1487,7 +1504,7 @@ async fn execute_fill(
     };
 
     if matches!(value, ControlAction::PasswordManagerFill) {
-        return fill_with_password_manager(
+        return complete_managed_sign_in(
             page_id,
             browser,
             vision,
@@ -1589,7 +1606,7 @@ struct PasswordManagerFill<'a> {
 /// A filled field that stays is still a submit when the page then moves on:
 /// a new URL, other form fields, or a dialog that was not open before. A
 /// prompt that cannot be pressed fails only when the field is also empty.
-async fn fill_with_password_manager(
+async fn complete_managed_sign_in(
     page_id: &PageId,
     browser: &dyn IntentBrowser,
     vision: &VisionContext,

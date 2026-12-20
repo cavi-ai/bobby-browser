@@ -187,7 +187,7 @@ async fn acp_walkthrough_matches_mcp_for_context_and_recovery() {
         .send("session/new", json!({"cwd":"/tmp","mcpServers":[]}))
         .await;
     let session_id = session["sessionId"].as_str().unwrap().to_owned();
-    println!("editor -> session/new ; bobby <- sessionId {session_id}");
+    println!("editor -> session/new ; bobby <- session created");
 
     let workflow_id = uuid::Uuid::new_v4().to_string();
     let filled = editor

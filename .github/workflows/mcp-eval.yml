@@ -5,6 +5,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: mcp-eval-${{ github.ref }}
   cancel-in-progress: true

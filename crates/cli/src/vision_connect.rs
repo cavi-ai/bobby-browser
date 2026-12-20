@@ -503,9 +503,10 @@ fn normalize_api_key_env(value: Option<&str>) -> Option<String> {
 fn print_env_hints(resolved: &ResolvedProfile) -> Result<()> {
     eprintln!("Set the loopback bearer before `bobby serve --vision`:");
     eprintln!("  export {VISION_TOKEN_ENV}=…");
-    if let Some(api_key_env) = &resolved.profile.api_key_env {
-        eprintln!("Set the upstream API key env var:");
-        eprintln!("  export {api_key_env}=…");
+    if resolved.profile.api_key_env.is_some() {
+        eprintln!(
+            "Set the upstream API key in the environment variable configured by api_key_env."
+        );
     }
     Ok(())
 }
