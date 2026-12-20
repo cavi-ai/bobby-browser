@@ -269,7 +269,7 @@ fn shared_url_security_fixtures_match_the_rust_extension_boundary() {
             "benign URL was rejected: {url}"
         );
     }
-    for url in fixtures.secret {
+    for (index, url) in fixtures.secret.into_iter().enumerate() {
         let event = json!({
             "kind": "actionCompleted",
             "output": {
@@ -280,7 +280,7 @@ fn shared_url_security_fixtures_match_the_rust_extension_boundary() {
         });
         assert!(
             validate_extension_message(event).is_err(),
-            "secret URL was accepted: {url}"
+            "secret URL fixture {index} was accepted"
         );
     }
 }
@@ -306,10 +306,10 @@ fn shared_free_text_fixtures_match_the_rust_extension_boundary() {
             "benign text was rejected: {text}"
         );
     }
-    for text in fixtures.text_secret {
+    for (index, text) in fixtures.text_secret.into_iter().enumerate() {
         assert!(
             validate_extension_message(event(&text)).is_err(),
-            "secret text was accepted: {text}"
+            "secret text fixture {index} was accepted"
         );
     }
 }

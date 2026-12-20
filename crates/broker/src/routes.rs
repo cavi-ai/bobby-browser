@@ -849,7 +849,7 @@ async fn submit_job(
             ))
         }
     };
-    let input: SubmitJobRequest = serde_json::from_slice(&raw).map_err(|_| {
+    let Json(input) = Json::<SubmitJobRequest>::from_bytes(&raw).map_err(|_| {
         ProtocolError::invalid_with(
             InterfaceErrorCode::InvalidRequest,
             request.context.correlation_id.clone(),

@@ -80,7 +80,6 @@ pub fn detect(options: VisionDetectOptions) -> Result<()> {
                 },
             )?;
             let page_id = parse_page_id(page["id"].as_str().context("page response has no id")?)?;
-            println!("session {} page {}", session_id.0, page_id.0);
             (session_id, page_id)
         }
         _ => bail!("--session and --page must be given together"),
@@ -236,7 +235,6 @@ fn open_session_and_page(options: &VisionSolveOptions) -> Result<(SessionId, Pag
         },
     )?;
     let page_id = parse_page_id(page["id"].as_str().context("page response has no id")?)?;
-    println!("session {} page {}", session_id.0, page_id.0);
     Ok((session_id, page_id))
 }
 

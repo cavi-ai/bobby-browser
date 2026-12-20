@@ -18,6 +18,8 @@ concurrency:
 permissions:
   contents: read
 
+cache-mode: none
+
 jobs:
   preflight:
     runs-on: ubuntu-latest
@@ -30,7 +32,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Require successful CI on the exact tag
         id: gate
         env:
@@ -38,6 +42,13 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          sha="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          git merge-base --is-ancestor "$sha" HEAD
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$sha" = "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          fi
+          git checkout --detach "$sha"
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           test "$TAG" = "v$VERSION"
           python3 scripts/release-gate.py "$TAG" --output-sha
@@ -58,7 +69,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
-          cache: pnpm
       - name: Build Firefox companion bundle
         run: |
           pnpm install --frozen-lockfile
@@ -159,7 +169,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
-          cache: pnpm
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

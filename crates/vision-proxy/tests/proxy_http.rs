@@ -405,7 +405,7 @@ async fn body_with_both_shapes_returns_400() {
     let (status, _) = post(
         &mut app,
         Some("test-token"),
-        r#"{"screenshotPng":"abc","schema":{"type":"object"},"content":"text"}"#,
+        r#"{"purpose":"title","intentKind":"locate","stuck":"targetNotFound","schema":{"type":"object"},"content":"text"}"#,
     )
     .await;
 
@@ -427,9 +427,10 @@ async fn empty_body_returns_400() {
     ));
     let mut app = test_app(upstream.clone());
 
-    let (status, _) = post(&mut app, Some("test-token"), "{}").await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for body in ["{}", r#"[{"type":"object"},"text",null]"#] {
+        let (status, _) = post(&mut app, Some("test-token"), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     assert_eq!(upstream.propose_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -687,12 +688,7 @@ async fn wrong_bearer_returns_bounded_auth_diagnostic() {
     ));
     let mut app = test_app(upstream);
 
-    let (status, body) = post(
-        &mut app,
-        Some("wrong"),
-        r#"{"purpose":"p","intentKind":"k","stuck":"s","screenshotPng":"abc"}"#,
-    )
-    .await;
+    let (status, body) = post(&mut app, Some("wrong"), "{").await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let parsed: Value = serde_json::from_str(&body).unwrap();

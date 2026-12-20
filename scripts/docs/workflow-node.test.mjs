@@ -86,11 +86,11 @@ test("release archives certify clean installs and upgrades on every release plat
   assert.doesNotMatch(releaseWorkflow, /pull_request:/);
   assert.match(releaseWorkflow, /push:\s+tags:\s+- "v\*"/);
   assert.match(releaseWorkflow, /tag:\s+description:[^\n]+\s+required: true/);
-  assert.equal(
-    releaseWorkflow.match(/ref: \$\{\{ github\.event_name == 'push' && github\.sha \|\| format\('refs\/tags\/\{0\}', inputs\.tag\) \}\}/g)?.length,
-    1,
-    "preflight pins push SHA and resolves the selected manual tag",
-  );
+  assert.match(releaseWorkflow, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(releaseWorkflow, /git rev-parse --verify "refs\/tags\/\$\{TAG\}\^\{commit\}"/);
+  assert.match(releaseWorkflow, /git merge-base --is-ancestor "\$sha" HEAD[\s\S]*test "\$sha" = "\$\(git rev-parse --verify "\$\{GITHUB_SHA\}\^\{commit\}"\)"[\s\S]*git checkout --detach "\$sha"/);
+  assert.match(releaseWorkflow, /^cache-mode: none$/m);
+  assert.doesNotMatch(releaseWorkflow, /^\s+cache: /m);
   assert.equal(releaseWorkflow.match(/ref: \$\{\{ needs\.preflight\.outputs\.sha \}\}/g)?.length, 4);
   assert.match(releaseWorkflow, /certify-release-install\.py/);
   assert.match(releaseWorkflow, /--asset-os "\$\{\{ matrix\.asset_os \}\}"/);

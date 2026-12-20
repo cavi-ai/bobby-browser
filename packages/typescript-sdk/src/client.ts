@@ -93,7 +93,10 @@ export class BrowserRuntimeClient {
   constructor(options: BrowserRuntimeClientOptions) {
     if (!options.baseUrl || !options.bearerToken) throw new Error("baseUrl and bearerToken are required");
     this.#redact = (value) => value.split(options.bearerToken).join("");
-    this.#baseUrl = options.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+    let end = options.baseUrl.length;
+    while (end > 0 && options.baseUrl[end - 1] === "/") end -= 1;
+    this.#baseUrl = options.baseUrl.slice(0, end);
+    if (this.#baseUrl.endsWith("/v1")) this.#baseUrl = this.#baseUrl.slice(0, -3);
     this.#bearerToken = options.bearerToken;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
