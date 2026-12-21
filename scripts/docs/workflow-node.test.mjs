@@ -18,6 +18,15 @@ test("Homebrew publication follows binary assets and supports safe rehearsal", a
   assert.match(workflow, /homebrew_release\.py publish/);
 });
 
+test("the npm package names the repository its provenance is verified against", async () => {
+  const manifest = JSON.parse(await readFile(new URL("packages/typescript-sdk/package.json", root), "utf8"));
+  assert.deepEqual(manifest.repository, {
+    type: "git",
+    url: "git+https://github.com/cavi-ai/bobby-browser.git",
+    directory: "packages/typescript-sdk",
+  });
+});
+
 test("runs Node workflows on the pinned Node 24 LTS release", async () => {
   const workflows = await Promise.all([
     "ci.yml",

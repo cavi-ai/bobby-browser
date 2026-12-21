@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.1
+
+- Package metadata links to the GitHub repository. Version 0.29.0 was not published to npm.
+
 ## 0.29.0
 
 - `runtimeInfo()` and `runtimeInfoForEngine()` request `lostSessions` so callers can discover the sessions and pages from the previous runtime.
