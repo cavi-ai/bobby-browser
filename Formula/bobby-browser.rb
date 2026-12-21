@@ -20,28 +20,28 @@
 class BobbyBrowser < Formula
   desc "Bobby Browser automation runtime (bobby + MCP/ACP gateways)"
   homepage "https://github.com/cavi-ai/bobby-browser"
-  version "0.28.0"
+  version "0.29.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/cavi-ai/bobby-browser/releases/download/v#{version}/bobby-browser-#{version}-macos-arm64.tar.gz"
-      sha256 "fc5261383f3f6d62f5ba4ed2f3df2d9bb156f5dec219ee530f79546583555a43"
+      sha256 "f127d08f9c1c9e6ddd0b9cdea2fa6a4b42eecf7fcaf26f1fdeeffcc07d60f852"
     end
     on_intel do
       url "https://github.com/cavi-ai/bobby-browser/releases/download/v#{version}/bobby-browser-#{version}-macos-x64.tar.gz"
-      sha256 "1e412bc436219668ec7fbb7e128aeed42f88f0477ee36121dfbedcd9a3436a38"
+      sha256 "be96ff2ce0b7340b02eb1163f432599698a743325eadfc29f5b643ebda617ddd"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/cavi-ai/bobby-browser/releases/download/v#{version}/bobby-browser-#{version}-linux-arm64.tar.gz"
-      sha256 "c3f614a5bef86d88edb2a2edb57d68afd6de9e302e17a2e68a4ff876e244f0c7"
+      sha256 "27a67f419f04c3ffba3b2d5223bd851a8e23f7e5d03d60fc7d5dbeffb1f70331"
     end
     on_intel do
       url "https://github.com/cavi-ai/bobby-browser/releases/download/v#{version}/bobby-browser-#{version}-linux-x64.tar.gz"
-      sha256 "86432435df7fd59ef754360ef19456a0f6f23edd7d6bdb2fc140e2ef92ea9a19"
+      sha256 "818f40279d280de389dc3645e0a1579c8ca7f9162d074525fab1b3981901ef36"
     end
   end
 
