@@ -7,28 +7,45 @@ import re
 import subprocess
 import sys
 
-REQUIRED_JOBS = {'rust · fmt · clippy', 'rust · test', 'node · typescript · docs'}
+RUST_TEST_JOB = 'rust · test'
+REQUIRED_JOBS = {'rust · fmt · clippy', RUST_TEST_JOB, 'node · typescript · docs'}
 
 
-def api(path):
-    return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+def api(path, *, collection=None):
+    command = ['gh', 'api', path]
+    if collection is not None:
+        command.extend(['--paginate', '--slurp'])
+    data = json.loads(subprocess.check_output(command, text=True))
+    if collection is not None:
+        return [item for page in data for item in page[collection]]
+    return data
 
 
 def pr_checks_passed(repo, sha, get=api):
-    # The tagged commit must be one merged PR whose head has the same tree, so the PR's CI tested exactly it.
     prs = [p for p in get(f'repos/{repo}/commits/{sha}/pulls') if p.get('merged_at') and p.get('merge_commit_sha') == sha]
     if len(prs) != 1:
         return False
-    head = prs[0]['head']['sha']
-    tree = lambda commit: get(f'repos/{repo}/git/commits/{commit}')['tree']['sha']
-    if tree(sha) != tree(head):
+    pr = prs[0]
+    actions = f'repos/{repo}/actions'
+    head = pr['head']['sha']
+    runs = get(f'{actions}/workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=100',
+               collection='workflow_runs')
+    # The run name carries the PR number even when GitHub omits pull_requests for a fork.
+    run = max((r for r in runs if r['event'] == 'pull_request'
+               and r['head_sha'] == head and r['display_title'] == f"CI for PR #{pr['number']}"),
+              key=lambda r: r['id'], default=None)
+    if run is None or run['conclusion'] != 'success':
         return False
-    runs = get(f'repos/{repo}/commits/{head}/check-runs?per_page=100')['check_runs']
-    # The latest Actions run of each required job decides.
-    latest = {}
-    for run in sorted((r for r in runs if r['app']['slug'] == 'github-actions'), key=lambda r: r['id']):
-        latest[run['name']] = run
-    return all(n in latest and latest[n]['conclusion'] == 'success' for n in REQUIRED_JOBS)
+    run_path = f"{actions}/runs/{run['id']}"
+    jobs = get(f'{run_path}/jobs?filter=all&per_page=100', collection='jobs')
+    # A partial rerun keeps successful jobs from earlier attempts of this run.
+    latest = {job['name']: job for job in sorted(jobs, key=lambda job: job['run_attempt'])}
+    if not all(name in latest and latest[name]['conclusion'] == 'success' for name in REQUIRED_JOBS):
+        return False
+    tree = get(f'repos/{repo}/git/commits/{sha}')['tree']['sha']
+    evidence = f"release-tree-{tree}-{latest[RUST_TEST_JOB]['run_attempt']}"
+    artifacts = get(f'{run_path}/artifacts?name={evidence}')['artifacts']
+    return any(artifact['name'] == evidence and not artifact['expired'] for artifact in artifacts)
 
 
 def check_assets(release, tag):

@@ -1,4 +1,6 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('CI for PR #{0}', github.event.pull_request.number) || 'Manual CI' }}
 
 # Runs on every pull request, or by hand. Every job finishes
 # within 15 minutes; a check that cannot does not belong here.
@@ -64,6 +66,22 @@ jobs:
       BOBBY_CHROME_NO_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v7
+
+      - name: Record the checked-out tree
+        if: github.event_name == 'pull_request'
+        id: release-tree
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "sha=$tree" >> "$GITHUB_OUTPUT"
+          echo "$tree" > "$RUNNER_TEMP/release-ci-tree"
+
+      - name: Retain the checked-out tree for release preflight
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-tree-${{ steps.release-tree.outputs.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-ci-tree
+          if-no-files-found: error
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
         run: rustup show

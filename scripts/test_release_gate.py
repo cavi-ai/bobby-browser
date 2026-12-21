@@ -8,26 +8,57 @@ spec.loader.exec_module(gate)
 
 
 class ReleaseGateTest(unittest.TestCase):
-    def test_tag_needs_merged_pull_request_with_same_tree_and_passing_checks(self):
-        tag, head = 'a' * 40, 'h' * 40
-        def api(pulls=None, head_tree='t', checks=None):
-            runs = checks if checks is not None else [dict(id=1, name=n, conclusion='success', app=dict(slug='github-actions')) for n in gate.REQUIRED_JOBS]
-            paths = {
-                f'repos/o/r/commits/{tag}/pulls': pulls if pulls is not None else [dict(merged_at='now', merge_commit_sha=tag, head=dict(sha=head))],
-                f'repos/o/r/git/commits/{tag}': {'tree': {'sha': 't'}},
-                f'repos/o/r/git/commits/{head}': {'tree': {'sha': head_tree}},
-                f'repos/o/r/commits/{head}/check-runs?per_page=100': {'check_runs': runs},
-            }
-            return paths.__getitem__
-        self.assertTrue(gate.pr_checks_passed('o/r', tag, api()))
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(pulls=[])))
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(pulls=[dict(merged_at=None, merge_commit_sha=tag, head=dict(sha=head))])))
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(head_tree='other')))
-        passing = [dict(id=1, name=n, conclusion='success', app=dict(slug='github-actions')) for n in gate.REQUIRED_JOBS]
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=passing[1:])))
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=[dict(r, app=dict(slug='other')) for r in passing])))
-        rerun_failed = passing + [dict(passing[0], id=2, conclusion='failure')]
-        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=rerun_failed)))
+    tag = 'a' * 40
+    head = 'b' * 40
+    tree = 'c' * 40
+    pr = dict(number=42, merged_at='now', merge_commit_sha=tag, head=dict(sha=head))
+    ci_run = dict(id=1, event='pull_request', head_sha=head, display_title='CI for PR #42', conclusion='success')
+    jobs = [dict(name=name, run_attempt=1, conclusion='success') for name in sorted(gate.REQUIRED_JOBS)]
+    artifact = dict(name=f'release-tree-{tree}-1', expired=False)
+
+    def gate_passes(self, *, pulls=None, runs=None, jobs=None, artifacts=None):
+        actions = 'repos/o/r/actions'
+        run_path = f"{actions}/runs/{self.ci_run['id']}"
+        responses = {
+            (f'repos/o/r/commits/{self.tag}/pulls', None): [self.pr] if pulls is None else pulls,
+            (f'{actions}/workflows/ci.yml/runs?event=pull_request&head_sha={self.head}&per_page=100',
+             'workflow_runs'): [self.ci_run] if runs is None else runs,
+            (f'{run_path}/jobs?filter=all&per_page=100', 'jobs'): self.jobs if jobs is None else jobs,
+            (f'repos/o/r/git/commits/{self.tag}', None): {'tree': {'sha': self.tree}},
+            (f"{run_path}/artifacts?name={self.artifact['name']}", None): {
+                'artifacts': [self.artifact] if artifacts is None else artifacts,
+            },
+            (f'{run_path}/artifacts?name=release-tree-{self.tree}-2', None): {'artifacts': []},
+        }
+
+        def get(path, *, collection=None):
+            return responses[path, collection]
+
+        return gate.pr_checks_passed('o/r', self.tag, get)
+
+    def test_tag_requires_a_merged_pr_and_evidence_for_the_tested_tree(self):
+        self.assertTrue(self.gate_passes())
+        self.assertFalse(self.gate_passes(pulls=[]))
+        self.assertFalse(self.gate_passes(pulls=[dict(self.pr, merged_at=None)]))
+        self.assertFalse(self.gate_passes(artifacts=[]))
+        self.assertFalse(self.gate_passes(artifacts=[dict(self.artifact, expired=True)]))
+        self.assertFalse(self.gate_passes(artifacts=[dict(self.artifact, name=f'release-tree-{self.head}-1')]))
+
+    def test_only_the_latest_ci_run_of_the_merged_pr_can_qualify(self):
+        manual = dict(self.ci_run, id=2, event='workflow_dispatch')
+        other_pr = dict(self.ci_run, id=3, display_title='CI for PR #43')
+        newer_failure = dict(self.ci_run, id=4, conclusion='failure')
+        self.assertFalse(self.gate_passes(runs=[manual, other_pr]))
+        self.assertTrue(self.gate_passes(runs=[self.ci_run, manual, other_pr]))
+        self.assertFalse(self.gate_passes(runs=[self.ci_run, newer_failure, manual]))
+
+    def test_latest_job_results_and_checkout_evidence_belong_to_one_run(self):
+        self.assertFalse(self.gate_passes(jobs=self.jobs[1:]))
+        retried_lint = dict(name='rust · fmt · clippy', run_attempt=2, conclusion='success')
+        self.assertTrue(self.gate_passes(jobs=[retried_lint, *self.jobs]))
+        self.assertFalse(self.gate_passes(jobs=[dict(retried_lint, conclusion='failure'), *self.jobs]))
+        retried_rust = dict(name=gate.RUST_TEST_JOB, run_attempt=2, conclusion='success')
+        self.assertFalse(self.gate_passes(jobs=[retried_rust, *self.jobs]))
 
     def test_qualified_tag_peeling_and_checkout_identity(self):
         paths = {
