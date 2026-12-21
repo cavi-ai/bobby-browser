@@ -25,10 +25,10 @@ use crate::error::{CdpError, Result};
 use crate::handler::browser::BrowserContext;
 use crate::handler::domworld::DOMWorldKind;
 use crate::handler::emulation::EmulationManager;
+use crate::handler::frame::FrameNavigationRequest;
 use crate::handler::frame::{
     FrameEvent, FrameManager, NavigationError, NavigationId, NavigationOk,
 };
-use crate::handler::frame::{FrameNavigationRequest, UTILITY_WORLD_NAME};
 use crate::handler::network::{NetworkEvent, NetworkManager};
 use crate::handler::page::PageHandle;
 use crate::handler::viewport::Viewport;
@@ -108,7 +108,7 @@ impl Target {
             info,
             r#type: ty,
             config,
-            frame_manager: FrameManager::new(request_timeout),
+            frame_manager: FrameManager::new(),
             network_manager,
             emulation_manager: EmulationManager::new(request_timeout),
             session_id: None,
@@ -361,15 +361,9 @@ impl Target {
                 if let Poll::Ready(poll) = cmds.poll(now) {
                     return match poll {
                         None => {
-                            if let Some(isolated_world_cmds) =
-                                self.frame_manager.ensure_isolated_world(UTILITY_WORLD_NAME)
-                            {
-                                *cmds = isolated_world_cmds;
-                            } else {
-                                self.init_state = TargetInit::InitializingNetwork(
-                                    self.network_manager.init_commands(),
-                                );
-                            }
+                            self.init_state = TargetInit::InitializingNetwork(
+                                self.network_manager.init_commands(),
+                            );
                             self.poll(cx, now)
                         }
                         Some(Ok((method, params))) => Some(TargetEvent::Request(Request {
@@ -517,19 +511,25 @@ impl Target {
                                 self.frame_manager.main_frame()
                             };
 
-                            if let Some(frame) = frame {
-                                match dom_world {
-                                    DOMWorldKind::Main => {
-                                        let _ = tx.send(frame.main_world().execution_context());
-                                    }
+                            let _ = tx.send(frame.map(|frame| FrameContext {
+                                frame_id: frame.id().clone(),
+                                document: frame.document(),
+                                context: match dom_world {
+                                    DOMWorldKind::Main => frame.main_world().execution_context(),
                                     DOMWorldKind::Secondary => {
-                                        let _ =
-                                            tx.send(frame.secondary_world().execution_context());
+                                        frame.secondary_world().execution_context()
                                     }
-                                }
-                            } else {
-                                let _ = tx.send(None);
-                            }
+                                },
+                                timeout: self.config.request_timeout,
+                            }));
+                        }
+                        TargetMessage::SetExecutionContext(resolved) => {
+                            self.frame_manager.set_execution_context(
+                                &resolved.frame_id,
+                                resolved.document,
+                                resolved.dom_world,
+                                resolved.context,
+                            );
                         }
                         TargetMessage::Authenticate(credentials) => {
                             self.network_manager.authenticate(credentials);
@@ -786,11 +786,31 @@ pub struct GetExecutionContext {
     /// The if of the frame to get the `ExecutionContext` for
     pub frame_id: Option<FrameId>,
     /// Sender half of the channel to send the response back
-    pub tx: Sender<Option<ExecutionContextId>>,
+    pub tx: Sender<Option<FrameContext>>,
+}
+
+/// A frame's cached context for one world, if any, and the document it
+/// belongs to.
+#[derive(Debug)]
+pub struct FrameContext {
+    pub frame_id: FrameId,
+    pub document: u64,
+    pub context: Option<ExecutionContextId>,
+    /// How long resolving a missing context may take.
+    pub timeout: Duration,
+}
+
+/// A context resolved for `document` of `frame_id`.
+#[derive(Debug)]
+pub struct SetExecutionContext {
+    pub frame_id: FrameId,
+    pub document: u64,
+    pub dom_world: DOMWorldKind,
+    pub context: ExecutionContextId,
 }
 
 impl GetExecutionContext {
-    pub fn new(tx: Sender<Option<ExecutionContextId>>) -> Self {
+    pub fn new(tx: Sender<Option<FrameContext>>) -> Self {
         Self {
             dom_world: DOMWorldKind::Main,
             frame_id: None,
@@ -850,5 +870,7 @@ pub enum TargetMessage {
     AddEventListener(EventListenerRequest),
     /// Get the `ExecutionContext` if available
     GetExecutionContext(GetExecutionContext),
+    /// Cache an `ExecutionContext` resolved on demand
+    SetExecutionContext(SetExecutionContext),
     Authenticate(Credentials),
 }

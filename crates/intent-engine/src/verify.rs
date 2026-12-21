@@ -454,6 +454,8 @@ fn verify_control_text(
             if value == expected
                 || value.contains(expected)
                 || value.contains(dom_engine::snapshot_text(expected).as_str())
+                || (expected.contains(['\n', '\r'])
+                    && value.split_whitespace().eq(expected.split_whitespace()))
                 || (!clear_first && value.ends_with(expected))
                 || same_phone_number(expected, value) =>
         {

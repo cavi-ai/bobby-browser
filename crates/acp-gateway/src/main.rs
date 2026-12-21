@@ -58,7 +58,7 @@ async fn run() -> anyhow::Result<()> {
     if !handle.is_valid_at(types::WireTimestamp::now()) {
         anyhow::bail!("startup credential expired during runtime construction");
     }
-    let (_ownership, recorder) = SessionOwnershipRegistry::bounded(config.browser.max_active);
+    let (_ownership, recorder) = SessionOwnershipRegistry::bounded(config.interface.max_sessions);
     let authenticated = Arc::new(AuthenticatedRuntime::with_session_ownership(
         runtime, handle, recorder,
     ));

@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{FromRequest, Request, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -56,22 +56,7 @@ impl McpServers {
         // No entry, or the cached handle is stale (rotated capabilities or expired):
         // build a fresh `Server`. This resets the principal's MCP lifecycle, so a
         // rotated bearer must `initialize` again on its next `/v1/mcp` call.
-        let runtime = (state.bind_runtime)(handle.clone());
-        let mut server = Server::for_interface(
-            runtime,
-            handle.clone(),
-            // Must be the same EventStore AppState hands to HTTP `/v1/events`, so
-            // pollers and the `events_read` MCP tool observe one stream.
-            state.events.clone(),
-            state.mcp_resources.clone(),
-        )
-        .with_success_screenshots(state.mcp_success_screenshots)
-        .with_workflow_dirs(state.mcp_workflow_dirs.clone());
-        // Same in-process scheduler as POST /v1/jobs (handlers already registered).
-        server = server.with_jobs(Arc::new(mcp_gateway::InProcessJobPort::new(Arc::clone(
-            &state.scheduler,
-        ))));
-        let server = Arc::new(server);
+        let server = Arc::new(state.mcp_server(handle.clone()));
         let replaced = entries.insert(principal, (handle, server.clone()));
         if let Some((_, replaced)) = replaced {
             // Honours the `tools.listChanged: true` advertised at `initialize`: the
@@ -92,12 +77,8 @@ impl McpServers {
 ///
 /// Still takes the global in-flight permit and the per-principal quota before
 /// `handle_message` and holds both across it, as the middleware does elsewhere.
-pub(crate) async fn post_mcp(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let bearer = match bearer_token(&headers) {
+pub(crate) async fn post_mcp(State(state): State<AppState>, request: Request) -> Response {
+    let bearer = match bearer_token(request.headers()) {
         Some(bearer) => bearer,
         None => return ProtocolError::authentication().into_response(),
     };
@@ -133,10 +114,12 @@ pub(crate) async fn post_mcp(
             Err(error) => return error.into_response(),
         };
 
-    let server = state.mcp_servers.get_or_create(&state, handle).await;
-
-    let message: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(message) => message,
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let message = match Json::<serde_json::Value>::from_bytes(&body) {
+        Ok(Json(message)) => message,
         Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -150,6 +133,7 @@ pub(crate) async fn post_mcp(
         }
     };
 
+    let server = state.mcp_servers.get_or_create(&state, handle).await;
     match server.handle_message(message).await {
         Some(response) => (StatusCode::OK, Json(response)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),

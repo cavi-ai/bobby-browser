@@ -281,8 +281,11 @@ mod tests {
             page_title_evidence("Reset your password | Example".to_owned()),
             "Reset your password | Example"
         );
-        for value in fixture().secret {
-            assert_eq!(page_title_evidence(value.clone()), "[redacted]", "{value}");
+        for (index, value) in fixture().secret.into_iter().enumerate() {
+            assert!(
+                page_title_evidence(value) == "[redacted]",
+                "fixture {index} was not redacted"
+            );
         }
     }
 
@@ -308,8 +311,11 @@ mod tests {
 
     #[test]
     fn shared_fixture_secret_text_is_secret() {
-        for value in fixture().secret {
-            assert!(contains_secret_material(&value), "{value}");
+        for (index, value) in fixture().secret.into_iter().enumerate() {
+            assert!(
+                contains_secret_material(&value),
+                "fixture {index} was missed"
+            );
         }
     }
 }

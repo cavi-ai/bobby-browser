@@ -8,10 +8,17 @@ use crate::{StuckKind, VisionAction, VisionAssist, VisionProposal, VisionPropose
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
+const DEFAULT_TEXT_TIER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Status header a vision endpoint sets to `ready` when it answers named
 /// candidate windows from their labels, without a screenshot.
 pub const VISION_TEXT_TIER_HEADER: &str = "x-bobby-vision-text";
+
+enum TextTierState {
+    Unknown,
+    Ready,
+    RetryAfter(std::time::Instant),
+}
 
 /// Vision-assist provider over HTTP. The endpoint receives the intent
 /// context plus a base64 PNG and returns a confidence-scored action.
@@ -23,7 +30,8 @@ pub struct HttpVisionAssist {
     endpoint: String,
     bearer: Option<String>,
     timeout: std::time::Duration,
-    text_tier: tokio::sync::OnceCell<bool>,
+    text_tier: tokio::sync::Mutex<TextTierState>,
+    text_tier_retry_interval: std::time::Duration,
 }
 
 #[derive(Serialize)]
@@ -123,30 +131,43 @@ impl HttpVisionAssist {
             endpoint,
             bearer,
             timeout,
-            text_tier: tokio::sync::OnceCell::new(),
+            text_tier: tokio::sync::Mutex::new(TextTierState::Unknown),
+            text_tier_retry_interval: DEFAULT_TEXT_TIER_RETRY_INTERVAL,
         })
     }
 
-    /// Whether the endpoint reports a text tier, read once from its status.
-    /// An unreachable or older endpoint keeps every request on screenshots.
+    #[cfg(test)]
+    fn with_text_tier_retry_interval(mut self, interval: std::time::Duration) -> Self {
+        self.text_tier_retry_interval = interval;
+        self
+    }
+
     async fn text_tier(&self) -> bool {
-        *self
-            .text_tier
-            .get_or_init(|| async {
-                self.client
-                    .get(&self.endpoint)
-                    .timeout(self.timeout)
-                    .send()
-                    .await
-                    .is_ok_and(|response| {
-                        response.status().is_success()
-                            && response
-                                .headers()
-                                .get(VISION_TEXT_TIER_HEADER)
-                                .is_some_and(|value| value == "ready")
-                    })
-            })
+        let mut guard = self.text_tier.lock().await;
+        match *guard {
+            TextTierState::Ready => return true,
+            TextTierState::RetryAfter(until) if std::time::Instant::now() < until => return false,
+            TextTierState::Unknown | TextTierState::RetryAfter(_) => {}
+        }
+        let ready = self
+            .client
+            .get(&self.endpoint)
+            .timeout(self.timeout)
+            .send()
             .await
+            .is_ok_and(|response| {
+                response.status().is_success()
+                    && response
+                        .headers()
+                        .get(VISION_TEXT_TIER_HEADER)
+                        .is_some_and(|value| value == "ready")
+            });
+        *guard = if ready {
+            TextTierState::Ready
+        } else {
+            TextTierState::RetryAfter(std::time::Instant::now() + self.text_tier_retry_interval)
+        };
+        ready
     }
 }
 
@@ -725,6 +746,31 @@ mod tests {
             .expect("the status was never read")
             .unwrap();
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn text_tier_probe_recovers_after_transient_unavailability() {
+        let (endpoint, served) = scripted_endpoint(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+            status_reply(true),
+        ])
+        .await;
+        let assist = HttpVisionAssist::new(endpoint, None, std::time::Duration::from_secs(5))
+            .unwrap()
+            .with_text_tier_retry_interval(std::time::Duration::from_millis(20));
+
+        assert!(assist.needs_image("locate", &[named("Continue")]).await);
+        assert!(assist.needs_image("fill", &[named("Email")]).await);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!assist.needs_image("locate", &[named("Continue")]).await);
+        assert!(!assist.needs_image("fill", &[named("Email")]).await);
+
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(5), served)
+            .await
+            .expect("the endpoint did not receive both probes")
+            .unwrap();
+        assert_eq!(requests.len(), 2);
     }
 
     #[tokio::test]

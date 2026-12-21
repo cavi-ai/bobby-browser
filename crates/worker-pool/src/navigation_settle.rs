@@ -32,7 +32,10 @@ const CHURN_TRACKED_ATTRIBUTE_NAMES: usize = 64;
 /// (`quiet: true`), or after `cap_ms` (`quiet: false`). A content change is
 /// any DOM mutation except a node moved within the document and a node's
 /// repeated `class`/`style` changes or text edits (animations, counters,
-/// clocks); a node's first one in a probe still counts. `begin` is the URL
+/// clocks); a node's first one in a probe still counts. Text updates also
+/// count until a heading, form, link, or control is present, looked for inside
+/// the main landmark when the page has one.
+/// `begin` is the URL
 /// and title the probe started on. The window is [`REDIRECTED_QUIET_MS`] when
 /// the document was reached through a server redirect (`performance`
 /// navigation timing), sits on a URL other than `requested_url`, or the
@@ -78,6 +81,7 @@ const inPlace=!!entry&&bare(entry.name)!==bare(location.href);\
 const quietMs=moved?{REDIRECTED_QUIET_MS}:inPlace?{SAME_DOCUMENT_QUIET_MS}:{NAVIGATION_QUIET_MS};\
 const restart=()=>{{clearTimeout(timer);if({ready})timer=setTimeout(()=>finish(true),quietMs);}};\
 const edited=new WeakSet();const textEdited=new WeakSet();\
+const hasContent=()=>{{const main=document.querySelector('main,[role=main]');return !!(main||document).querySelector('form,h1,h2,h3,h4,h5,h6,[role=heading],a[href],button,input,select,textarea');}};\
 const restyle=r=>r.type==='characterData'||r.attributeName==='class'||r.attributeName==='style';\
 const note=r=>{{try{{const node=r.target.nodeType===1?r.target:r.target.parentElement;\
 if(node&&node.closest('main,[role=main]'))tally.insideMain+=1;else tally.outsideMain+=1;\
@@ -89,9 +93,9 @@ const add=[...r.addedNodes].filter(n=>!relocated(n)),rem=[...r.removedNodes].fil
 const added=add.length,removed=rem.length;\
 if(added+removed===0)return false;\
 const textOnly=added>0&&removed>0&&add.every(n=>n.nodeType===3)&&rem.every(n=>n.nodeType===3);\
-if(textOnly&&(textEdited.has(r.target)||!textEdited.add(r.target)))return false;\
+if(textOnly&&hasContent()&&(textEdited.has(r.target)||!textEdited.add(r.target)))return false;\
 tally.added+=added;tally.removed+=removed;return note(r);}}\
-if(restyle(r)&&(edited.has(r.target)||!edited.add(r.target)))return false;return note(r);}};\
+if(restyle(r)&&(r.type!=='characterData'||hasContent())&&(edited.has(r.target)||!edited.add(r.target)))return false;return note(r);}};\
 const changes=records=>{{const added=new Set(),removed=new Set();\
 records.forEach(r=>{{r.addedNodes.forEach(n=>added.add(n));r.removedNodes.forEach(n=>removed.add(n));}});\
 const relocated=n=>added.has(n)&&removed.has(n);\

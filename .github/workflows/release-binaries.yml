@@ -2,21 +2,18 @@ name: Release binaries
 
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Published release tag to attach assets to, e.g. v0.3.0
-        required: true
-        type: string
   push:
     tags:
       - "v*"
 
 concurrency:
-  group: release-binaries-${{ inputs.tag || github.ref_name }}
+  group: release-binaries-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
   contents: read
+
+cache-mode: none
 
 jobs:
   preflight:
@@ -30,14 +27,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Require successful CI on the exact tag
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          test "$GITHUB_REF_TYPE" = tag
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          sha="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          git merge-base --is-ancestor "$sha" HEAD
+          test "$sha" = "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          git checkout --detach "$GITHUB_SHA"
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           test "$TAG" = "v$VERSION"
           python3 scripts/release-gate.py "$TAG" --output-sha
@@ -53,12 +58,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.sha }}
+          ref: ${{ github.sha }}
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
-          cache: pnpm
       - name: Build Firefox companion bundle
         run: |
           pnpm install --frozen-lockfile
@@ -150,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.sha }}
+          ref: ${{ github.sha }}
       # No `version:` input. pnpm/action-setup@v6 errors on a version given both
       # here and as `packageManager` in package.json, which failed all five
       # v0.9.0 binary builds. ci.yml, publish.yml, and publish-docs.yml already
@@ -159,7 +163,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
-          cache: pnpm
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -181,18 +184,18 @@ jobs:
       - name: Build release bobby + gateways
         shell: bash
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cargo build --release \
+          cargo build --release --locked \
             -p bobby-browser -p mcp-gateway -p acp-gateway \
             --target "${{ matrix.target }}"
           VERSION="${TAG#v}"
           STAGE="bobby-browser-${VERSION}-${{ matrix.asset_os }}-${{ matrix.asset_arch }}"
           OUT="target/${{ matrix.target }}/release"
           mkdir -p "$STAGE"
-          mkdir -p "$STAGE/scripts"
-          cp -R scripts/vision-mlx "$STAGE/scripts/vision-mlx"
+          cp LICENSE "$STAGE/LICENSE"
+          git archive HEAD -- scripts/vision-mlx | tar -xf - -C "$STAGE"
           cp -R packages/firefox-companion/dist "$STAGE/firefox-companion"
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
             cp "$OUT/bobby.exe" "$STAGE/bobby.exe"
@@ -215,6 +218,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cmp LICENSE "${STAGE_DIR}/LICENSE"
           test -f "${STAGE_DIR}/scripts/vision-mlx/vision_server.py"
           test -f "${STAGE_DIR}/scripts/vision-mlx/providers/__init__.py"
           test -f "${STAGE_DIR}/firefox-companion/manifest.json"
@@ -247,7 +251,6 @@ jobs:
 
   release:
     needs: [preflight, build]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.tag != '' }}
     runs-on: ubuntu-latest
     # Uploading assets needs write here even though the workflow already
     # declares it, matching publish-docs.
@@ -259,11 +262,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.sha }}
+          ref: ${{ github.sha }}
       - name: Recheck the release tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: python3 scripts/release-gate.py "$TAG" --timeout 0
       - uses: actions/download-artifact@v8
         with:
@@ -277,7 +280,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
@@ -300,7 +303,7 @@ jobs:
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ -z "$(ls -A dist)" ]; then
@@ -315,7 +318,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/publish-homebrew.yml
     with:
-      tag: ${{ inputs.tag || github.ref_name }}
+      tag: ${{ github.ref_name }}
       dry_run: ${{ 'false' }}
     secrets: inherit
 
@@ -341,11 +344,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.sha }}
+          ref: ${{ github.sha }}
       - name: Verify release assets and dispatch SDK publishers
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
           RELEASE_COMMIT: ${{ needs.preflight.outputs.sha }}
         run: |
           set -euo pipefail

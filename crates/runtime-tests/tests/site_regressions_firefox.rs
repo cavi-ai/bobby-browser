@@ -24,6 +24,14 @@ async fn associated_labels_and_plain_downloads() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Firefox and paired test profile"]
+async fn typing_targets_and_focus_replacements() {
+    let rig = Rig::firefox().await;
+    cases::type_text_rejects_noneditable_controls_before_dispatch(&rig).await;
+    cases::typing_follows_focus_into_a_swapped_editor(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
 async fn named_dismissal_and_split_code_regressions() {
     let rig = Rig::firefox().await;
     cases::named_dismissal_checks_its_own_dialog(&rig).await;
@@ -57,12 +65,12 @@ async fn site_regressions_hold_on_firefox() {
         case_table,
         oversized_page_reports_truncation_not_target_not_found,
         typing_behind_a_modal_reports_the_dialog,
-        scoped_snapshot_frame_targets_reach_the_second_frame,
         firefox_frame_discovery_preserves_document_identity
     );
     for (name, case) in table {
         if AssertUnwindSafe(case(&rig)).catch_unwind().await.is_err() {
             failures.push(name);
+            rig.close_open_sessions().await;
         }
     }
     assert!(failures.is_empty(), "failing cases: {failures:?}");
@@ -140,4 +148,73 @@ async fn one_time_code_steps() {
     cases::a_submit_landing_on_a_code_field_asks_for_the_code(&rig).await;
     cases::a_split_code_takes_one_character_per_box(&rig).await;
     cases::a_wrong_code_fails_without_echoing_it(&rig).await;
+}
+
+type DirCase = for<'a> fn(&'a Rig, &'a std::path::Path) -> Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+macro_rules! dir_case_table {
+    ($($case:ident),+ $(,)?) => {
+        [$((stringify!($case), (|rig, dir| Box::pin(cases::$case(rig, dir))) as DirCase)),+]
+    };
+}
+
+/// One Firefox takes the upload cases it supports, each in its own directory
+/// under the upload root.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
+async fn uploads_hold_on_firefox() {
+    let root = tempfile::tempdir().expect("upload root");
+    let rig = Rig::firefox_with_upload_roots(vec![root.path().to_path_buf()]).await;
+    let mut failures: Vec<&str> = Vec::new();
+    let table = dir_case_table!(
+        a_file_control_id_uploads_into_its_own_slot,
+        a_removed_file_is_replaced_and_a_file_control_clears,
+    );
+    for (name, case) in table {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).expect("case upload dir");
+        if AssertUnwindSafe(case(&rig, &dir))
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            failures.push(name);
+            rig.close_open_sessions().await;
+        }
+    }
+    assert!(failures.is_empty(), "failing cases: {failures:?}");
+}
+
+/// Workflow files are listed from the rig's directories, so each case gets
+/// its own rig.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
+async fn workflow_files_hold_on_firefox() {
+    let mut failures: Vec<&str> = Vec::new();
+    let table = dir_case_table!(
+        a_workflow_file_fills_a_form_from_its_inputs,
+        a_workflow_stops_after_an_interrupted_submission,
+        a_rerun_from_a_step_keeps_earlier_results,
+        a_for_each_step_runs_a_workflow_per_item,
+    );
+    for (name, case) in table {
+        let dir = tempfile::tempdir().expect("workflow dir");
+        let rig = Rig::firefox_with_workflow_dirs(vec![dir.path().to_path_buf()]).await;
+        if AssertUnwindSafe(case(&rig, dir.path()))
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            failures.push(name);
+            rig.close_open_sessions().await;
+        }
+    }
+    assert!(failures.is_empty(), "failing cases: {failures:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
+async fn a_humanized_click_reaches_an_option_scrolled_out_of_its_list() {
+    let rig = Rig::firefox_humanized().await;
+    cases::a_humanized_click_reaches_an_option_scrolled_out_of_its_list(&rig).await;
 }

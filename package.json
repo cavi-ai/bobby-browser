@@ -1,7 +1,7 @@
 {
   "name": "bobby-browser",
   "description": "Browser automation runtime with authenticated, capability-scoped control surfaces designed for agentic workflows",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "author": "Sasan Sotoodehfar",
   "license": "MIT",
   "repository": {
@@ -20,10 +20,12 @@
     "docs:build": "node scripts/docs/build-bobby-browser.mjs",
     "docs:verify": "node scripts/docs/verify-bobby-browser.mjs",
     "docs:test": "node --test --test-concurrency=1 scripts/docs/*.test.mjs",
+    "install:test": "node --test scripts/install.test.mjs",
     "docs:release-artifact": "node scripts/docs/release-artifact.mjs",
     "docs:release-envelope": "node scripts/docs/create-release-envelope.mjs",
     "format": "cargo fmt --all --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+    "lint:page-scripts": "tsc --strict --allowJs --checkJs --noEmit --target es2022 --lib es2022,dom crates/worker-pool/src/page_scripts/*.js",
     "prepare": "husky"
   },
   "devDependencies": {

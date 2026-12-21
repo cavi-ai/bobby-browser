@@ -36,7 +36,7 @@ export const COMMAND_CONTRACT = {
     "enterCode": { fields: ["code","expectedState","hints","submit"], required: ["code"] },
     "extract": { fields: ["fields","purpose"], required: ["fields","purpose"] },
     "fill": { fields: ["hints","purpose","value"], required: ["purpose","value"] },
-    "follow": { fields: ["boundary","expectedDestination","hints","purpose"], required: ["expectedDestination","purpose"] },
+    "follow": { fields: ["boundary","expectedDestination","hints","purpose","targetWaitMs"], required: ["expectedDestination","purpose"] },
     "locate": { fields: ["hints","purpose"], required: ["purpose"] },
     "solveChallenge": { fields: ["hints","purpose"], required: ["purpose"] },
     "submitAndVerify": { fields: ["expectedState","hints","purpose"], required: ["purpose"] },

@@ -15,44 +15,45 @@ by journey into train/test files for exactly that:
 
 import argparse
 import json
-from collections import Counter
+import os
+from corpus import supervised_examples
+from corpus_split import split_manifest, timestamp
 from pathlib import Path
 
 
 def main():
     parser = argparse.ArgumentParser(description="Split corpus by held-out journey")
     parser.add_argument("--input", default="data/vision-corpus-all.jsonl")
-    parser.add_argument("--holdout", required=True, help="journey to hold out")
+    holdout = parser.add_mutually_exclusive_group(required=True)
+    holdout.add_argument("--holdout", help="unseen-layout suite by journey")
+    holdout.add_argument("--later-since", help="later visits starting at this UTC timestamp")
     parser.add_argument("--out-dir", default="data")
     args = parser.parse_args()
 
+    excluded = {}
     with open(args.input) as f:
-        rows = [json.loads(line) for line in f if line.strip()]
-
-    journeys = Counter(r.get("journey") for r in rows)
-    print(f"journeys: {dict(journeys)}")
-    if args.holdout not in journeys:
-        raise SystemExit(
-            f"holdout {args.holdout!r} not in corpus; expected one of: {sorted(journeys)}"
-        )
-
-    train = [r for r in rows if r.get("journey") != args.holdout]
-    test = [r for r in rows if r.get("journey") == args.holdout]
-
+        rows = supervised_examples((json.loads(line) for line in f if line.strip()), "v1", excluded)
+    if args.later_since:
+        cutoff = timestamp({"timestamp": args.later_since})
+        goal = "later-visit"
+        train = [r for r in rows if timestamp(r) < cutoff]
+        test = [r for r in rows if timestamp(r) >= cutoff]
+    else:
+        goal = "unseen-layout"
+        train = [r for r in rows if r.get("journey") != args.holdout]
+        test = [r for r in rows if r.get("journey") == args.holdout]
+    manifest = split_manifest(train, test, goal)
+    manifest["excluded"] = excluded
+    prefix = "later" if args.later_since else "oos"
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    train_path = out_dir / "oos_train.jsonl"
-    test_path = out_dir / "oos_test.jsonl"
-    with open(train_path, "w") as f:
-        for r in train:
-            f.write(json.dumps(r) + "\n")
-    with open(test_path, "w") as f:
-        for r in test:
-            f.write(json.dumps(r) + "\n")
-
-    pos = sum(1 for r in train if r.get("target_index") is not None)
-    print(f"train: {len(train)} ({pos} pos / {len(train) - pos} neg) -> {train_path}")
-    print(f"test: {len(test)} (held-out: {args.holdout}) -> {test_path}")
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name, part in (("train", train), ("test", test), ("manifest", [manifest])):
+        path = out_dir / f"{prefix}_{name}.{'json' if name == 'manifest' else 'jsonl'}"
+        with path.open("x") as f:
+            os.fchmod(f.fileno(), 0o600)
+            for row in part:
+                f.write(json.dumps(row) + "\n")
+    print(f"{goal}: {len(train)} train / {len(test)} test, exclusions: {excluded}")
 
 
 if __name__ == "__main__":

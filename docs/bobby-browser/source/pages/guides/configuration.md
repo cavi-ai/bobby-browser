@@ -23,7 +23,7 @@ Credentials never go in `config.toml`. See [Authentication](auth.md).
 | `executable` | from `BOBBY_CHROME_EXECUTABLE` | Chromium binary |
 | `profiles_dir` | `./data/profiles` | Per-profile browser state |
 | `headless` | `true` | Run without a window |
-| `max_active` | `8` | Concurrent browser workers |
+| `max_active` | `8` | Commands driving browser workers at once. More wait their turn |
 | `upload_roots` | `["./data/uploads"]` | Directories uploads may read from |
 | `downloads_dir` | `./data/downloads` | Download destination |
 | `artifacts_dir` | `./data/artifacts` | Screenshots and other artifacts |
@@ -56,6 +56,18 @@ Every session on a durable profile shares one Chrome. A Chrome already running o
 Start that Chrome with `--remote-debugging-port=0` to share it while it runs.
 
 Chrome launched by bobby uses a mock keychain and a basic password store by default. Set `"systemKeychain": true` on a listed profile to launch its Chrome with the system keychain and password store, so passwords and cookies the profile encrypted with them stay readable. The setting applies only to a Chrome bobby launches; disposable profiles always use the mock keychain.
+
+An installed extension can open its own window to approve a request, such as a wallet asking to connect, sign, add a network or send a transaction. List the extension ids whose windows sessions may drive on the listed profile:
+
+```json
+{"profileId": "signed-in", "profileDir": "/path/to/chrome-profile", "extensionWindows": ["<32-letter extension id>"]}
+```
+
+The list is empty by default and password manager ids are refused. A session also needs `executionPolicy.extensionWindows`. With both, a listed extension window belongs to the session when Chromium reports a live opener tab the session owns. A window opened without an opener belongs to the session when its visible text names the site (host name) of exactly one open tab in that Chrome and the session owns that tab. Such a window appears in `page_list`, including one that opens after an approval without a click, and `click_and_wait_for_popup` returns it, waiting within its timeout for the window to name the site. Access to an openerless window requires it to keep naming the same live tab and site. Snapshots, intents, clicks and screenshots work on these windows.
+
+A window without an opener stays hidden when it names no open site, names a site open in several tabs or several open sites, names a site this session has no tab on, was already open when the runtime attached, or asks for a password. `page_list` returns one `hiddenExtensionWindow` configuration entry per hidden window of a listed extension, and `click_and_wait_for_popup` fails with the same reason, including when the extension shows the request in a window it already had open instead of opening one. A reason names the host the window named, how many tabs are on it, or which open hosts it named; it never carries a title, address or text of a tab outside the session. A window that asks for a password is reported as locked, for a person to unlock.
+
+Field values in extension windows are never returned or typed into. Snapshots read `[redacted]`, extractions return no field text, and screenshots cover the fields. The runtime refuses `type_text`, text control actions, `evaluate_javascript`, `pdf`, `click_and_wait_for_download`, value waits and attribute reads. A window with a password field is reported as locked, for a person to unlock. `navigate` and `page_open` refuse `chrome-extension://` URLs.
 
 With `headless = true`, shared-profile attachment requires the browser process's first switch to be `--headless` or `--headless=new`, following an unambiguous executable path. Bobby places that switch first when launching a headless profile, including through a shell launcher. A headed browser, unavailable mode information or an ambiguous legacy/manual command line is refused before a page opens. The existing browser is left running. If no DevTools endpoint answers, Bobby launches Chrome only without ownership markers or after proving the local singleton owner is dead. Live, foreign-host and unverified owners are left untouched. Release the existing browser before starting the same profile headlessly; restarting Bobby alone does not change a shared browser's mode. A headed and headless browser cannot concurrently own the same profile directory.
 
@@ -137,7 +149,6 @@ Limits on outbound requests the runtime makes, such as downloads. These are not 
 | `allow_file_urls` | `false` | Allow `navigate` and `workflow_start` to open `file://` URLs, for local previews |
 | `max_redirects` | `5` | Redirect limit |
 | `max_header_bytes` | `65536` | Response header limit |
-| `max_body_bytes` | `8388608` | Response body limit |
 | `max_download_bytes` | `67108864` | Largest download. Advertised as the maximum for `download_url.maxBytes` |
 | `request_timeout_ms` | `30000` | Per-request timeout |
 | `max_concurrent_requests` | `8` | Concurrent outbound requests |
@@ -153,6 +164,8 @@ Limits on outbound requests the runtime makes, such as downloads. These are not 
 | `token_records_path` | `./data/storage/authorities.json` | Issued principal records |
 | `max_principals` | `16` | Enrolled principals |
 | `max_in_flight_per_principal` | `8` | In-flight HTTP requests per principal. The next gets `resourceExhausted` |
+| `max_sessions` | `64` | Open sessions, idle or busy, across all agents. The next `session_create` or `workflow_start` gets `resourceExhausted` |
+| `idle_session_ttl_secs` | `1800` | Closes a session after this many seconds without a command. `0` keeps sessions until they are closed |
 | `max_rejection_workers` | `16` | Concurrent rejection workers (must be above 0) |
 
 ## `[cdp]`
@@ -336,6 +349,7 @@ CODEX_HOME = "/path/to/vision-codex-home"
 | Key | Default | Meaning |
 |---|---|---|
 | `corpus_dir` | unset | Write privacy-reduced records of vision escalations to `vision-corpus.jsonl` here |
+| `corpus_mode` | `masked` | With `corpus_dir` set, choose `structural` for image-free selector records. Includes allowlisted controls, opaque scope identifiers and diagnostic outcomes. A training label requires independent verification. |
 | `assist_profiles` | `[]` | Browser profiles whose sessions always run with vision assist while a vision provider is configured |
 | `collect_training_data` | `false` | Save proxy request and proposal pairs when a masked screenshot is present |
 | `training_data_dir` | `vision-training-data` | Destination for `collect_training_data` |

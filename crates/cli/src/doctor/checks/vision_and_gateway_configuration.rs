@@ -210,7 +210,7 @@ pub(in crate::doctor) fn check_vision_propose_probe(
                 intent_engine::VisionProposeRequest {
                     purpose: "doctor probe".to_string(),
                     intent_kind: "locate".to_string(),
-                    screenshot_png: Some(DOCTOR_PROBE_PNG.to_vec()),
+                    screenshot_png: Some(crate::vision_readiness::VISION_PROBE_PNG.to_vec()),
                     corpus_screenshot_png: None,
                     stuck: intent_engine::StuckKind::TargetMissing,
                     context: None,
@@ -319,21 +319,29 @@ pub(in crate::doctor) fn check_vision_model(vision: &VisionConfig) -> Option<Doc
 
 pub(in crate::doctor) fn check_vision_readiness(vision: &VisionConfig) -> Option<DoctorCheck> {
     let (provider, profile) = vision.selected_provider()?;
-    match crate::vision_readiness::check_provider_readiness(
+    let model_server = provider.eq_ignore_ascii_case("mlx") && vision.model_server.is_some();
+    let outcome = crate::vision_readiness::check_provider_or_model_server_readiness(
         provider,
         profile,
+        vision.model_server.as_deref(),
+        Duration::from_secs(3),
         &crate::vision_readiness::ReadinessOptions {
             timeout: Duration::from_secs(3),
             allow_download: false,
             allow_start: false,
             python: vision.python.clone(),
         },
-    ) {
+    );
+    match outcome {
         Ok(crate::vision_readiness::ReadinessOutcome::Ready { provider, model }) => {
             Some(DoctorCheck {
                 status: DoctorStatus::Ok,
                 name: "vision-readiness".to_string(),
-                detail: format!("{provider} / {model} is reachable"),
+                detail: if model_server {
+                    format!("{provider} / {model} completed an image inference request")
+                } else {
+                    format!("{provider} / {model} is reachable")
+                },
             })
         }
         Ok(crate::vision_readiness::ReadinessOutcome::NeedsAction { detail, .. }) => {
@@ -344,7 +352,11 @@ pub(in crate::doctor) fn check_vision_readiness(vision: &VisionConfig) -> Option
             })
         }
         Err(error) => Some(DoctorCheck {
-            status: DoctorStatus::Warn,
+            status: if model_server {
+                DoctorStatus::Fail
+            } else {
+                DoctorStatus::Warn
+            },
             name: "vision-readiness".to_string(),
             detail: error.to_string(),
         }),
@@ -398,10 +410,14 @@ pub(in crate::doctor) fn check_vision_tiers(vision: &VisionConfig) -> Vec<Doctor
     }];
     if let Some((provider, profile)) = vision.selected_provider() {
         let memory = if provider.eq_ignore_ascii_case("mlx") {
-            crate::vision_readiness::hugging_face_weight_bytes(&profile.model).map_or_else(
-                || "weights are not in the Hugging Face cache".to_string(),
-                |bytes| format!("{} of weights", gigabytes(bytes)),
-            )
+            if let Some(bytes) = crate::vision_readiness::hugging_face_weight_bytes(&profile.model)
+            {
+                format!("{} of weights", gigabytes(bytes))
+            } else if Path::new(&profile.model).is_dir() {
+                "local model directory".to_string()
+            } else {
+                "weights are not in the Hugging Face cache".to_string()
+            }
         } else if provider.eq_ignore_ascii_case("ollama") {
             match crate::vision_readiness::ollama_model_memory(profile, Duration::from_secs(2)) {
                 Some(crate::vision_readiness::OllamaModelMemory::Loaded(bytes)) => {
@@ -695,13 +711,58 @@ pub(in crate::doctor) enum CdpPortState {
     Occupied,
 }
 
-const DOCTOR_PROBE_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
-    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82,
-];
+#[cfg(test)]
+mod model_server_doctor_tests {
+    use super::*;
+
+    #[test]
+    fn vision_readiness_probes_model_server_when_configured() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut vision = VisionConfig {
+            provider: Some("mlx".into()),
+            model_server: Some(format!("http://127.0.0.1:{closed_port}")),
+            ..Default::default()
+        };
+        vision.providers.insert(
+            "mlx".into(),
+            config::VisionProviderConfig {
+                base_url: "http://127.0.0.1:9101".into(),
+                model: "test/model".into(),
+                api_key_env: None,
+            },
+        );
+        let check = check_vision_readiness(&vision).unwrap();
+        assert_eq!(check.status, DoctorStatus::Fail);
+        assert!(check.detail.contains("model server is not reachable"));
+    }
+
+    #[test]
+    fn vision_tier_image_reports_local_model_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vision = VisionConfig {
+            provider: Some("mlx".into()),
+            ..Default::default()
+        };
+        vision.providers.insert(
+            "mlx".into(),
+            config::VisionProviderConfig {
+                base_url: "http://127.0.0.1:9101".into(),
+                model: dir.path().display().to_string(),
+                api_key_env: None,
+            },
+        );
+        let checks = check_vision_tiers(&vision);
+        let image = checks
+            .iter()
+            .find(|c| c.name == "vision-tier-image")
+            .unwrap();
+        assert!(image.detail.contains("local model directory"));
+        assert!(!image.detail.contains("not in the Hugging Face cache"));
+    }
+}
 
 #[cfg(test)]
 mod cdp_port_tests {

@@ -131,6 +131,28 @@ fn answering(action: VisionAction) -> Arc<MockUpstream> {
 const NAMED_WINDOW: &str = r#"{"purpose":"Continue","intentKind":"locate","stuck":"targetAmbiguous","context":{"candidates":[{"role":"button","name":"Continue"}]}}"#;
 
 #[tokio::test]
+async fn requests_cannot_choose_a_site_adapter_or_assert_profile_scope() {
+    let image = answering(VisionAction::Click { x: 1.0, y: 2.0 });
+    let text = answering(VisionAction::ClickCandidate { index: 0 });
+    let mut app = tiered_app(image.clone(), Some(text.clone()));
+    for field in ["profileId", "siteId", "origin", "adapter"] {
+        for nested in [false, true] {
+            let mut request: serde_json::Value = serde_json::from_str(NAMED_WINDOW).unwrap();
+            let object = if nested {
+                &mut request["context"]
+            } else {
+                &mut request
+            };
+            object[field] = serde_json::json!("different");
+            let (status, body) = post(&mut app, Some("test-token"), &request.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        }
+    }
+    assert_eq!(text.propose_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(image.propose_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_named_window_goes_to_the_text_tier_and_the_rest_to_the_image_tier() {
     let image = answering(VisionAction::Click { x: 1.0, y: 2.0 });
     let text = answering(VisionAction::ClickCandidate { index: 0 });
@@ -383,7 +405,7 @@ async fn body_with_both_shapes_returns_400() {
     let (status, _) = post(
         &mut app,
         Some("test-token"),
-        r#"{"screenshotPng":"abc","schema":{"type":"object"},"content":"text"}"#,
+        r#"{"purpose":"title","intentKind":"locate","stuck":"targetNotFound","schema":{"type":"object"},"content":"text"}"#,
     )
     .await;
 
@@ -405,9 +427,10 @@ async fn empty_body_returns_400() {
     ));
     let mut app = test_app(upstream.clone());
 
-    let (status, _) = post(&mut app, Some("test-token"), "{}").await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for body in ["{}", r#"[{"type":"object"},"text",null]"#] {
+        let (status, _) = post(&mut app, Some("test-token"), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     assert_eq!(upstream.propose_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -665,12 +688,7 @@ async fn wrong_bearer_returns_bounded_auth_diagnostic() {
     ));
     let mut app = test_app(upstream);
 
-    let (status, body) = post(
-        &mut app,
-        Some("wrong"),
-        r#"{"purpose":"p","intentKind":"k","stuck":"s","screenshotPng":"abc"}"#,
-    )
-    .await;
+    let (status, body) = post(&mut app, Some("wrong"), "{").await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let parsed: Value = serde_json::from_str(&body).unwrap();

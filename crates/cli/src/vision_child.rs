@@ -211,7 +211,7 @@ impl ManagedVisionProxy {
             bind: SocketAddr::new(decision.bind.ip(), 0),
             ..decision.clone()
         };
-        configure_vision_proxy_command(&mut cmd, &ephemeral, provider_name, profile, vision);
+        configure_vision_proxy_command(&mut cmd, &ephemeral, provider_name, profile, vision)?;
         cmd.arg("--managed");
         // stdin is the child's lifeline and stdout carries its one
         // `listening <addr>` line; stderr is inherited so it cannot fill a pipe.
@@ -285,7 +285,7 @@ pub(crate) fn configure_vision_proxy_command(
     provider_name: &str,
     profile: &VisionProviderConfig,
     vision: &VisionConfig,
-) {
+) -> Result<()> {
     cmd.arg("vision-proxy")
         .arg("--bind")
         .arg(decision.bind.to_string())
@@ -297,7 +297,11 @@ pub(crate) fn configure_vision_proxy_command(
         cmd.arg("--upstream").arg("ollama");
     } else if is_mlx {
         cmd.arg("--upstream").arg("mlx").arg("--spawn-server");
-        if let Some(url) = &vision.model_server {
+        if let Some(url) = crate::vision_readiness::resolve_model_server_url(
+            provider_name,
+            &profile.model,
+            vision.model_server.as_deref(),
+        )? {
             cmd.arg("--model-server").arg(url);
         }
     } else {
@@ -331,6 +335,7 @@ pub(crate) fn configure_vision_proxy_command(
     if let Some(python) = &vision.python {
         cmd.arg("--python").arg(python);
     }
+    Ok(())
 }
 
 impl Drop for ManagedVisionProxy {
@@ -379,7 +384,8 @@ mod tests {
                 training_data_dir: "training".into(),
                 ..VisionConfig::default()
             },
-        );
+        )
+        .unwrap();
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -415,7 +421,8 @@ mod tests {
             "mlx",
             &profile,
             &VisionConfig::default(),
-        );
+        )
+        .unwrap();
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -444,7 +451,8 @@ mod tests {
         };
         let args = |provider: &str| {
             let mut command = Command::new("bobby");
-            configure_vision_proxy_command(&mut command, &decision, provider, &profile, &vision);
+            configure_vision_proxy_command(&mut command, &decision, provider, &profile, &vision)
+                .unwrap();
             command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -477,7 +485,8 @@ mod tests {
                 text_tier: Some(text_tier.clone()),
                 ..VisionConfig::default()
             },
-        );
+        )
+        .unwrap();
         command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())

@@ -440,9 +440,11 @@ pub(crate) fn run_doctor_fix(options: DoctorFixOptions) -> Result<DoctorFixRepor
                         );
                     }
                 }
-                let readiness = crate::vision_readiness::check_provider_readiness(
+                let readiness = crate::vision_readiness::check_provider_or_model_server_readiness(
                     provider_name,
                     &profile,
+                    config.vision.model_server.as_deref(),
+                    Duration::from_secs(5),
                     &crate::vision_readiness::ReadinessOptions {
                         timeout: Duration::from_secs(45),
                         allow_download: options.download_model

@@ -2219,6 +2219,16 @@
         "expectedDestination": {
           "$ref": "#/$defs/WaitForCommand"
         },
+        "targetWaitMs": {
+          "description": "Cap polling for a missing control before a non-boundary click. Zero\ntakes one sample. Omission keeps the normal wait for late controls.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 5000
+        },
         "boundary": {
           "type": "boolean",
           "default": false

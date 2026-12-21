@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.0 - 2026-12-21
+
 ### Added
 
 - A `schemaViolation` repair carries `example`, a complete argument object the tool's advertised schema accepts.
@@ -12,23 +14,51 @@
 - `intent_detect_challenge` classifies a Turnstile widget as its own `turnstile` challenge type.
 - `[http].allow_file_urls` lets `navigate` and `workflow_start` open `file://` URLs for local previews; it is off by default.
 - `intent_submit_and_verify` fails `verificationLinkRequired` on a page that asks to confirm an email address through a link, and `confirmedOutsideExpectedState` when the page reads as a confirmation but `expectedState` missed.
-- `workflow_start` takes `callerKey`; later `screenshot`, `checkpoint_save` and `intent_submit_and_verify` results on its session carry `evidenceKey` with the key, page URL and screenshot `sha256`, and `screenshot` takes `saveAs`.
-- The TypeScript SDK accepts the `turnstile` challenge type and the `verificationLinkRequired` and `confirmedOutsideExpectedState` error codes.
+- `workflow_start` takes `callerKey`; later `screenshot`, `checkpoint_save` and `intent_submit_and_verify` results on its session carry `evidenceKey` with the key, page URL and screenshot `sha256`.
+- `screenshot` takes `saveAs` to write the image to the downloads directory, and MCP advertises the tool as write-capable.
+- `workflow_start` uses the `default` profile when `profile` is omitted, and an `intent_complete_form` field uses its name when `purpose` is omitted.
+- `intent_follow` takes `targetWaitMs` to cap the wait for a missing control before a non-boundary click.
+- MCP `tools/call` accepts `cavi-ai.xyz/structuredOnly` in `_meta` to leave out the duplicate JSON text, or `cavi-ai.xyz/compactToolText` for a short text summary.
+- The TypeScript SDK accepts the `turnstile` challenge type, candidate ordinals, the inspection `truncated` flag, and the `verificationLinkRequired` and `confirmedOutsideExpectedState` error codes.
 - A listed Chromium profile with `"systemKeychain": true` launches its Chrome with the system keychain and password store instead of the mock keychain.
-- `runtime_info.lostSessions` names the sessions and pages the previous runtime held when it stopped.
+- `runtime_info.lostSessions` names the sessions and pages the previous runtime held when it stopped, and the TypeScript and Python SDKs request it.
 - `download_url` advertises the downloads root that `saveAs` resolves against in its `saveAs` description.
 - Chromium `upload_files` on a button that opens the file chooser, with no file input in the page, sets the files on the input the chooser opens.
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
+- Chromium exposes a listed extension's approval window to an opted-in session when the session owns its opener tab or the one open tab on the site the window names. Field values stay private.
+- `[vision].corpus_mode = "structural"` writes `corpus_dir` records without screenshots.
+- `[vision].model_server` accepts `mlx-workbench` to use the server MLX Workbench saved for its Vision slot.
+- `bobby doctor` runs an image request through the configured MLX model server and reports open sessions against `[interface].max_sessions`.
+
+### Changed
+
+- A session closes after 30 minutes without a command; `[interface].idle_session_ttl_secs` sets the time and `0` turns it off.
+- `workflow_observe` requires `page:read` instead of `browser:mutate`.
+- MCP `resources/list` returns artifacts 64 at a time with `nextCursor`.
+- `workflow_run` stops every enclosing workflow on `needsReconciliation`, names the item a loop stopped at in `stoppedItem`, returns `detailsUri` for a result too large to inline, and refuses a `from` rerun after a changed earlier step, a stopped loop or an uncertain action.
+- `inspect` reads the live page in the browser instead of refetching its URL over HTTP, so pages that render after load report their current content; `[http].max_body_bytes` and the `browserFallback` execution path are removed.
 
 ### Fixed
 
-- The TypeScript SDK accepts candidate ordinals in locate and fill evidence so clients can use the retry target.
-- The Python SDK requests lost session IDs in both runtime info methods.
-- MCP advertises `screenshot` as write-capable because `saveAs` can write to disk.
+- Same-page browser actions, including navigation and emulation, run one at a time. Queued commands honor their deadlines. Reads, waits, and dialog handlers can run while an action is in progress.
+- A `selectOne` that cannot confirm its choice reports the value the combobox shows beside its empty text input, including its original casing.
+- The TypeScript SDK trims trailing slashes from the base URL in linear time.
+- Firefox diagnostics verify the complete WebSocket handshake before reporting an enrolled BiDi endpoint as live.
+- The Rust SDK package and platform binary archives include the MIT license text.
+- Chromium explains every hidden window of a listed extension in `page_list` and in `click_and_wait_for_popup` failures, including a request shown in a window that was already open, and `click_and_wait_for_popup` keeps its full timeout through MCP.
+- Rich-text `setText` verifies whitespace-equivalent paragraph text while preserving the value read from the editor.
+- Form and extraction intents use the same duplicate-field-name error message.
+- Custom listboxes omit unsupported native `selectMany` and `clear` operations from `supportedOperations`.
+- `intent_extract` reads unnamed `main` and `table` regions from role-only hints and retains purpose-based named-link matching.
+- Chromium page settlement counts initial text-only loading updates until content structure or controls appear.
+- Chromium `selectOne` keeps waiting for its option when a loading row appears alongside other options.
+- Chromium `selectOne` verifies committed single-select values when options expose `aria-selected` highlight state.
+- Chromium `selectOne` closes a menu another combobox left open over the control, and accepts an unchanged display that shows the full option label.
+- `setText` verifies the value after leaving the field and suggests `selectOne` if the page empties the field.
+- Role and ordinal targets skip an unfocusable element clipped to one pixel, such as a screen-reader-only heading.
 - Chromium `selectOne` on a framed button listbox commits the named option, not the highlighted one, and no longer reports a choice the control does not show beside hidden option text.
 - Chromium `selectOne` can pick a result from a search field’s open popup and verifies that the choice was committed.
 - Chromium `upload_files` resolves an unlabeled file input's accessibility snapshot target, named after the browser's own button text.
-- `passwordManagerFill` reports `passwordManagerSubmitted` when the password manager submits and the page moves on while the password field stays: a new URL, other form fields, or a newly opened dialog, which the result lists as a candidate.
 - `passwordManagerFill` reports `passwordManagerSubmitted` when the password manager submits and the page moves on while the password field stays or can no longer be read: a new URL, other form fields, or a newly opened dialog, which the result lists as a candidate.
 - A `passwordManagerFill` intent whose manager prompt cannot be pressed completes when the field already holds the manager's value.
 - On Chromium, `setText` and non-humanized `type_text` press Escape on a frame from another origin that takes focus from the field, then focus the field again and type.
@@ -48,6 +78,7 @@
 - A `schemaViolation` inside a nullable argument points at the broken field, so a `text` target or `nearText` hint without a matcher `kind` gets `allowedKinds` `exact`, `contains` and `regex`.
 - Chromium resolves a `css`-only target that matches no action candidate as a CSS selector, so `inspect`, `a11y_snapshot` and element `screenshot` reach landmarks, containers, class and combinator selectors.
 - Chromium element scripts that return `null` decode as null and script exceptions surface as JavaScript errors, so `control_action` on a tab, option or other element outside `form_snapshot` says it is not a form control instead of `call_js_fn_by_value returned no value`.
+- Open sessions no longer count against `browser.max_active`; `interface.max_sessions` (default 64) bounds them, so idle agents stop blocking new sessions.
 - `form_snapshot` and `control_action` read a native select's selected options past the 512-option cap, so `selectOne` on a long select verifies the chosen option.
 - The `recovery_status` output schema accepts the session listing `{sessionId, workflows}` with workflow ids, so MCP clients that validate output no longer reject it.
 - Chromium `selectOne` on a combobox whose suggestions carry no option role leaves live-region and visually hidden announcements out of the options it reads and lists.
@@ -55,6 +86,20 @@
 - `intent_enter_code` on a code field that leaves the page as the code goes in judges the code by the page that follows instead of failing `targetDetached` or `verificationFailed`.
 - Chromium `click_and_wait_for_download` associates downloads with the clicked page or its new tab and returns the finished file with `savedTo` and `sha256`.
 - The MCP tools reference names the Rust `regex` syntax of `regex` matchers and states that `download_url` `saveAs` names a file directly in the downloads directory.
+- A session's `fingerprint`, `humanize` and `extensionWindows` policy applies before its first page opens, so a session that did not opt in never gets the spoofed persona.
+- Chromium no longer enables the CDP `Runtime` domain on pages, which pages could detect through console argument serialization; execution contexts resolve on demand.
+- Chromium keeps IPC flooding protection and popup blocking on, and `evaluate_javascript` runs as a user gesture so its `window.open` still opens a popup.
+- `intent_enter_code` on split code fields verifies every digit before it reports success.
+- `intent_dismiss_obstruction` verifies that the dialog its control belongs to closed.
+- A vision text tier that is unavailable at startup is checked again after 30 seconds instead of staying off.
+- Provider health reads `degraded` when at least half of a provider's last 16 calls failed.
+- `install.sh` checks the archive's SHA-256, and a failed install or upgrade puts back every binary and bundle it had replaced.
+
+### Security
+
+- The vision proxy and MCP HTTP endpoint authenticate requests before decoding their bodies. The vision proxy accepts only its supported request objects.
+- CLI diagnostics omit session and page IDs, and intent debug output summarizes outcomes without exposing page evidence.
+- Binary builds use the triggering release tag's verified commit and the locked Rust dependency set. They bundle vision scripts from the tagged tree and run with caches disabled.
 
 ## 0.28.0 - 2026-11-23
 

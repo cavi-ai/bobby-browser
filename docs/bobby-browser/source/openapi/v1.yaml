@@ -221,6 +221,7 @@ paths:
                     fingerprint: false
                     humanize: false
                     passwordManager: false
+                    extensionWindows: false
       responses:
         "200":
           description: Created
@@ -1548,6 +1549,7 @@ components:
             fingerprint: { type: boolean }
             humanize: { type: boolean }
             passwordManager: { type: boolean }
+            extensionWindows: { type: boolean }
             visionNode: { type: string, minLength: 1, maxLength: 128 }
             engine: { type: string, enum: [chromium, firefox] }
         zigzagzig: { type: boolean }

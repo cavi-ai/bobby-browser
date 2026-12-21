@@ -1,11 +1,14 @@
 use std::{
+    io::Read,
     net::{SocketAddr, TcpStream},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use config::VisionProviderConfig;
 
 #[derive(Debug, Clone)]
@@ -569,30 +572,193 @@ fn pull_ollama_model(model: &str) -> bool {
         .is_some_and(|status| status.success())
 }
 
-/// Whether the OpenAI-compatible server holding the `mlx` model answers its
-/// models list.
+// A 64 × 64 solid green RGB image.
+pub(crate) const VISION_PROBE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x08, 0x02, 0x00, 0x00, 0x00, 0x25, 0x0b, 0xe6,
+    0x89, 0x00, 0x00, 0x00, 0x4b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0xed, 0xcf, 0x41, 0x09, 0x00,
+    0x00, 0x08, 0x00, 0xb1, 0xeb, 0x5f, 0x5a, 0x23, 0xf8, 0x16, 0x06, 0x2b, 0xb0, 0x9a, 0x7e, 0x13,
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0xb8, 0x2c,
+    0xb8, 0xec, 0xf0, 0xe2, 0x71, 0x2a, 0x53, 0x31, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+pub(crate) const WORKBENCH_MODEL_SERVER: &str = "mlx-workbench";
+
+#[derive(serde::Deserialize)]
+struct WorkbenchFleet {
+    slots: Vec<WorkbenchSlot>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkbenchSlot {
+    role: Option<String>,
+    enabled: bool,
+    port: NonZeroU16,
+    model_path: String,
+    #[serde(rename = "apiKeySHA256")]
+    api_key_digest: Option<serde::de::IgnoredAny>,
+}
+
+pub(crate) fn resolve_model_server_url(
+    provider: &str,
+    model: &str,
+    configured: Option<&str>,
+) -> Result<Option<String>> {
+    if !provider.eq_ignore_ascii_case("mlx") {
+        return Ok(None);
+    }
+    if configured != Some(WORKBENCH_MODEL_SERVER) {
+        return Ok(configured.map(str::to_owned));
+    }
+    let path = dirs::data_dir()
+        .context("user application data directory is unavailable")?
+        .join("mlx-workbench/endpoint-fleet.json");
+    workbench_model_server_url(&path, model).map(Some)
+}
+
+fn workbench_model_server_url(path: &Path, model: &str) -> Result<String> {
+    const MAX_FLEET_BYTES: u64 = 256 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_FLEET_BYTES + 1).read_to_end(&mut bytes))
+        .context("could not read the saved MLX Workbench endpoint fleet")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FLEET_BYTES,
+        "saved MLX Workbench endpoint fleet is too large"
+    );
+    let [fleet]: [WorkbenchFleet; 1] =
+        serde_json::from_slice(&bytes).context("invalid saved MLX Workbench endpoint fleet")?;
+    let mut slots = fleet
+        .slots
+        .iter()
+        .filter(|slot| slot.role.as_deref() == Some("vision"));
+    let slot = slots.next().context("MLX Workbench has no Vision slot")?;
+    ensure!(
+        slots.next().is_none(),
+        "MLX Workbench has multiple Vision slots"
+    );
+    ensure!(slot.enabled, "the MLX Workbench Vision slot is disabled");
+    ensure!(
+        !model.is_empty() && slot.model_path == model,
+        "[vision.providers.mlx].model must match the MLX Workbench Vision slot's model path"
+    );
+    ensure!(
+        slot.api_key_digest.is_none(),
+        "the MLX Workbench Vision slot requires an unsupported API key"
+    );
+    ensure!(
+        fleet
+            .slots
+            .iter()
+            .filter(|entry| entry.port == slot.port)
+            .count()
+            == 1,
+        "the MLX Workbench Vision slot shares its port with another slot"
+    );
+    Ok(format!("http://127.0.0.1:{}", slot.port))
+}
+
+pub(crate) fn check_provider_or_model_server_readiness(
+    provider: &str,
+    profile: &VisionProviderConfig,
+    model_server: Option<&str>,
+    model_server_timeout: Duration,
+    options: &ReadinessOptions,
+) -> Result<ReadinessOutcome> {
+    match resolve_model_server_url(provider, &profile.model, model_server)? {
+        Some(url) => Ok(check_model_server_readiness(
+            &url,
+            &profile.model,
+            model_server_timeout,
+        )),
+        None => check_provider_readiness(provider, profile, options),
+    }
+}
+
 pub(crate) fn check_model_server_readiness(
     url: &str,
     model: &str,
     timeout: Duration,
 ) -> ReadinessOutcome {
-    let server = VisionProviderConfig {
-        base_url: format!("{}/v1", url.trim().trim_end_matches('/')),
-        model: model.to_owned(),
-        api_key_env: None,
-    };
-    match openai_compatible_models_probe("mlx", &server, None, timeout) {
-        ProbeResult::Reachable { .. } => ReadinessOutcome::Ready {
+    let endpoint = format!("{}/v1/chat/completions", url.trim().trim_end_matches('/'));
+    let model_name = model.to_owned();
+    let probe = std::thread::spawn(move || probe_model_inference(&endpoint, &model_name, timeout))
+        .join()
+        .unwrap_or_else(|_| Err("model inference probe stopped unexpectedly".into()));
+    match probe {
+        Ok(()) => ReadinessOutcome::Ready {
             provider: "mlx".to_owned(),
             model: model.to_owned(),
         },
-        ProbeResult::Unreachable => ReadinessOutcome::NeedsAction {
+        Err(detail) => ReadinessOutcome::NeedsAction {
             provider: "mlx".to_owned(),
             model: model.to_owned(),
-            detail: format!(
-                "model server is not reachable at {url}; start it, for example with `mlx-agent serve`"
-            ),
+            detail,
         },
+    }
+}
+
+fn probe_model_inference(endpoint: &str, model: &str, timeout: Duration) -> Result<(), String> {
+    const RESPONSE_LIMIT: u64 = 64 * 1024;
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if endpoint_socket(endpoint).is_some_and(|address| address.ip().is_loopback()) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|_| "could not build the model inference probe")?;
+    let image = format!("data:image/png;base64,{}", BASE64.encode(VISION_PROBE_PNG));
+    let response = client
+        .post(endpoint)
+        .json(&serde_json::json!({
+            "model":model,"max_tokens":16,"temperature":0,
+            "messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":image}},
+                {"type":"text","text":"What color fills this image? Reply with just the color."}
+            ]}]
+        }))
+        .send()
+        .map_err(|error| {
+            if error.is_timeout() {
+                "model server inference timed out"
+            } else {
+                "model server is not reachable at the configured endpoint"
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "model server inference returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(RESPONSE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "model server inference response could not be read")?;
+    if bytes.len() as u64 > RESPONSE_LIMIT {
+        return Err("model server inference response exceeded the probe limit".into());
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "model server inference returned invalid JSON")?;
+    if reply
+        .pointer("/choices/0/message/content")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|content| {
+            content
+                .trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                .eq_ignore_ascii_case("green")
+        })
+    {
+        Ok(())
+    } else {
+        Err("model server did not identify the color of the probe image".into())
     }
 }
 
@@ -662,6 +828,36 @@ mod tests {
     use super::*;
     use config::VisionProviderConfig;
     use std::time::Duration;
+
+    #[test]
+    fn workbench_model_server_rejects_invalid_vision_slots() {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("endpoint-fleet.json");
+        let model = "/models/vision";
+        let vision = json!({"role": "vision", "enabled": true, "port": 20001, "modelPath": model});
+        let save_slots = |slots| {
+            std::fs::write(&path, json!([{"slots": slots}]).to_string()).unwrap();
+        };
+        assert!(workbench_model_server_url(&path, model).is_err());
+        save_slots(vec![vision.clone()]);
+        assert!(workbench_model_server_url(&path, "/other/vision").is_err());
+        save_slots(vec![vision.clone(), vision.clone()]);
+        assert!(workbench_model_server_url(&path, model).is_err());
+        for (field, value) in [
+            ("role", json!("general")),
+            ("enabled", json!(false)),
+            ("port", json!(0)),
+            ("port", json!(65536)),
+            ("apiKeySHA256", json!("digest")),
+        ] {
+            let mut slot = vision.clone();
+            slot[field] = value;
+            save_slots(vec![slot]);
+            assert!(workbench_model_server_url(&path, model).is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn vision_readiness_cache_requires_model_and_preprocessor_configs() {
@@ -860,6 +1056,54 @@ mod tests {
             "{outcome:?}"
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_server_must_complete_the_configured_vision_request() {
+        use test_site::{FixtureSite, Route};
+        let model_path = "/v1/models";
+        let completion_path = "/v1/chat/completions";
+        for (body, ready) in [
+            (r#"{"choices":[]}"#, false),
+            (r#"{"choices":[{"message":{"content":"OK"}}]}"#, false),
+            (r#"{"choices":[{"message":{"content":"Blue"}}]}"#, false),
+            (r#"{"choices":[{"message":{"content":"Green."}}]}"#, true),
+        ] {
+            let site = FixtureSite::spawn(vec![
+                (
+                    model_path,
+                    Route::Raw {
+                        content_type: "application/json",
+                        body: r#"{"data":[{"id":"test/vision-model"}]}"#.into(),
+                    },
+                ),
+                (
+                    completion_path,
+                    Route::Raw {
+                        content_type: "application/json",
+                        body: body.into(),
+                    },
+                ),
+            ])
+            .await;
+            let outcome = check_model_server_readiness(
+                &site.url(""),
+                "test/vision-model",
+                Duration::from_secs(2),
+            );
+            assert_eq!(
+                matches!(outcome, ReadinessOutcome::Ready { .. }),
+                ready,
+                "{outcome:?}"
+            );
+            let bodies = site.bodies(completion_path);
+            assert_eq!(bodies.len(), 1);
+            let request: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+            assert_eq!(request["model"], "test/vision-model");
+            assert!(request["messages"][0]["content"][0]["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")));
+        }
     }
 
     #[test]

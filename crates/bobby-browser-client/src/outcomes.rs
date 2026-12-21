@@ -894,10 +894,12 @@ pub enum ExecutionPath {
     DirectHttp,
     #[serde(alias = "chromium")]
     Browser,
+    // Historical evidence can still be returned by command recovery.
     #[serde(alias = "chromiumFallback")]
     BrowserFallback,
 }
 
+// Preserve the historical reasons when replaying stored outcomes and checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

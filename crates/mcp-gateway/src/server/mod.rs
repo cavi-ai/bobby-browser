@@ -23,8 +23,8 @@ use tokio::{
 };
 
 use crate::catalog::{
-    descriptor, required_capabilities, required_operation, tool_annotations, tool_description,
-    tool_title,
+    descriptor, legacy_observation_grant, required_capabilities, required_operation,
+    tool_annotations, tool_description, tool_title,
 };
 use crate::notify::{tools_list_changed_frame, NotificationSink};
 use crate::protocol::{
@@ -50,6 +50,7 @@ mod dispatch_primitives;
 mod dispatch_workflow;
 mod dispatch_workflow_run;
 mod tool_dispatch;
+mod workflow_outcome;
 
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
 /// Only the error text starting at this marker may cross the MCP boundary
@@ -78,6 +79,8 @@ const MAX_PENDING_NOTIFICATION_WRITES: usize = 64;
 /// notification branch, so one client pipelining `tools/call` frames without
 /// reading responses cannot grow `pending` without limit.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+const STRUCTURED_ONLY_EXTENSION: &str = "cavi-ai.xyz/structuredOnly";
+const COMPACT_TOOL_TEXT_EXTENSION: &str = "cavi-ai.xyz/compactToolText";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
@@ -89,29 +92,27 @@ enum Lifecycle {
 fn workflow_call_class(name: &str) -> observability::WorkflowCallClass {
     use observability::WorkflowCallClass;
 
-    if name.starts_with("job_") {
-        WorkflowCallClass::Job
-    } else if name.starts_with("artifact_") || name == "download_url" {
-        WorkflowCallClass::Artifact
-    } else if name.contains("recover") || name.contains("checkpoint") {
-        WorkflowCallClass::Recovery
-    } else if matches!(
-        name,
-        "fill_and_submit_form" | "extract_structured" | "workflow_observe"
-    ) {
-        WorkflowCallClass::CompositeWorkflow
-    } else if matches!(name, "runtime_info" | "session_create" | "session_close") {
-        WorkflowCallClass::Lifecycle
-    } else if name.ends_with("_list") || name == "tools_search" {
-        WorkflowCallClass::Discovery
-    } else if name.starts_with("context_")
-        || name.starts_with("events_")
-        || name.contains("snapshot")
-        || matches!(name, "page_get" | "network_log")
-    {
-        WorkflowCallClass::Read
-    } else {
-        WorkflowCallClass::Mutation
+    match name {
+        "job_submit" | "job_status" | "job_cancel" => WorkflowCallClass::Job,
+        "download_url" | "click_and_wait_for_download" | "pdf" | "screenshot" => {
+            WorkflowCallClass::Artifact
+        }
+        "checkpoint_save" | "recovery_status" | "workflow_recover" => WorkflowCallClass::Recovery,
+        "workflow_run"
+        | "workflow_observe"
+        | "intent_complete_form"
+        | "intent_submit_and_verify"
+        | "intent_follow"
+        | "intent_extract"
+        | "extract_structured" => WorkflowCallClass::CompositeWorkflow,
+        "runtime_info" | "workflow_start" | "session_create" | "session_close" | "page_open"
+        | "page_close" => WorkflowCallClass::Lifecycle,
+        "session_list" | "page_list" | "toolset_select" => WorkflowCallClass::Discovery,
+        "network_log" => WorkflowCallClass::Read,
+        _ if crate::catalog::descriptor(name).is_some_and(|tool| tool.read_only) => {
+            WorkflowCallClass::Read
+        }
+        _ => WorkflowCallClass::Mutation,
     }
 }
 
@@ -289,7 +290,8 @@ pub struct Server {
     /// Directories `workflow_run` reads workflow files from.
     workflow_dirs: Vec<std::path::PathBuf>,
     /// Recent file-workflow runs, for reruns with `runId` and `from`.
-    workflow_runs: std::sync::Mutex<std::collections::VecDeque<dispatch_workflow_run::StoredRun>>,
+    workflow_runs:
+        std::sync::Mutex<std::collections::VecDeque<Arc<dispatch_workflow_run::StoredRun>>>,
 }
 
 impl Server {
@@ -309,9 +311,8 @@ impl Server {
     ) -> Self {
         let handle = runtime.capability_handle();
         let operational_metrics = runtime.operational_metrics();
-        let mut server = Self::for_interface(runtime, handle, events, resources);
-        server.operational_metrics = Some(operational_metrics);
-        server
+        Self::for_interface(runtime, handle, events, resources)
+            .with_operational_metrics(Some(operational_metrics))
     }
 
     pub fn for_interface(
@@ -350,6 +351,14 @@ impl Server {
     /// Directories whose `<name>.json` files `workflow_run` runs by name.
     pub fn with_workflow_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.workflow_dirs = dirs;
+        self
+    }
+
+    pub fn with_operational_metrics(
+        mut self,
+        metrics: Option<observability::OperationalMetrics>,
+    ) -> Self {
+        self.operational_metrics = metrics;
         self
     }
 
@@ -407,6 +416,14 @@ impl Server {
     }
 
     pub async fn handle_message(&self, message: Value) -> Option<Value> {
+        self.handle_message_with_text_default(message, false).await
+    }
+
+    async fn handle_message_with_text_default(
+        &self,
+        message: Value,
+        compact_default: bool,
+    ) -> Option<Value> {
         let Some(object) = message.as_object() else {
             return Some(error(Value::Null, INVALID_REQUEST, "Invalid Request", None));
         };
@@ -468,6 +485,10 @@ impl Server {
             // that already completed its handshake stays ready.
             self.pending_cancellations.lock().await.clear();
             self.workflow_handles.reset();
+            self.workflow_runs
+                .lock()
+                .expect("workflow runs lock")
+                .clear();
             self.boundary_executions.lock().await.clear();
             if *lifecycle != Lifecycle::Ready {
                 *lifecycle = Lifecycle::AwaitingInitializedNotification;
@@ -478,6 +499,10 @@ impl Server {
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
+                            "experimental": {
+                                (STRUCTURED_ONLY_EXTENSION): {},
+                                (COMPACT_TOOL_TEXT_EXTENSION): {}
+                            },
                             "tools": {"listChanged": true},
                             "resources": {"subscribe": false, "listChanged": false},
                             "prompts": {"listChanged": false}
@@ -560,7 +585,13 @@ impl Server {
         if self.shutting_down.load(Ordering::Acquire) {
             cancelled.notify_one();
         }
-        let response = tokio::select! {
+        let meta = params.get("_meta");
+        let enabled = |key| meta.and_then(|meta| meta.get(key)).and_then(Value::as_bool);
+        let is_workflow = method == "tools/call" && params["name"] == "workflow_run";
+        let tool_text = (method == "tools/call"
+            && enabled(STRUCTURED_ONLY_EXTENSION) != Some(true))
+        .then(|| enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default));
+        let mut response = tokio::select! {
             biased;
             response = self.dispatch_request(id.clone(), method, params) => response,
             () = cancelled.notified() => error(
@@ -571,6 +602,11 @@ impl Server {
             ),
         };
         self.in_flight.lock().await.remove(&key);
+        crate::response_projection::apply_text(&mut response, tool_text);
+        if is_workflow && crate::response_projection::exceeds(&response, MAX_FRAME_BYTES) {
+            let details = self.workflow_details_uri(&response["result"]["structuredContent"]);
+            crate::response_projection::limit_workflow(&mut response, details, tool_text);
+        }
         Some(response)
     }
 
@@ -583,7 +619,10 @@ impl Server {
             "ping" if empty_object(&params) => self.authenticated_empty(id, json!({})),
             "ping" => error(id, INVALID_PARAMS, "Invalid params", None),
             "tools/list" => self.list_tools(id, params),
-            "tools/call" => self.call_tool(id, params).await,
+            "tools/call" => {
+                self.call_tool(id, params, self.operational_metrics.as_ref())
+                    .await
+            }
             "resources/list" => self.list_resources(id, params).await,
             "resources/read" => self.read_resource(id, params).await,
             "prompts/list" => self.list_prompts(id, params),
@@ -659,6 +698,7 @@ impl Server {
         > = FuturesUnordered::new();
         let mut notifications = self.notifications.subscribe().await;
         let mut notifications_open = true;
+        let mut compact_tool_text = false;
         // Notification writes are queued, not awaited inline, so a client that
         // stops draining stdout cannot stall the read loop and deadlock the
         // session. Notifications arrive unbidden, so they need the cap that the
@@ -719,18 +759,29 @@ impl Server {
                                     .get("method")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                let serialize = matches!(
-                                    method,
-                                    "initialize" | "notifications/initialized"
-                                ) || *self.lifecycle.lock().await != Lifecycle::Ready;
+                                let initializing = method == "initialize";
+                                let serialize = initializing
+                                    || method == "notifications/initialized"
+                                    || *self.lifecycle.lock().await != Lifecycle::Ready;
                                 if serialize {
-                                    let response = self.handle_message(message).await;
+                                    let compact_requested = initializing
+                                        && message["params"]["capabilities"]["experimental"]
+                                            [COMPACT_TOOL_TEXT_EXTENSION]
+                                            .is_object();
+                                    let response = self
+                                        .handle_message_with_text_default(message, compact_tool_text)
+                                        .await;
+                                    if initializing && response.as_ref().is_some_and(|r| r.get("result").is_some()) {
+                                        compact_tool_text = compact_requested;
+                                    }
                                     write_response(&output, response).await?;
                                     None
                                 } else {
                                     let output = output.clone();
                                     pending.push(Box::pin(async move {
-                                        let response = self.handle_message(message).await;
+                                        let response = self
+                                            .handle_message_with_text_default(message, compact_tool_text)
+                                            .await;
                                         write_response(&output, response).await
                                     }));
                                     if let Some(Some(result)) = pending.next().now_or_never() {
@@ -823,6 +874,7 @@ impl Server {
             if required
                 .iter()
                 .all(|capability| capabilities.contains(*capability))
+                || legacy_observation_grant(name, &capabilities)
             {
                 let mut input_schema = advertised_tool_schema_for_capabilities(name, &capabilities);
                 apply_runtime_tool_limits(
@@ -880,9 +932,10 @@ impl Server {
     }
 
     async fn list_resources(&self, id: Value, params: Value) -> Value {
-        if !valid_initial_list_params(&params) {
-            return error(id, INVALID_PARAMS, "Invalid params", None);
-        }
+        let ListParams { cursor, .. } = match bounded_parse(params) {
+            Ok(params) => params,
+            Err(()) => return error(id, INVALID_PARAMS, "Invalid params", None),
+        };
         // The static bobby:// documents (capabilities, failure taxonomy,
         // intents, primitives) are repair documentation: a principal that
         // merely lacks artifact:read still reads them, because an agent that
@@ -890,41 +943,50 @@ impl Server {
         // principal that fails to authenticate at all (revoked, expired) is
         // denied like anywhere else. Live artifact:// entries stay gated.
         let context = self.request_context();
-        let artifact_entries = match self
+        let (artifact_ids, next_cursor) = match self
             .authorization
             .authorize(&context, types::InterfaceOperation::ReadArtifact)
         {
-            Ok(()) => self
+            Ok(()) => match self
                 .resources
-                .list()
+                .list_page(self.handle.principal_id(), cursor.as_deref())
                 .await
-                .into_iter()
-                .map(|artifact_id| {
-                    json!({
-                        "uri":format!("artifact://{artifact_id}"),
-                        "name":format!("artifact-{artifact_id}"),
-                        "description":"Authenticated runtime artifact"
-                    })
-                })
-                .collect::<Vec<_>>(),
-            Err(error) if error.code == types::InterfaceErrorCode::MissingCapability => Vec::new(),
+            {
+                Some(page) => page,
+                None => return error(id, INVALID_PARAMS, "Invalid params", None),
+            },
+            Err(error)
+                if error.code == types::InterfaceErrorCode::MissingCapability
+                    && cursor.is_none() =>
+            {
+                (Vec::new(), None)
+            }
             Err(error) => return interface_error_response(id, error),
         };
-        let workflow_entries = [
-            json!({"uri":crate::workflows::WORKFLOWS_URI,"name":"Workflows",
-                   "description":"Built-in and file workflows with their inputs; workflow_run runs one by name."}),
-            json!({"uri":crate::workflows::WORKFLOW_SCHEMA_URI,"name":"Workflow file schema",
-                   "description":"The JSON Schema of a workflow file."}),
-        ];
-        let resources = static_resources()
-            .iter()
-            .map(
+        let mut resources = Vec::new();
+        if cursor.is_none() {
+            resources.extend(static_resources().iter().map(
                 |(uri, name, description)| json!({"uri":uri,"name":name,"description":description}),
-            )
-            .chain(workflow_entries)
-            .chain(artifact_entries)
-            .collect::<Vec<_>>();
-        success(id, json!({"resources":resources}))
+            ));
+            resources.extend([
+                json!({"uri":crate::workflows::WORKFLOWS_URI,"name":"Workflows",
+                       "description":"Built-in and file workflows with their inputs; workflow_run runs one by name."}),
+                json!({"uri":crate::workflows::WORKFLOW_SCHEMA_URI,"name":"Workflow file schema",
+                       "description":"The JSON Schema of a workflow file."}),
+            ]);
+        }
+        resources.extend(artifact_ids.into_iter().map(|id| {
+            json!({
+                "uri":format!("artifact://{id}"),
+                "name":format!("artifact-{id}"),
+                "description":"Authenticated runtime artifact"
+            })
+        }));
+        let mut result = json!({"resources":resources});
+        if let Some(cursor) = next_cursor {
+            result["nextCursor"] = json!(cursor);
+        }
+        success(id, result)
     }
 
     async fn read_resource(&self, id: Value, params: Value) -> Value {
@@ -932,6 +994,12 @@ impl Server {
             Ok(input) => input,
             Err(()) => return error(id, INVALID_PARAMS, "Invalid params", None),
         };
+        if let Some(page) = self.workflow_details(&input.uri) {
+            return success(
+                id,
+                json!({"contents":[{"uri":input.uri,"mimeType":"application/json","text":page.to_string()}]}),
+            );
+        }
         if let Some(text) = crate::workflows::resource_text(&self.workflow_dirs, &input.uri) {
             let context = self.request_context();
             if let Err(error) = self
@@ -1026,7 +1094,12 @@ impl Server {
         response
     }
 
-    async fn call_tool(&self, id: Value, params: Value) -> Value {
+    async fn call_tool(
+        &self,
+        id: Value,
+        params: Value,
+        metrics: Option<&observability::OperationalMetrics>,
+    ) -> Value {
         let identity_context = self.request_context();
         if let Err(interface_error) = self.authorization.validate(&identity_context) {
             return interface_error_response(id, interface_error);
@@ -1059,6 +1132,9 @@ impl Server {
             let Some(toolset) = crate::toolset::Toolset::parse(&input.toolset) else {
                 return invalid_params_reason(id, "malformedArguments");
             };
+            if let Some(metrics) = metrics {
+                metrics.record_workflow_call(workflow_call_class(&call.name));
+            }
             // Only notify on a real change: a client re-selecting the phase it
             // is already in should not be told to re-read an unchanged list.
             if self.set_toolset(toolset) {
@@ -1072,7 +1148,11 @@ impl Server {
         let context = self
             .handle
             .context(types::WireTimestamp::now() + Duration::from_mins(1), None);
-        let operation = required_operation(&call.name).expect("availability checked above");
+        let operation = if legacy_observation_grant(&call.name, &context.capabilities) {
+            types::InterfaceOperation::SubmitCommand
+        } else {
+            required_operation(&call.name).expect("availability checked above")
+        };
         if let Err(interface_error) = self.authorization.authorize(&context, operation) {
             return interface_error_response(id, interface_error);
         }
@@ -1105,7 +1185,7 @@ impl Server {
                 self.workflow_handles.live_binding_count(),
             );
         }
-        if let Some(metrics) = &self.operational_metrics {
+        if let Some(metrics) = metrics {
             metrics.record_workflow_call(workflow_call_class(&call.name));
         }
         // Only the MCP presentation changes: execution and journal persistence
@@ -1273,7 +1353,11 @@ impl Server {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .is_some_and(|message| message.starts_with("target resolves to a file input;"));
-        let repair = if status == Some("needsReconciliation") {
+        let repair = if status == Some("needsReconciliation")
+            && value["error"]["reconciliationRequired"] == true
+        {
+            Some(crate::repair::unresolved_outcome_repair())
+        } else if status == Some("needsReconciliation") {
             Some(crate::repair::reconciliation_repair())
         } else if candidate_limit {
             Some(crate::repair::candidate_limit_repair())
@@ -1284,26 +1368,19 @@ impl Server {
         } else if file_control {
             Some(crate::repair::file_control_repair())
         } else {
-            value.get("error").and_then(|error| {
-                let code = error.get("code").and_then(Value::as_str)?;
-                let retryable = error.get("retryable").and_then(Value::as_bool);
-                crate::repair::repair_for_failure(code, retryable)
-            })
+            crate::repair::repair_for_outcome(&value)
         };
         if let (Some(repair), Some(error)) = (repair, value.get_mut("error")) {
             if error.is_object() {
                 error["repair"] = repair;
             }
         }
-        let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
-        let trusted = self
-            .resources
-            .list()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
         let mut referenced = BTreeSet::new();
         collect_artifact_ids(&value, &mut referenced);
+        let admitted_referenced = self
+            .resources
+            .filter_admitted(self.handle.principal_id(), &referenced)
+            .await;
         let screenshot_artifacts = value
             .get("evidence")
             .and_then(Value::as_array)
@@ -1312,9 +1389,9 @@ impl Server {
             .filter(|item| item.get("kind").and_then(Value::as_str) == Some("screenshot"))
             .filter_map(|item| item.get("artifactId").and_then(Value::as_str))
             .collect::<BTreeSet<_>>();
-        let mut content = vec![json!({"type":"text","text":text})];
+        let mut content = Vec::new();
         let mut images: Vec<Vec<Value>> = Vec::new();
-        for artifact_id in referenced.intersection(&trusted) {
+        for artifact_id in &admitted_referenced {
             content.push(json!({
                 "type":"resource_link",
                 "uri":format!("artifact://{artifact_id}"),
@@ -1385,16 +1462,22 @@ impl Server {
                     | "failed"
             )
         );
-        // Images go in while the frame stays under MAX_FRAME_BYTES; the rest
-        // stay readable through their resource links.
-        let frame_len = |content: &Vec<Value>| {
-            serde_json::to_vec(&success(
-                id.clone(),
-                json!({"content":content,"structuredContent":value,"isError":is_error}),
-            ))
-            .map_or(usize::MAX, |bytes| bytes.len())
-        };
-        let mut room = MAX_FRAME_BYTES.saturating_sub(frame_len(&content));
+        let mut response = success(
+            id,
+            json!({"content":[],"structuredContent":null,"isError":is_error}),
+        );
+        response["result"]["content"] = Value::Array(content);
+        response["result"]["structuredContent"] = value;
+        if images.is_empty() {
+            return response;
+        }
+        crate::response_projection::prepend_json_text(&mut response);
+        let mut room = MAX_FRAME_BYTES
+            .saturating_sub(serde_json::to_vec(&response).map_or(usize::MAX, |bytes| bytes.len()));
+        let content = response["result"]["content"]
+            .as_array_mut()
+            .expect("tool content array");
+        content.remove(0);
         for group in images {
             let size = group
                 .iter()
@@ -1405,14 +1488,7 @@ impl Server {
                 content.extend(group);
             }
         }
-        success(
-            id,
-            json!({
-                "content":content,
-                "structuredContent":value,
-                "isError":is_error
-            }),
-        )
+        response
     }
 
     /// Record that a Boundary submit completed within a workflow at the
@@ -1609,16 +1685,18 @@ impl Server {
         Ok(value)
     }
 
-    async fn submit_envelope(
-        &self,
+    // A file workflow enters the dispatcher again for every step. Keep the
+    // submission future off the dispatcher stack, including in debug builds
+    // where each intent arm reserves its own submission slot.
+    fn submit_envelope<'a>(
+        &'a self,
         context: types::RequestContext,
         envelope: types::CommandEnvelope,
-        handle: Option<&str>,
+        handle: Option<&'a str>,
         tool: &str,
-    ) -> interface_core::InterfaceResult<Value> {
+    ) -> Pin<Box<impl Future<Output = interface_core::InterfaceResult<Value>> + Send + 'a>> {
         let retry_on_opener = descriptor(tool).is_some_and(|tool| tool.read_only);
-        self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener)
-            .await
+        Box::pin(self.submit_envelope_with_popup_retry(context, envelope, handle, retry_on_opener))
     }
 
     /// The closed-page rule: when `handle` names a workflow binding and this
@@ -1743,6 +1821,7 @@ impl Server {
             required
                 .iter()
                 .all(|capability| capabilities.contains(*capability))
+                || legacy_observation_grant(name, &capabilities)
         })
     }
 
@@ -2390,7 +2469,7 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
         .ok()
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "internal".to_owned());
-    let mut diagnostic = match interface_error.required_capability {
+    let diagnostic = match interface_error.required_capability {
         Some(capability) => format!(
             "Runtime interface error: {code} (requires {})",
             capability.as_str()
@@ -2400,18 +2479,11 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
     // MCP clients are external agents: the message may carry secrets, so only
     // an allowlisted, operator-actionable diagnostic crosses this boundary.
     let safe_diagnostic = browser_launch_diagnostic(&interface_error.message);
-    // Hosts commonly render only `error.message`, so an allowlisted diagnostic
-    // parked in `data` reaches no one. Carry it on the message too, or the
-    // agent sees a bare code that blames its arguments for an environment fault.
-    if let Some(safe_diagnostic) = safe_diagnostic.as_deref() {
-        diagnostic.push_str(": ");
-        diagnostic.push_str(safe_diagnostic);
-    }
     interface_error.message = "runtime interface request failed".to_owned();
-    let repair = if safe_diagnostic.is_some() {
-        crate::repair::browser_launch_repair()
-    } else if interface_error.reconciliation_required {
+    let repair = if interface_error.reconciliation_required {
         crate::repair::unresolved_outcome_repair()
+    } else if safe_diagnostic.is_some() {
+        crate::repair::browser_launch_repair()
     } else {
         crate::repair::repair_for_code(&code)
             .unwrap_or_else(|| crate::repair::repair_for_rpc_code(INTERFACE_ERROR))
@@ -2508,25 +2580,6 @@ fn attach_evidence_key(response: &mut Value, caller_key: &str) {
         .cloned()
         .unwrap_or(Value::Null);
     outcome["evidenceKey"] = json!({"callerKey": caller_key, "url": url, "sha256": sha256});
-    sync_structured_text(response);
-}
-
-/// Keeps the text block identical to `structuredContent` after a change.
-fn sync_structured_text(response: &mut Value) {
-    let Some(result) = response.get_mut("result") else {
-        return;
-    };
-    let Some(text) = result.get("structuredContent").map(Value::to_string) else {
-        return;
-    };
-    if let Some(block) = result
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-        .and_then(|content| content.first_mut())
-        .filter(|block| block["type"] == "text")
-    {
-        block["text"] = Value::String(text);
-    }
 }
 
 fn collect_artifact_ids(value: &Value, found: &mut BTreeSet<String>) {
@@ -2627,6 +2680,9 @@ fn requested_wait_ms(command: &types::RuntimeCommand) -> Option<u64> {
         }
         RuntimeCommand::Primitive(Primitive::WaitFor(command)) => Some(command.timeout_ms),
         RuntimeCommand::Primitive(Primitive::Navigate(command)) => Some(command.timeout_ms),
+        RuntimeCommand::Primitive(Primitive::ClickAndWaitForPopup(command)) => {
+            Some(command.timeout_ms)
+        }
         _ => None,
     }
 }
@@ -2918,7 +2974,21 @@ mod tests {
                 "timeoutMs":90_000
             }}))
             .expect("wait_for command");
-        let (_, envelope) = primitive_envelope(context(), session, Some(page), None, wait_for);
+        let (_, envelope) = primitive_envelope(
+            context(),
+            session.clone(),
+            Some(page.clone()),
+            None,
+            wait_for,
+        );
+        assert!(envelope.deadline >= before + Duration::from_millis(90_000));
+        let popup: types::PrimitiveCommand =
+            serde_json::from_value(json!({"kind":"clickAndWaitForPopup","input":{
+                "selector":"#connect",
+                "timeoutMs":90_000
+            }}))
+            .expect("popup command");
+        let (_, envelope) = primitive_envelope(context(), session, Some(page), None, popup);
         assert!(envelope.deadline >= before + Duration::from_millis(90_000));
         let (_, envelope) = intent_envelope(
             context(),
@@ -3027,6 +3097,13 @@ mod tests {
         let conflict = interface_error_response(json!(10), error(false));
         let message = conflict["error"]["message"].as_str().unwrap();
         assert!(message.contains("Mint a fresh"), "{message}");
+
+        let mut launch = error(true);
+        launch.message = format!("{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} {}", "x".repeat(2048));
+        let unresolved = interface_error_response(json!(11), launch);
+        let message = unresolved["error"]["message"].as_str().unwrap();
+        assert!(message.len() <= MAX_INTERFACE_ERROR_MESSAGE_BYTES);
+        assert!(message.contains("Do not retry"), "{message}");
     }
 
     #[test]
@@ -3055,7 +3132,7 @@ mod tests {
     #[test]
     fn interface_error_message_carries_the_allowlisted_diagnostic_and_repair_action() {
         let diagnostic = format!(
-            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} failed to bind companion server on 127.0.0.1:9876 (Address already in use); run `bobby doctor`"
+            "{BROWSER_LAUNCH_DIAGNOSTIC_PREFIX} Timeout while resolving websocket URL from browser process"
         );
         let response = interface_error_response(
             json!(9),
@@ -3072,7 +3149,8 @@ mod tests {
             },
         );
         let message = response["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&diagnostic), "{message}");
+        assert_eq!(message.matches(&diagnostic).count(), 1, "{message}");
+        assert!(!message.contains("Firefox"), "{message}");
         let repair_action = crate::repair::browser_launch_repair()["action"]
             .as_str()
             .unwrap()

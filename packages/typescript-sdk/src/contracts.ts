@@ -18,11 +18,11 @@ export interface StorageIntegrityIssue { store: "commandIdempotency" | "lifecycl
 /** A session that ended when its runtime stopped, with the pages it held. */
 export interface LostSession { sessionId: string; pageIds: string[]; }
 export interface RuntimeInfo { engineScope?: "chromium" | "firefox" | "webKit"; storageIntegrity?: StorageIntegrityIssue[]; /** Sessions the previous runtime held when it stopped. */ lostSessions?: LostSession[]; version: string; capabilities: string[]; active_sessions: number; queued_jobs: number; uptime_ms: number; visionProposeBudgetMs?: number; /** Process-local operational metrics; nested counters stay opaque to this contract. */ operationalMetrics?: Record<string, JsonValue>; /** Present when a vision provider is configured. */ providerHealth?: ProviderHealthSnapshot[]; }
-export interface SessionState { id: Id; profile: string; proxy: string | null; page_ids: Id[]; created_at: string; last_used_at: string; execution_policy: { javascriptEvaluation: boolean; visionAssist: boolean; fingerprint: boolean; humanize: boolean; passwordManager: boolean; visionNode?: string; /** Browser engine for this session. */ engine?: "chromium" | "firefox" }; /** Present iff true: a godmode session running the ZigZagZig recovery ladder. */ zigzagzig?: boolean; }
+export interface SessionState { id: Id; profile: string; proxy: string | null; page_ids: Id[]; created_at: string; last_used_at: string; execution_policy: { javascriptEvaluation: boolean; visionAssist: boolean; fingerprint: boolean; humanize: boolean; passwordManager: boolean; extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session. */ engine?: "chromium" | "firefox" }; /** Present iff true: a godmode session running the ZigZagZig recovery ladder. */ zigzagzig?: boolean; }
 export type PageMode = "Document" | "Interactive" | "Render";
 export interface PageState { id: Id; session_id: Id; url: string | null; mode: PageMode; ready_state: string; pending_requests: number; }
 /** Session execution policy. Omitted fields default to denied. */
-export interface ExecutionPolicy { javascriptEvaluation?: boolean; visionAssist?: boolean; fingerprint?: boolean; humanize?: boolean; passwordManager?: boolean; visionNode?: string; /** Browser engine for this session; omitted uses the runtime's default. */ engine?: "chromium" | "firefox"; }
+export interface ExecutionPolicy { javascriptEvaluation?: boolean; visionAssist?: boolean; fingerprint?: boolean; humanize?: boolean; passwordManager?: boolean; /** Read and press windows opened by the extensions the operator listed for this browser. */ extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session; omitted uses the runtime's default. */ engine?: "chromium" | "firefox"; }
 export interface CreateSessionRequest { profile: string; proxy: string | null; executionPolicy?: ExecutionPolicy; /** Godmode session: every capability on + the ZigZagZig recovery ladder on every page-bound command. */ zigzagzig?: boolean; }
 export interface OpenPageRequest { session_id: Id; }
 
@@ -345,10 +345,12 @@ export interface WaitForStateIntent { condition: WaitCondition; timeoutMs: numbe
  * Follow a control and wait for the destination.
  * MCP `intent_follow` accepts exactly one of `expectedState` or `expectedDestination` (both spellings are accepted; both or neither is rejected).
  * This wire command records that wait as `expectedDestination`.
+ * For non-boundary follows, `targetWaitMs` caps the wait for the control
+ * (0–5000 ms). Zero checks once. Destination verification keeps its own timeout.
  * Set `boundary` when activation may mutate state or trigger a side effect
  * (same meaning as {@link ClickCommand.boundary}).
  */
-export interface FollowIntent { purpose: string; hints?: IntentHints; expectedDestination: WaitForCommand; boundary?: boolean; }
+export interface FollowIntent { purpose: string; hints?: IntentHints; expectedDestination: WaitForCommand; boundary?: boolean; targetWaitMs?: number; }
 /**
  * Dismiss an obstruction (overlay, cookie banner, etc.).
  * Always treated as reconciliable; verification (target detached or hidden)

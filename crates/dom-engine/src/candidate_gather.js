@@ -62,7 +62,9 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
       const id=stamped&&/^bobby-\d+-\d+$/.test(stamped)&&!stamps.has(stamped)?stamped:prefix+(++n);
       if(prefix){stamps.add(id);if(id!==stamped)element.setAttribute('data-bobby-target',id);}
       const style=getComputedStyle(element), rect=element.getBoundingClientRect();
-      const visible=style.visibility!=='hidden'&&style.display!=='none'&&rect.width>0&&rect.height>0;
+      // An unfocusable element clipped to a pixel is text for screen readers only.
+      const visible=style.visibility!=='hidden'&&style.display!=='none'&&rect.width>0&&rect.height>0&&
+        !(rect.width<=1&&rect.height<=1&&element.tabIndex<0);
       const tag=element.localName;
       const role=element.getAttribute('role')||implicitRole(element);
       const rawLabel=element.labels?.length ? controlLabel(element) : null;
@@ -81,6 +83,10 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
         for(const attribute of element.attributes)
           if(['id','name','type','src','href','placeholder','autocomplete','pattern','min','max','step','multiple','aria-invalid','aria-label','title'].includes(attribute.name)||attribute.name.startsWith('data-'))
             attributes[attribute.name]=attribute.value;
+        // The native link URL includes the document base, query and fragment.
+        // Resolve it on each gather, including the final click recheck.
+        if(options.absoluteLinks&&tag==='a'&&element.hasAttribute('href')&&typeof element.href==='string')
+          attributes.href=element.href;
         for(const booleanName of ['required','readonly','checked','multiple'])
           if(element[booleanName]===true)attributes[booleanName]='true';
       }

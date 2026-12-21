@@ -311,13 +311,7 @@ pub(in crate::doctor) fn record_jobs_queue(
         Ok(response) if response.status.is_success() => {
             match serde_json::from_str::<types::RuntimeInfo>(&response.body) {
                 Ok(info) => {
-                    report.ok(
-                        "jobs-queue",
-                        format!(
-                            "queued_jobs={} · sessions={} · uptime_ms={}",
-                            info.queued_jobs, info.active_sessions, info.uptime_ms
-                        ),
-                    );
+                    record_runtime_capacity(report, &info, config);
                     Some(info)
                 }
                 Err(error) => {
@@ -337,6 +331,31 @@ pub(in crate::doctor) fn record_jobs_queue(
             report.warn("jobs-queue", format!("{error:#}"));
             None
         }
+    }
+}
+
+fn record_runtime_capacity(
+    report: &mut DoctorReport,
+    info: &types::RuntimeInfo,
+    config: &AppConfig,
+) {
+    let max_sessions = config.interface.max_sessions;
+    let summary = format!(
+        "queued_jobs={} · sessions={}/{} · uptime_ms={}",
+        info.queued_jobs, info.active_sessions, max_sessions, info.uptime_ms
+    );
+    if max_sessions > 0 && info.active_sessions >= max_sessions {
+        report.fail(
+            "jobs-queue",
+            format!("{summary} · session capacity exhausted; close idle sessions"),
+        );
+    } else if max_sessions > 1 && info.active_sessions + 1 >= max_sessions {
+        report.warn(
+            "jobs-queue",
+            format!("{summary} · approaching session capacity"),
+        );
+    } else {
+        report.ok("jobs-queue", summary);
     }
 }
 
@@ -633,6 +652,39 @@ mod slo_tests {
             operational_metrics: Some(metrics.snapshot()),
             provider_health,
         }
+    }
+
+    #[test]
+    fn runtime_capacity_warns_near_limit_and_fails_when_exhausted() {
+        let metrics = observability::OperationalMetrics::default();
+        let mut info = runtime_info(None, &metrics);
+        let mut config = AppConfig::default();
+        config.browser.max_active = 2;
+        config.interface.max_sessions = 8;
+
+        info.active_sessions = 2;
+        let mut ok_report = DoctorReport::default();
+        record_runtime_capacity(&mut ok_report, &info, &config);
+        assert_eq!(
+            ok_report.check("jobs-queue").unwrap().status,
+            DoctorStatus::Ok
+        );
+
+        info.active_sessions = 7;
+        let mut warn_report = DoctorReport::default();
+        record_runtime_capacity(&mut warn_report, &info, &config);
+        assert_eq!(
+            warn_report.check("jobs-queue").unwrap().status,
+            DoctorStatus::Warn
+        );
+
+        info.active_sessions = 8;
+        let mut fail_report = DoctorReport::default();
+        record_runtime_capacity(&mut fail_report, &info, &config);
+        assert_eq!(
+            fail_report.check("jobs-queue").unwrap().status,
+            DoctorStatus::Fail
+        );
     }
 
     fn config_with_slo(

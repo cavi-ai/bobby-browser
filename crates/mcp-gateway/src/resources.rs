@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    ops::Bound::{Excluded, Included, Unbounded},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use artifact_store::{ArtifactRecord, ArtifactStore};
 use interface_core::{
@@ -8,10 +14,14 @@ use sha2::Digest as _;
 use tokio::sync::RwLock;
 use types::{
     CommandEnvelope, CommandOutcome, ErrorLayer, Evidence, InterfaceError, InterfaceErrorCode,
-    RequestContext, SessionId,
+    PrincipalId, RequestContext, SessionId,
 };
 
 const MAX_DOWNLOAD_PREVIEW_BYTES: usize = 4 * 1024;
+const ARTIFACT_PAGE_SIZE: usize = 64;
+const ARTIFACT_CURSOR_PREFIX: &str = "artifact-v1:";
+
+type ArtifactEntries = BTreeMap<(uuid::Uuid, String), (SessionId, ArtifactReference)>;
 
 struct DownloadPreview {
     filename: String,
@@ -22,7 +32,7 @@ struct DownloadPreview {
 #[derive(Clone)]
 pub struct ArtifactResources {
     reader: Option<ArtifactReader>,
-    entries: Arc<RwLock<BTreeMap<String, (SessionId, ArtifactReference)>>>,
+    entries: Arc<RwLock<ArtifactEntries>>,
     max_entries: usize,
     artifact_store: Option<ArtifactStore>,
     downloads_root: Option<PathBuf>,
@@ -113,15 +123,16 @@ impl ArtifactResources {
 
     async fn register_trusted(
         &self,
+        principal: &PrincipalId,
         session_id: SessionId,
         reference: ArtifactReference,
     ) -> Result<(), ArtifactCatalogFull> {
-        let artifact_id = reference.artifact_id().to_owned();
+        let key = (*principal.as_uuid(), reference.artifact_id().to_owned());
         let mut entries = self.entries.write().await;
-        if !entries.contains_key(&artifact_id) && entries.len() >= self.max_entries {
+        if entries.len() >= self.max_entries && !entries.contains_key(&key) {
             return Err(ArtifactCatalogFull);
         }
-        entries.insert(artifact_id, (session_id, reference));
+        entries.insert(key, (session_id, reference));
         Ok(())
     }
 
@@ -233,9 +244,13 @@ impl ArtifactResources {
             .register(handle, context, &envelope.session_id, record)
             .await?;
         let artifact_id = reference.artifact_id().to_owned();
-        self.register_trusted(envelope.session_id.clone(), reference)
-            .await
-            .map_err(|_| resource_error(context, InterfaceErrorCode::ResourceExhausted))?;
+        self.register_trusted(
+            handle.principal_id(),
+            envelope.session_id.clone(),
+            reference,
+        )
+        .await
+        .map_err(|_| resource_error(context, InterfaceErrorCode::ResourceExhausted))?;
         Ok(artifact_id)
     }
 
@@ -329,13 +344,62 @@ impl ArtifactResources {
         Ok((record, preview))
     }
 
-    pub(crate) async fn list(&self) -> Vec<String> {
+    pub(crate) async fn list_page(
+        &self,
+        principal: &PrincipalId,
+        cursor: Option<&str>,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let entries = self.entries.read().await;
+        let principal = *principal.as_uuid();
+        let start = match cursor {
+            Some(cursor) => {
+                let id = cursor.strip_prefix(ARTIFACT_CURSOR_PREFIX)?;
+                if id.is_empty() || id.len() > 64 {
+                    return None;
+                }
+                let key = (principal, id.to_owned());
+                if !entries.contains_key(&key) {
+                    return None;
+                }
+                Excluded(key)
+            }
+            None => Included((principal, String::new())),
+        };
+        let mut ids: Vec<_> = entries
+            .range((start, Unbounded))
+            .take_while(|((owner, _), _)| *owner == principal)
+            .take(ARTIFACT_PAGE_SIZE + 1)
+            .map(|((_, id), _)| id.clone())
+            .collect();
+        let next = if ids.len() > ARTIFACT_PAGE_SIZE {
+            ids.pop();
+            ids.last().map(|id| format!("{ARTIFACT_CURSOR_PREFIX}{id}"))
+        } else {
+            None
+        };
+        Some((ids, next))
+    }
+
+    pub(crate) async fn filter_admitted(
+        &self,
+        principal: &PrincipalId,
+        ids: &BTreeSet<String>,
+    ) -> Vec<String> {
         #[cfg(test)]
         if let Some(gate) = &self.list_test_gate {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        self.entries.read().await.keys().cloned().collect()
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let entries = self.entries.read().await;
+        ids.iter()
+            .cloned()
+            .map(|id| (*principal.as_uuid(), id))
+            .filter(|key| entries.contains_key(key))
+            .map(|(_, id)| id)
+            .collect()
     }
 
     pub(crate) async fn read(
@@ -347,8 +411,8 @@ impl ArtifactResources {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
-        let Some((session_id, reference)) = self.entries.read().await.get(artifact_id).cloned()
-        else {
+        let key = (*handle.principal_id().as_uuid(), artifact_id.to_owned());
+        let Some((session_id, reference)) = self.entries.read().await.get(&key).cloned() else {
             return Ok(None);
         };
         reader
@@ -665,10 +729,10 @@ as `data.repair`. The code, `retryable`, `retryAfterMs`, and
   nothing ran.
 - `deadlineExceeded` -- the request's deadline passed before dispatch.
   Re-issue with a longer deadline; retryable if the command is Replayable.
-- `engineUnreachable` -- the configured browser engine did not answer, so no
-  session could be opened. The call was well-formed: run `bobby doctor`, start
-  or re-point the engine it names, then resubmit unchanged. This is the
-  RPC-layer twin of the command-layer `browserLaunchFailed` below.
+- `engineUnreachable` -- the configured browser engine did not answer.
+  Run `bobby doctor` and preserve existing sessions. Resolve the reported
+  launch issue before retrying session creation. If reconciliation is
+  required, check the outcome first and do not replay the action.
 - `notFound` / `resourceExhausted` / `internal` -- see their entries below;
   the RPC-layer and command-layer meanings are called out there.
 
@@ -725,11 +789,8 @@ tools most likely to produce it.
 - `deadlineExceeded` -- the command's own deadline elapsed before it
   finished. Repair: confirm the condition is actually reachable, then retry
   with a longer timeout or deadline.
-- `browserLaunchFailed` -- launching a session's browser engine failed, at
-  any step: creating its profile or download directories, building the
-  launch configuration, or starting the engine process itself. Repair: this
-  is an environment problem, not a bad call; retry `session_create`, and
-  escalate if it persists.
+- `browserLaunchFailed` -- the browser failed to start. Follow the
+  `engineUnreachable` guidance for the configured engine.
 - `browserCommandFailed` -- the browser engine reported a driver-level
   failure executing an otherwise well-formed command. Repair: retry the same
   call; recreate the session or page if it keeps failing.
@@ -792,15 +853,17 @@ tools most likely to produce it.
   inside `NeedsReconciliation`, not a plain failure -- see above). Repair:
   nothing caller-side to fix; treat as non-retryable and escalate if it
   recurs.
-- `targetNotFound` -- the described element no longer resolves to anything on
-  the page. Repair: take a fresh `a11y_snapshot` (or `form_snapshot` for
-  typed controls) and pass the new target. If the control lives inside an
-  iframe, the intent tools cannot reach it -- intents resolve in the main
-  frame only; use a primitive (`click`, `type_text`, `control_action`) with
-  a `framePath` on the target instead.
-- `targetAmbiguous` -- the description or selector matched more than one
-  candidate. Repair: narrow the purpose or hints until exactly one candidate
-  matches, or explicitly allow best-match resolution.
+- `targetNotFound` -- refresh the target with `a11y_snapshot` or
+  `form_snapshot`. For in-frame controls, see the Chromium and Firefox
+  targeting guidance in `bobby://intents`.
+- `targetAmbiguous` -- narrow the hints. For a named Chromium link with a
+  known destination, use the snapshot URL as `hints.attributes.href` and
+  omit `ordinal` as described in `bobby://intents`. For identical links
+  or buttons, `intent_follow` can return zero-based ordinals in
+  `intentExecution.record.candidates`. If the page is unchanged and you
+  know which occurrence is intended, add its ordinal to the same hints
+  and keep the expected destination. Otherwise observe to disambiguate.
+  Never infer an ordinal from the position in a candidate list.
 - `frameNotFound` -- a step in the target's frame path didn't resolve to a
   child frame, including the page having no main frame at all. Repair:
   re-resolve the target from a fresh snapshot.
@@ -1094,9 +1157,8 @@ receives `notifications/tools/list_changed`, but no event frames at all
 
 const INTENTS_BODY: &str = r#"# Intent commands
 
-Eleven `IntentCommand` variants (`crates/types/src/commands.rs`) sit above the
-primitive browser actions. Each MCP `intent_*` tool wraps exactly one
-variant; `IntentCommand::class` fixes its recovery behavior.
+Each MCP `intent_*` tool wraps one `IntentCommand` variant.
+`IntentCommand::class` determines its recovery behavior.
 
 {{INTENT_TABLE}}
 
@@ -1120,24 +1182,6 @@ then call `intent_enter_code`. The code is never echoed in evidence, errors
 or the journal. It is `Boundary` when it submits (`submit`, default true)
 and `Reconciliable` otherwise.
 
-On managed Chromium, intent resolution auto-descends one level into
-iframes (the gather stamps each in-frame candidate with a re-resolvable
-hop), so a main-frame intent can find and act on in-frame controls.
-Snapshots still do not descend, and the Firefox companion resolves in
-the main frame only — there, drive in-frame controls with a primitive
-(`click`, `type_text`, `control_action`) whose target carries a
-`framePath` — each hop is a TargetSpec resolving the frame element
-itself, outermost first:
-
-    "target": {
-      "role": "button", "accessibleName": "Confirm preview",
-      "framePath": [{"css": "iframe#document-preview"}]
-    }
-
-Role matching is case-insensitive, so a snapshot's `Iframe` works as
-`iframe`. On Firefox each framePath hop must be an exact CSS or test-id
-segment (framePath entries like the example above, not role/name).
-
 ## Classes and recovery
 
 - **Replayable** -- never mutates the page. Safe to retry on its own; a
@@ -1157,10 +1201,25 @@ segment (framePath entries like the example above, not role/name).
 
 ## Targeting an intent
 
-Pass an `a11y_snapshot` node's `target` object straight into `hints`. It
-carries `{role, accessibleName, ordinal}` and every one of those is an
-`IntentHints` field, so no remapping is needed and `ordinal` keeps duplicate
-role/name pairs apart.
+Pass an `a11y_snapshot` node's `target` into `hints`. Keep its `framePath`
+in outermost-first order, including any ordinals on frame hops. Managed
+Chromium also searches one level of frames for unscoped intents. Use a
+control's zero-based `ordinal` only for a known occurrence on an unchanged page.
+
+On Firefox, intents resolve in the main frame. For controls inside frames,
+use a primitive such as `click`, `type_text`, or `control_action` with a
+`framePath` on its target. Each hop needs an exact CSS or test-id selector,
+for example `{"css":"iframe#document-preview"}`.
+
+For `intent_follow` on managed Chromium, if the intended link has a known
+destination, keep `role`, `accessibleName` and any frame path. Use only
+an HTTP or HTTPS URL without embedded credentials or private tokens.
+Copy the node's absolute `url` into `hints.attributes.href`, including the
+query and fragment. Keep URLs out of `purpose`. Omit the control's `ordinal`
+and leave `allowBestMatch` off. Chromium resolves relative links against the document
+base again before clicking. Keep `expectedState` for the final destination,
+which may differ after a redirect. If the link is still ambiguous, observe
+again before choosing an occurrence.
 
 `accessibleName` matches the control's accessible name exactly and is the
 same hint as `nearText: {"kind":"exact","value":...}`. Use `nearText` when
@@ -1169,8 +1228,8 @@ Setting `accessibleName` beside any `nearText` other than the same exact
 value is refused (`intentCompileFailed`) rather than resolved to one of
 them -- send one name.
 
-With no name hint at all, the intent falls back to matching on `purpose`,
-which is looser and more likely to go ambiguous.
+For an exact link name, supply `accessibleName` explicitly. A descriptive
+`purpose` alone can match several controls.
 
 `intent_complete_form`'s field `name`, and the `accessibleName` hint of
 `intent_fill` or of an `intent_complete_form` field, may instead be a
@@ -1422,7 +1481,7 @@ pub(crate) fn static_resources() -> &'static [(&'static str, &'static str, &'sta
         (
             INTENTS_URI,
             "Intents",
-            "The ten intent commands, their execution class, and when to reach for one over a primitive.",
+            "Intent targeting, execution classes, and when to use a primitive.",
         ),
         (
             PRIMITIVES_URI,

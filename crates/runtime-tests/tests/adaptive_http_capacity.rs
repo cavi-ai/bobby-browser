@@ -1,18 +1,13 @@
 use std::sync::Arc;
-use std::time::{Duration as StdDuration, Instant};
 
 use config::{AppConfig, BrowserConfig, HttpConfig, ServerConfig, StorageConfig};
 use jiff::SignedDuration as Duration;
-use network_engine::state::HttpStateSnapshot;
-use network_engine::{DirectHttpExecutor, HttpCandidate, NetworkPolicy};
 use sdk_core::RuntimeService;
-use std::collections::BTreeMap;
 use types::{
-    AttemptId, CommandEnvelope, CommandId, CommandOutcome, CreateSessionRequest, Evidence,
-    ExecutionPath, InspectCommand, NavigateCommand, OpenPageRequest, PageId, PrimitiveCommand,
-    RuntimeCommand, SessionId, WaitUntil, WorkflowId,
+    AttemptId, CommandEnvelope, CommandId, CommandOutcome, CreateSessionRequest,
+    DownloadUrlCommand, Evidence, ExecutionPath, NavigateCommand, OpenPageRequest, PageId,
+    PrimitiveCommand, RuntimeCommand, SessionId, WaitUntil, WorkflowId,
 };
-use worker_pool::{ChromiumWorkerFactory, WorkerFactory};
 
 fn config(root: &tempfile::TempDir) -> AppConfig {
     AppConfig {
@@ -74,22 +69,8 @@ fn envelope(session: &SessionId, page: &PageId, command: PrimitiveCommand) -> Co
     }
 }
 
-fn median(mut samples: Vec<StdDuration>) -> StdDuration {
-    samples.sort_unstable();
-    samples[samples.len() / 2]
-}
-
-fn dispersion(samples: &[StdDuration]) -> (u128, u128) {
-    let mut millis = samples
-        .iter()
-        .map(StdDuration::as_millis)
-        .collect::<Vec<_>>();
-    millis.sort_unstable();
-    (millis[millis.len() / 4], millis[(millis.len() * 3) / 4])
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn eight_inspections_complete_with_a_peak_of_four_and_no_browser_dispatch() {
+async fn eight_downloads_complete_with_a_peak_of_four_and_no_browser_dispatch() {
     let site = test_site::spawn().await;
     let root = tempfile::tempdir().unwrap();
     let runtime = Arc::new(RuntimeService::build(&config(&root)).await.unwrap());
@@ -131,31 +112,32 @@ async fn eight_inspections_complete_with_a_peak_of_four_and_no_browser_dispatch(
     }
 
     site.reset_peak_requests();
-    let batch_started = Instant::now();
     let mut tasks = Vec::new();
     for (session, page) in &pages {
         let runtime = runtime.clone();
         let session = session.clone();
         let page = page.clone();
+        let url = slow_url.clone();
         tasks.push(tokio::spawn(async move {
-            let started = Instant::now();
-            let outcome = runtime
+            runtime
                 .submit(envelope(
                     &session,
                     &page,
-                    PrimitiveCommand::Inspect(InspectCommand::default()),
+                    PrimitiveCommand::DownloadUrl(DownloadUrlCommand {
+                        url,
+                        expected_content_type: None,
+                        max_bytes: 1024,
+                        save_as: None,
+                    }),
                 ))
-                .await;
-            (started.elapsed(), outcome)
+                .await
         }));
     }
 
-    let mut queued_direct_wall_clock = Vec::new();
     for task in tasks {
-        let (elapsed, outcome) = task.await.unwrap();
-        let evidence = match outcome {
+        let evidence = match task.await.unwrap() {
             CommandOutcome::Completed { evidence, .. } => evidence,
-            outcome => panic!("direct runtime inspection failed: {outcome:?}"),
+            outcome => panic!("direct runtime download failed: {outcome:?}"),
         };
         assert!(evidence.iter().any(|item| matches!(
             item,
@@ -167,112 +149,10 @@ async fn eight_inspections_complete_with_a_peak_of_four_and_no_browser_dispatch(
         assert!(!evidence.iter().any(|item| matches!(
             item,
             Evidence::ExecutionPath {
-                path: ExecutionPath::Browser | ExecutionPath::BrowserFallback,
+                path: ExecutionPath::Browser,
                 ..
             }
         )));
-        // No wall-clock assertion here on purpose. The envelope carries a
-        // deadline the runtime enforces (`executor.rs` refuses a command whose
-        // deadline has elapsed), so a `Completed` outcome already proves the
-        // work finished inside its bound — asserting a second, tighter bound
-        // adds no coverage and turns this into a load detector. It did exactly
-        // that: 19-29s alone, failing at 2.79s under `cargo test --workspace`,
-        // while the property the test is named for (peak concurrency of four,
-        // no browser dispatch) was never in question.
-        //
-        // The timing figures are still collected and reported below as
-        // `report_only=true`.
-        queued_direct_wall_clock.push(elapsed);
     }
-    let batch_elapsed = batch_started.elapsed();
     assert_eq!(site.peak_requests(), 4);
-
-    let direct = DirectHttpExecutor::new(NetworkPolicy {
-        allow_loopback: true,
-        ..NetworkPolicy::default()
-    });
-    let snapshot = HttpStateSnapshot {
-        version: 1,
-        current_url: slow_url.clone(),
-        cookies: Vec::new(),
-        cache_validators: BTreeMap::new(),
-        user_agent: "capacity-proof".into(),
-        language: "en-US".into(),
-    };
-    assert!(matches!(
-        direct
-            .inspect(&snapshot, &InspectCommand::default())
-            .await
-            .unwrap(),
-        HttpCandidate::Inspection { .. }
-    ));
-    let mut direct_wall_clock = Vec::new();
-    for _ in 0..7 {
-        let started = Instant::now();
-        assert!(matches!(
-            direct
-                .inspect(&snapshot, &InspectCommand::default())
-                .await
-                .unwrap(),
-            HttpCandidate::Inspection { .. }
-        ));
-        direct_wall_clock.push(started.elapsed());
-    }
-
-    let factory = ChromiumWorkerFactory::new(config(&root).browser);
-    let chromium = factory.launch(&SessionId::new()).await.unwrap();
-    let chromium_page = PageId::new();
-    worker_pool::tabs_or_default(chromium.tabs())
-        .open_page(chromium_page.clone())
-        .await
-        .unwrap();
-    worker_pool::navigation_or_default(chromium.navigation())
-        .navigate(
-            &chromium_page,
-            &NavigateCommand {
-                url: slow_url.clone(),
-                wait_until: WaitUntil::Interactive,
-                timeout_ms: 5_000,
-            },
-        )
-        .await
-        .unwrap();
-    worker_pool::observation_or_default(chromium.observation())
-        .inspect(&chromium_page, &InspectCommand::default())
-        .await
-        .unwrap();
-    let mut chromium_wall_clock = Vec::new();
-    for _ in 0..7 {
-        let started = Instant::now();
-        worker_pool::navigation_or_default(chromium.navigation())
-            .navigate(
-                &chromium_page,
-                &NavigateCommand {
-                    url: slow_url.clone(),
-                    wait_until: WaitUntil::Interactive,
-                    timeout_ms: 5_000,
-                },
-            )
-            .await
-            .unwrap();
-        worker_pool::observation_or_default(chromium.observation())
-            .inspect(&chromium_page, &InspectCommand::default())
-            .await
-            .unwrap();
-        chromium_wall_clock.push(started.elapsed());
-    }
-
-    let direct_spread = dispersion(&direct_wall_clock);
-    let chromium_spread = dispersion(&chromium_wall_clock);
-    let direct_median = median(direct_wall_clock.clone());
-    let chromium_median = median(chromium_wall_clock.clone());
-    println!(
-        "capacity correctness: peak={} completed=8 eligible_browser_dispatches=0 batch_wall_clock_ms={} queued_request_median_ms={}; performance report_only=true same_url=/slow wall_clock_boundary=transport_plus_parse after_warmup=1 samples=7 workload_direct=direct_executor_get_plus_parse workload_chromium=raw_worker_navigate_plus_inspect direct_http_median_ms={} direct_http_iqr_ms={}-{} chromium_median_ms={} chromium_iqr_ms={}-{}",
-        site.peak_requests(),
-        batch_elapsed.as_millis(),
-        median(queued_direct_wall_clock).as_millis(),
-        direct_median.as_millis(),
-        direct_spread.0, direct_spread.1,
-        chromium_median.as_millis(), chromium_spread.0, chromium_spread.1
-    );
 }

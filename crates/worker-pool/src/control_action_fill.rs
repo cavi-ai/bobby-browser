@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use types::{
     CommandError, ControlAction, ControlActionCommand, ControlActionEvidence, ErrorCode,
     ErrorLayer, Evidence, FormControl, FormControlKind, FormControlState, FormControlTarget,
-    FormSnapshot, PageId, RevealedControl,
+    PageId, RevealedControl,
 };
 
 use crate::{
@@ -52,11 +52,10 @@ pub trait ControlActionAdapter: Send + Sync {
         }
     }
 
-    async fn read_snapshot(
+    async fn read_control_structure(
         &self,
         page_id: &PageId,
-        after: bool,
-    ) -> Result<FormSnapshot, CommandError>;
+    ) -> Result<Vec<RevealedControl>, CommandError>;
 
     async fn resolve(
         &self,
@@ -71,17 +70,23 @@ pub trait ControlActionAdapter: Send + Sync {
         target: &FormControlTarget,
     ) -> Result<Option<FormControl>, CommandError>;
 
-    /// Re-read the control after dispatch when the first read misses it.
+    /// Re-resolve and read the control after dispatch when the first read misses it.
     async fn recover(
         &self,
         page_id: &PageId,
         target: &FormControlTarget,
         require_visible: bool,
         activated: bool,
-    ) -> Result<Option<FormControl>, CommandError>;
+    ) -> Result<Option<(Self::Prepared, FormControl)>, CommandError>;
 
     async fn before_primitive(&self, _prepared: &Self::Prepared) -> Result<(), CommandError> {
         Ok(())
+    }
+
+    /// Moves focus off the control as a user leaving the field does, once the
+    /// page has handled it; `true` when the control had focus.
+    async fn leave(&self, _prepared: &Self::Prepared) -> Result<bool, CommandError> {
+        Ok(false)
     }
 
     async fn type_text(
@@ -170,7 +175,7 @@ pub trait ControlActionAdapter: Send + Sync {
 /// value of the other password field of a form holding exactly two, neither
 /// marked `current-password`, through the native setter with `input` and
 /// `change` events. The value stays in the page. Returns whether it was set.
-pub(crate) const PEER_NEW_PASSWORD_SCRIPT: &str = "\
+pub const PEER_NEW_PASSWORD_SCRIPT: &str = "\
     if (!(el instanceof HTMLInputElement) || el.type !== 'password' || el.value || \
         !el.form || !el.isConnected || el.readOnly || el.matches(':disabled')) return false; \
     const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(el.form); \
@@ -198,10 +203,10 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     // Uploads must still reach inputs hidden behind a visible upload button.
     let require_visible = !matches!(command.action, ControlAction::SetFiles { .. })
         && command.target.attributes.get("type").map(String::as_str) != Some("file");
-    let prepared = adapter
+    let mut prepared = adapter
         .resolve(page_id, &command.target, require_visible)
         .await?;
-    let before = adapter.read_snapshot(page_id, false).await?;
+    let before = adapter.read_control_structure(page_id).await?;
     let before_control = adapter
         .describe(&prepared, &command.target)
         .await?
@@ -294,11 +299,11 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     }
 
     let activated = matches!(command.action, ControlAction::Activate);
-    let (mut after, mut after_control) = read_after(
+    let mut after_control = read_after(
         adapter,
         page_id,
         command,
-        &prepared,
+        &mut prepared,
         require_visible,
         activated,
     )
@@ -315,10 +320,11 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                 control_action_evidence(control, matched.as_ref(), false, None).is_ok()
             });
             if !landed {
-                if let Ok(prepared) = adapter
+                if let Ok(retry_target) = adapter
                     .resolve(page_id, &command.target, require_visible)
                     .await
                 {
+                    prepared = retry_target;
                     let control = adapter
                         .describe(&prepared, &command.target)
                         .await?
@@ -328,9 +334,15 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                     adapter
                         .type_text(page_id, &prepared, &command.target, value, true)
                         .await?;
-                    (after, after_control) =
-                        read_after(adapter, page_id, command, &prepared, require_visible, false)
-                            .await?;
+                    after_control = read_after(
+                        adapter,
+                        page_id,
+                        command,
+                        &mut prepared,
+                        require_visible,
+                        false,
+                    )
+                    .await?;
                 }
             }
         }
@@ -349,37 +361,60 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
         node_replaced,
         committed.as_deref(),
     )?;
-    action.revealed_controls = revealed_controls(&before, after.as_ref());
-    // Value landed is `control_action_evidence`. Validity, committed
-    // selection, and redaction stay on the evidence for the caller to read.
+    if let ControlAction::SetText { value, .. } = &command.action {
+        // A line break can submit a form. Keep that path to one dispatch.
+        if !value.is_empty() && !value.contains(['\n', '\r']) && adapter.leave(&prepared).await? {
+            let control = read_after(
+                adapter,
+                page_id,
+                command,
+                &mut prepared,
+                require_visible,
+                false,
+            )
+            .await?;
+            let control =
+                control.ok_or_else(|| postcondition("the field disappeared when focus left it"))?;
+            if matches!(&control.state, FormControlState::Empty)
+                || matches!(&control.state, FormControlState::Text { value } if value.is_empty())
+            {
+                return Err(postcondition(
+                    "the field emptied when focus left it; a suggestion box keeps only a picked suggestion, so use selectOne",
+                ));
+            }
+            let matched = evidence_action(&command.action, &control);
+            action = control_action_evidence(&control, matched.as_ref(), false, None)?;
+        }
+    }
     verify_evidence(&command.action, &action)?;
+    let after = match adapter.read_control_structure(page_id).await {
+        Ok(after) => after,
+        Err(_) if activated => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    action.revealed_controls = revealed_controls(&before, after);
     Ok(adapter.decorate(vec![Evidence::ControlAction { action }]))
 }
 
-/// The page and the control after a primitive; the control is `None` when its
-/// node left the page and nothing else answers the target.
 async fn read_after<A: ControlActionAdapter + ?Sized>(
     adapter: &A,
     page_id: &PageId,
     command: &ControlActionCommand,
-    prepared: &A::Prepared,
+    prepared: &mut A::Prepared,
     require_visible: bool,
     activated: bool,
-) -> Result<(Option<FormSnapshot>, Option<FormControl>), CommandError> {
-    let after = match adapter.read_snapshot(page_id, true).await {
-        Ok(after) => Some(after),
-        Err(_) if activated => None,
-        Err(error) => return Err(error),
-    };
-    let after_control = match adapter.describe(prepared, &command.target).await {
+) -> Result<Option<FormControl>, CommandError> {
+    let control = match adapter.describe(prepared, &command.target).await {
         Ok(Some(control)) => Some(control),
-        _ => {
-            adapter
-                .recover(page_id, &command.target, require_visible, activated)
-                .await?
-        }
+        _ => adapter
+            .recover(page_id, &command.target, require_visible, activated)
+            .await?
+            .map(|(live_target, control)| {
+                *prepared = live_target;
+                control
+            }),
     };
-    Ok((after, after_control))
+    Ok(control)
 }
 
 /// User-visible postconditions on the one evidence record: the value landed
@@ -459,18 +494,16 @@ fn same_phone_number(typed: &str, read: &str) -> bool {
     }
 }
 
-fn revealed_controls(before: &FormSnapshot, after: Option<&FormSnapshot>) -> Vec<RevealedControl> {
-    let before_targets: Vec<&FormControlTarget> = before
-        .forms
+fn revealed_controls(
+    before: &[RevealedControl],
+    after: Vec<RevealedControl>,
+) -> Vec<RevealedControl> {
+    let before_targets: Vec<_> = before
         .iter()
-        .flat_map(|form| form.controls.iter())
-        .chain(before.unowned_controls.iter())
         .filter_map(|control| control.target.as_ref())
         .collect();
     after
-        .iter()
-        .flat_map(|after| after.forms.iter().flat_map(|form| form.controls.iter()))
-        .chain(after.iter().flat_map(|after| after.unowned_controls.iter()))
+        .into_iter()
         .filter(|control| {
             control.target.as_ref().is_some_and(|target| {
                 !before_targets
@@ -479,24 +512,16 @@ fn revealed_controls(before: &FormSnapshot, after: Option<&FormSnapshot>) -> Vec
             })
         })
         .take(8)
-        .map(|control| RevealedControl {
-            control_kind: control.control_kind,
-            accessible_name: control.accessible_name.clone(),
-            target: control.target.clone(),
-        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     use super::*;
-    use types::{
-        FormControlConstraints, FormControlOperation, FormControlValidity,
-        FORM_SNAPSHOT_SCHEMA_VERSION,
-    };
+    use types::{FormControlConstraints, FormControlOperation, FormControlValidity};
 
     struct FakeAdapter {
         calls: Mutex<Vec<&'static str>>,
@@ -508,7 +533,6 @@ mod tests {
         committed: Option<Vec<String>>,
         valid: bool,
         reveal: bool,
-        snapshots: AtomicUsize,
     }
 
     impl FakeAdapter {
@@ -527,7 +551,6 @@ mod tests {
                 committed: None,
                 valid: true,
                 reveal: false,
-                snapshots: AtomicUsize::new(0),
             }
         }
 
@@ -569,42 +592,27 @@ mod tests {
         }
     }
 
-    fn snapshot(controls: Vec<FormControl>) -> FormSnapshot {
-        FormSnapshot {
-            schema_version: FORM_SNAPSHOT_SCHEMA_VERSION,
-            page_id: PageId::new(),
-            forms: Vec::new(),
-            unowned_controls: controls,
-            truncated: false,
-            page_busy: false,
-        }
-    }
-
     #[async_trait]
     impl ControlActionAdapter for FakeAdapter {
         type Prepared = ();
 
-        async fn read_snapshot(
+        async fn read_control_structure(
             &self,
             _page_id: &PageId,
-            _after: bool,
-        ) -> Result<FormSnapshot, CommandError> {
-            let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
-            let mut controls = vec![self.control(
-                if self.dispatched.load(Ordering::SeqCst) {
-                    self.after.clone()
-                } else {
-                    self.before.clone()
-                },
-                "Email",
-            )];
-            if self.reveal && n > 0 {
-                let mut extra = self.control(FormControlState::Empty, "Billing cycle");
-                extra.control_kind = FormControlKind::Combobox;
-                extra.target = Some(target("Billing cycle"));
-                controls.push(extra);
+        ) -> Result<Vec<RevealedControl>, CommandError> {
+            let mut controls = vec![RevealedControl {
+                control_kind: self.kind,
+                accessible_name: Some("Email".into()),
+                target: Some(target("Email")),
+            }];
+            if self.reveal && self.dispatched.load(Ordering::SeqCst) {
+                controls.push(RevealedControl {
+                    control_kind: FormControlKind::Combobox,
+                    accessible_name: Some("Billing cycle".into()),
+                    target: Some(target("Billing cycle")),
+                });
             }
-            Ok(snapshot(controls))
+            Ok(controls)
         }
 
         async fn resolve(
@@ -644,7 +652,7 @@ mod tests {
             _target: &FormControlTarget,
             _require_visible: bool,
             _activated: bool,
-        ) -> Result<Option<FormControl>, CommandError> {
+        ) -> Result<Option<(Self::Prepared, FormControl)>, CommandError> {
             Ok(None)
         }
 

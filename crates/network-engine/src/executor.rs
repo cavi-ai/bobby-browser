@@ -3,20 +3,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cookie::Cookie;
-use encoding_rs::{Encoding, UTF_8};
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
-use types::{
-    CommandError, DownloadUrlCommand, ErrorCode, ErrorLayer, Evidence, ExecutionReason,
-    InspectCommand,
-};
+use types::{CommandError, DownloadUrlCommand, ErrorCode, ErrorLayer};
 use url::Url;
 
-use crate::document::inspect_document;
 use crate::eligibility::download_limit_error;
 use crate::state::{HttpCookie, HttpStateSnapshot, ResponseStateDelta};
 use crate::{DestinationPolicy, NetworkPolicy};
@@ -38,20 +33,12 @@ pub struct HttpMeta {
     pub content_type: String,
 }
 
-pub enum HttpCandidate {
-    Inspection {
-        evidence: Evidence,
-        state: ResponseStateDelta,
-        meta: HttpMeta,
-    },
-    Download {
-        bytes: Vec<u8>,
-        filename: String,
-        media_type: String,
-        state: ResponseStateDelta,
-        meta: HttpMeta,
-    },
-    FallbackRequired(ExecutionReason),
+pub struct HttpDownload {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub media_type: String,
+    pub state: ResponseStateDelta,
+    pub meta: HttpMeta,
 }
 
 struct BoundedResponse {
@@ -73,68 +60,11 @@ impl DirectHttpExecutor {
         }
     }
 
-    pub async fn inspect(
-        &self,
-        snapshot: &HttpStateSnapshot,
-        command: &InspectCommand,
-    ) -> Result<HttpCandidate, CommandError> {
-        timeout(
-            Duration::from_millis(self.network.request_timeout_ms),
-            async {
-                let _permit = self
-                    .permits
-                    .acquire()
-                    .await
-                    .map_err(|_| transfer_error("HTTP executor is unavailable"))?;
-                self.inspect_permitted(snapshot, command).await
-            },
-        )
-        .await
-        .map_err(|_| deadline_error())?
-    }
-
-    async fn inspect_permitted(
-        &self,
-        snapshot: &HttpStateSnapshot,
-        command: &InspectCommand,
-    ) -> Result<HttpCandidate, CommandError> {
-        let response = self
-            .execute(snapshot, &snapshot.current_url, self.network.max_body_bytes)
-            .await?;
-        if matches!(response.status.as_u16(), 204 | 205 | 304) || response.body.is_empty() {
-            return Ok(HttpCandidate::FallbackRequired(
-                ExecutionReason::StateConflict,
-            ));
-        }
-        let media_type = content_type(&response.headers);
-        if !matches!(
-            media_type.as_str(),
-            "text/html" | "application/xhtml+xml" | "text/plain"
-        ) {
-            return Ok(HttpCandidate::FallbackRequired(
-                ExecutionReason::UnsupportedContentType,
-            ));
-        }
-        let body = decode_text(&response.body, &response.headers)
-            .ok_or_else(|| transfer_error("response text decoding was incomplete"))?;
-        let safe_final_url = journal_safe_url(&response.url);
-        let evidence = match inspect_document(&safe_final_url, &body, command) {
-            Ok(evidence) => evidence,
-            Err(reason) => return Ok(HttpCandidate::FallbackRequired(reason)),
-        };
-        let meta = response.meta();
-        Ok(HttpCandidate::Inspection {
-            evidence,
-            state: response.state,
-            meta,
-        })
-    }
-
     pub async fn download(
         &self,
         snapshot: &HttpStateSnapshot,
         command: &DownloadUrlCommand,
-    ) -> Result<HttpCandidate, CommandError> {
+    ) -> Result<HttpDownload, CommandError> {
         timeout(
             Duration::from_millis(self.network.request_timeout_ms),
             async {
@@ -154,25 +84,25 @@ impl DirectHttpExecutor {
         &self,
         snapshot: &HttpStateSnapshot,
         command: &DownloadUrlCommand,
-    ) -> Result<HttpCandidate, CommandError> {
+    ) -> Result<HttpDownload, CommandError> {
         if command.max_bytes == 0 || command.max_bytes > self.network.max_download_bytes as u64 {
             return Err(download_limit_error(self.network.max_download_bytes));
         }
         let limit = usize::try_from(command.max_bytes).unwrap_or(usize::MAX);
         let response = self.execute(snapshot, &command.url, limit).await?;
         let media_type = content_type(&response.headers);
-        if command
+        if let Some(expected) = command
             .expected_content_type
             .as_deref()
-            .is_some_and(|expected| expected != media_type)
+            .filter(|expected| *expected != media_type)
         {
-            return Ok(HttpCandidate::FallbackRequired(
-                ExecutionReason::UnsupportedContentType,
-            ));
+            return Err(equivalence_error(format!(
+                "response content type {media_type} does not match expectedContentType {expected}"
+            )));
         }
         let filename = filename(&response.headers, &response.url);
         let meta = response.meta();
-        Ok(HttpCandidate::Download {
+        Ok(HttpDownload {
             bytes: response.body,
             filename,
             media_type,
@@ -493,20 +423,6 @@ fn content_type(headers: &HeaderMap) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
-}
-
-fn decode_text(bytes: &[u8], headers: &HeaderMap) -> Option<String> {
-    let charset = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.split(';')
-                .find_map(|part| part.trim().strip_prefix("charset="))
-        })
-        .unwrap_or("utf-8");
-    let encoding = Encoding::for_label(charset.as_bytes()).unwrap_or(UTF_8);
-    let (text, _, malformed) = encoding.decode(bytes);
-    (!malformed).then(|| text.into_owned())
 }
 
 fn filename(headers: &HeaderMap, url: &Url) -> String {

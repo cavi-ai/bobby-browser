@@ -227,6 +227,15 @@ impl PageRuntime {
                 .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
                 .await;
         }
+        if let Err(error) =
+            worker_pool::session_settings_or_default(lease.worker().session_settings())
+                .set_extension_windows_enabled(gate.extension_windows)
+                .await
+        {
+            return self
+                .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
+                .await;
+        }
         let page_state = match envelope.page_id.as_ref() {
             Some(page_id) => match self.get(page_id).await {
                 Ok(page) => Some(page),

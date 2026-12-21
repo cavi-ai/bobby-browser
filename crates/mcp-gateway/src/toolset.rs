@@ -10,17 +10,8 @@
 //!
 //! Phases follow the runtime's working loop:
 //!
-//! - [`Toolset::Explore`]: a11y observation, lifecycle, navigation, and the
-//!   base controls (click, type, upload), whole-form completion, and
-//!   verified submit. `form_snapshot`, `inspect`, `wait_for`, `cookie_get`,
-//!   `dialog`, `download_url`, `screenshot`, and the read-only `context_*` /
-//!   `network_log` / `intent_detect_challenge` tools moved to the lazy
-//!   `act`/`intent`/`verify` phases they were already advertised in, to keep
-//!   the startup catalog bounded; a call to any of them still dispatches from
-//!   `explore` (phases narrow advertisement, not capability). The remaining
-//!   heavyweight `intent_*` tools and niche mutations stay out, so the
-//!   common form loop needs no phase switch.
-//! - [`Toolset::Act`]: the primitives that change the page, plus the
+//! - [`Toolset::Explore`]: observation, navigation, form actions, and recovery from obstructions.
+//! - [`Toolset::Act`]: manual lifecycle and page actions, plus the
 //!   `command_execute` / `evaluate_javascript` escape hatches.
 //! - [`Toolset::Intent`]: the `intent_*` family.
 //! - [`Toolset::Verify`]: evidence, checkpoints, recovery.
@@ -30,8 +21,7 @@
 //! largest on the surface (5-6 KB apiece); merging them advertises most of the
 //! list, which saves nothing and still costs a round trip to select.
 //!
-//! Session and runtime lifecycle tools appear in every phase, because an agent
-//! that cannot close what it opened leaks workers regardless of phase.
+//! Close tools appear in every phase.
 
 use std::fmt;
 
@@ -189,14 +179,12 @@ mod tests {
         }
     }
 
-    /// Lifecycle and workflow setup/observation are phase-independent.
+    /// Cleanup and the retained workflow loop are phase-independent.
     #[test]
     fn every_phase_advertises_lifecycle_and_workflow_controls() {
         for phase in Toolset::ALL {
             for tool in [
-                "session_create",
                 "session_close",
-                "page_open",
                 "page_close",
                 "workflow_start",
                 "workflow_observe",
@@ -213,10 +201,12 @@ mod tests {
     fn the_explore_phase_advertises_the_agent_loop_but_no_escape_hatch() {
         for tool in [
             "click",
-            "click_and_wait_for_popup",
             "type_text",
             "control_action",
             "upload_files",
+            "form_snapshot",
+            "inspect",
+            "intent_dismiss_obstruction",
             "intent_complete_form",
             "intent_submit_and_verify",
         ] {
@@ -229,6 +219,11 @@ mod tests {
             "intent_fill",
             "intent_locate",
             "intent_extract",
+            "session_create",
+            "page_open",
+            "page_activate",
+            "page_list",
+            "click_and_wait_for_popup",
             "cookie_set",
             "cookie_delete",
             "evaluate_javascript",

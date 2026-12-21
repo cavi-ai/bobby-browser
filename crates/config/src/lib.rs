@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 pub use vision::{
     NodeConfig, NodeKind, VisionAcpProfile, VisionAuthKind, VisionBackendKind,
-    VisionBackendSelection, VisionConfig, VisionDirectProfile, VisionProviderConfig,
-    VisionTextTierConfig,
+    VisionBackendSelection, VisionConfig, VisionCorpusMode, VisionDirectProfile,
+    VisionProviderConfig, VisionTextTierConfig,
 };
 pub use vision_write::{
     ensure_loopback_vision_defaults, set_success_screenshots, set_vision_install_state,
@@ -112,6 +112,39 @@ pub struct ChromiumProfileConfig {
     /// of the mock keychain. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub system_keychain: bool,
+    /// Ids of installed extensions whose own windows (connect, sign, approve)
+    /// sessions on this profile may drive once their `executionPolicy` opts in.
+    /// Empty by default. Password manager extensions are refused.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "extension_window_ids"
+    )]
+    pub extension_windows: Vec<String>,
+}
+
+/// Extensions that keep their own sign-in path; their windows are never driven.
+pub const PASSWORD_MANAGER_EXTENSION_IDS: &[&str] = &["aeblfdkhhhdcdjpifhhbdiojplfjncoa"];
+
+fn extension_window_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let ids = Vec::<String>::deserialize(deserializer)?;
+    for id in &ids {
+        if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
+            return Err(D::Error::custom(format!(
+                "extensionWindows entry {id:?} is not an extension id (32 letters a-p)"
+            )));
+        }
+        if PASSWORD_MANAGER_EXTENSION_IDS.contains(&id.as_str()) {
+            return Err(D::Error::custom(format!(
+                "extensionWindows entry {id} is a password manager, which keeps its own sign-in path"
+            )));
+        }
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +305,17 @@ const fn default_context_ttl_days() -> u32 {
 #[cfg(test)]
 mod context_limit_tests {
     #[test]
+    fn corpus_mode_requires_an_explicit_directory_and_a_known_schema() {
+        use super::{VisionConfig, VisionCorpusMode};
+        let legacy: VisionConfig = toml::from_str("corpus_dir = 'local'").unwrap();
+        assert_eq!(legacy.corpus_mode, VisionCorpusMode::Masked);
+        let structural: VisionConfig = toml::from_str("corpus_mode = 'structural'").unwrap();
+        assert_eq!(structural.corpus_mode, VisionCorpusMode::Structural);
+        assert!(structural.corpus_dir.is_none());
+        assert!(toml::from_str::<VisionConfig>("corpus_mode = 'raw'").is_err());
+    }
+
+    #[test]
     fn invalid_context_limits_are_rejected_before_runtime_start() {
         for field in [
             "max_file_bytes",
@@ -312,6 +356,15 @@ pub struct InterfaceConfig {
         alias = "maxInFlightPerPrincipal"
     )]
     pub max_in_flight_per_principal: usize,
+    #[serde(
+        default = "default_idle_session_ttl_secs",
+        alias = "idleSessionTtlSecs"
+    )]
+    pub idle_session_ttl_secs: u64,
+    /// Sessions that may be open at once, idle or busy; `browser.max_active`
+    /// separately bounds the commands driving workers at the same time.
+    #[serde(default = "default_max_sessions", alias = "maxSessions")]
+    pub max_sessions: usize,
 }
 
 const fn default_max_request_bytes() -> usize {
@@ -346,6 +399,14 @@ const fn default_max_in_flight_per_principal() -> usize {
     8
 }
 
+const fn default_idle_session_ttl_secs() -> u64 {
+    1_800
+}
+
+const fn default_max_sessions() -> usize {
+    64
+}
+
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
@@ -357,6 +418,8 @@ impl Default for InterfaceConfig {
             token_records_path: default_token_records_path(),
             max_principals: default_max_principals(),
             max_in_flight_per_principal: default_max_in_flight_per_principal(),
+            idle_session_ttl_secs: default_idle_session_ttl_secs(),
+            max_sessions: default_max_sessions(),
         }
     }
 }
@@ -386,6 +449,9 @@ impl InterfaceConfig {
         }
         if self.max_in_flight_per_principal == 0 {
             return Err("interface max_in_flight_per_principal must be positive");
+        }
+        if self.max_sessions == 0 {
+            return Err("interface max_sessions must be positive");
         }
         Ok(())
     }
@@ -513,7 +579,6 @@ pub struct HttpConfig {
     pub allow_file_urls: bool,
     pub max_redirects: usize,
     pub max_header_bytes: usize,
-    pub max_body_bytes: usize,
     pub max_download_bytes: usize,
     pub request_timeout_ms: u64,
     pub max_concurrent_requests: usize,
@@ -527,7 +592,6 @@ impl Default for HttpConfig {
             allow_file_urls: false,
             max_redirects: 5,
             max_header_bytes: 64 * 1024,
-            max_body_bytes: 8 * 1024 * 1024,
             max_download_bytes: 64 * 1024 * 1024,
             request_timeout_ms: 30_000,
             max_concurrent_requests: 8,
@@ -919,6 +983,29 @@ scheduler_journal_path = "s"
     }
 
     #[test]
+    fn a_chromium_profile_lists_only_real_non_password_manager_extensions() {
+        let profile = |ids: serde_json::Value| {
+            serde_json::from_value::<BrowserSelectionConfig>(serde_json::json!({
+                "chromium": [{ "profileId": "p", "profileDir": "/p", "extensionWindows": ids }]
+            }))
+        };
+        let listed = profile(serde_json::json!(["mgkhaghdpkjmppcmnkfdedceidnbemnm"])).unwrap();
+        assert_eq!(
+            listed.chromium[0].extension_windows,
+            vec!["mgkhaghdpkjmppcmnkfdedceidnbemnm"]
+        );
+        let unlisted = profile(serde_json::json!([])).unwrap();
+        assert!(!serde_json::to_string(&unlisted)
+            .unwrap()
+            .contains("extensionWindows"));
+        let not_an_id = profile(serde_json::json!(["Wallet"])).unwrap_err();
+        assert!(not_an_id.to_string().contains("not an extension id"));
+        let manager =
+            profile(serde_json::json!(crate::PASSWORD_MANAGER_EXTENSION_IDS)).unwrap_err();
+        assert!(manager.to_string().contains("password manager"));
+    }
+
+    #[test]
     fn exact_firefox_profile_and_ordered_preferences_parse_from_config() {
         let exact: BrowserSelectionConfig = serde_json::from_value(serde_json::json!({
             "preference": { "mode": "exact", "engine": "firefox", "profileId": "profile-a" },
@@ -973,6 +1060,7 @@ scheduler_journal_path = "s"
         assert_eq!(interface.max_connections, 64);
         assert_eq!(interface.max_rejection_workers, 16);
         assert_eq!(interface.max_in_flight_per_principal, 8);
+        assert_eq!(interface.max_sessions, 64);
         assert_eq!(
             interface.token_records_path,
             std::path::PathBuf::from("./data/storage/authorities.json")
@@ -1033,6 +1121,10 @@ scheduler_journal_path = "s"
             },
             InterfaceConfig {
                 max_in_flight_per_principal: 0,
+                ..InterfaceConfig::default()
+            },
+            InterfaceConfig {
+                max_sessions: 0,
                 ..InterfaceConfig::default()
             },
         ] {

@@ -142,18 +142,7 @@ pub(crate) async fn connect(
                     let (reader, writer) = tokio::io::split(server_io);
                     let serving = async {
                         if protocol == "mcp" {
-                            let server = mcp_gateway::Server::for_interface(
-                                (state.bind_runtime)(handle.clone()),
-                                handle,
-                                state.events.clone(),
-                                state.mcp_resources.clone(),
-                            )
-                            .with_connection_toolset(toolset)
-                            .with_success_screenshots(state.mcp_success_screenshots)
-                            .with_workflow_dirs(state.mcp_workflow_dirs.clone())
-                            .with_jobs(std::sync::Arc::new(mcp_gateway::InProcessJobPort::new(
-                                state.scheduler.clone(),
-                            )));
+                            let server = state.mcp_server(handle).with_connection_toolset(toolset);
                             server
                                 .serve(reader, writer)
                                 .await

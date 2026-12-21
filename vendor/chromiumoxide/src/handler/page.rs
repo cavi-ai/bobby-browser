@@ -1,6 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use futures::channel::mpsc::{Receiver, Sender, channel};
+use futures::channel::mpsc::{Receiver, Sender, channel, unbounded};
 use futures::channel::oneshot::channel as oneshot_channel;
 use futures::stream::Fuse;
 use futures::{SinkExt, StreamExt};
@@ -19,11 +21,14 @@ use chromiumoxide_cdp::cdp::browser_protocol::input::{
     MouseButton,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::page::{
-    FrameId, GetLayoutMetricsParams, GetLayoutMetricsReturns, Viewport,
+    AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams, FrameId,
+    GetLayoutMetricsParams, GetLayoutMetricsReturns, RemoveScriptToEvaluateOnNewDocumentParams,
+    Viewport,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::target::{ActivateTargetParams, SessionId, TargetId};
 use chromiumoxide_cdp::cdp::js_protocol::runtime::{
-    CallFunctionOnParams, CallFunctionOnReturns, EvaluateParams, ExecutionContextId, RemoteObjectId,
+    AddBindingParams, CallFunctionOnParams, CallFunctionOnReturns, EvaluateParams,
+    EventBindingCalled, ExecutionContextId, RemoteObjectId, RemoveBindingParams,
 };
 use chromiumoxide_types::{Command, CommandResponse};
 
@@ -31,11 +36,15 @@ use crate::cmd::{CommandMessage, to_command_response};
 use crate::error::{CdpError, Result};
 use crate::handler::commandfuture::CommandFuture;
 use crate::handler::domworld::DOMWorldKind;
+use crate::handler::frame::UTILITY_WORLD_NAME;
 use crate::handler::httpfuture::HttpFuture;
-use crate::handler::target::{GetExecutionContext, TargetMessage};
+use crate::handler::target::{
+    FrameContext, GetExecutionContext, SetExecutionContext, TargetMessage,
+};
 use crate::handler::target_message_future::TargetMessageFuture;
 use crate::js::EvaluationResult;
 use crate::layout::Point;
+use crate::listeners::{EventListenerRequest, EventStream};
 use crate::page::ScreenshotParams;
 use crate::{ArcHttpRequest, keys, utils};
 
@@ -65,7 +74,7 @@ impl PageHandle {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PageInner {
     target_id: TargetId,
     session_id: SessionId,
@@ -329,10 +338,8 @@ impl PageInner {
         &self,
         evaluate: impl Into<EvaluateParams>,
     ) -> Result<EvaluationResult> {
+        // Without a context id Chrome evaluates in the page's main world.
         let mut evaluate = evaluate.into();
-        if evaluate.context_id.is_none() {
-            evaluate.context_id = self.execution_context().await?;
-        }
         if evaluate.await_promise.is_none() {
             evaluate.await_promise = Some(true);
         }
@@ -401,16 +408,149 @@ impl PageInner {
         frame_id: Option<FrameId>,
         dom_world: DOMWorldKind,
     ) -> Result<Option<ExecutionContextId>> {
-        let (tx, rx) = oneshot_channel();
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let (tx, rx) = oneshot_channel();
+            self.sender
+                .clone()
+                .send(TargetMessage::GetExecutionContext(GetExecutionContext {
+                    dom_world,
+                    frame_id: frame_id.clone(),
+                    tx,
+                }))
+                .await?;
+            let Some(frame) = rx.await? else {
+                return Ok(None);
+            };
+            if let Some(context) = frame.context {
+                return Ok(Some(context));
+            }
+            let context = match dom_world {
+                DOMWorldKind::Main => self.resolve_main_world(&frame).await?,
+                DOMWorldKind::Secondary => self.resolve_isolated_world(&frame).await?,
+            };
+            let document = frame.document;
+            self.sender
+                .clone()
+                .send(TargetMessage::SetExecutionContext(SetExecutionContext {
+                    frame_id: frame.frame_id,
+                    document,
+                    dom_world,
+                    context,
+                }))
+                .await?;
+            let (tx, rx) = oneshot_channel();
+            self.sender
+                .clone()
+                .send(TargetMessage::GetExecutionContext(GetExecutionContext {
+                    dom_world,
+                    frame_id: frame_id.clone(),
+                    tx,
+                }))
+                .await?;
+            match rx.await? {
+                Some(current)
+                    if current.document == document && current.context == Some(context) =>
+                {
+                    return Ok(Some(context));
+                }
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        }
+        Err(CdpError::msg(
+            "the frame changed while resolving its execution context",
+        ))
+    }
+
+    /// Learns a frame's main-world context id without `Runtime.enable`: a page
+    /// script takes a one-shot binding off the global object and calls it when
+    /// an isolated world of that frame dispatches a random event.
+    async fn resolve_main_world(&self, frame: &FrameContext) -> Result<ExecutionContextId> {
+        let page = self.clone();
+        let frame_id = frame.frame_id.clone();
+        let timeout = frame.timeout;
+        // Dropping a timed-out caller must leave the registration task running until cleanup.
+        tokio::spawn(async move { page.capture_main_world(frame_id, timeout).await })
+            .await
+            .map_err(|error| CdpError::msg(error.to_string()))?
+    }
+
+    async fn capture_main_world(
+        &self,
+        frame_id: FrameId,
+        timeout: Duration,
+    ) -> Result<ExecutionContextId> {
+        let name = binding_name();
+        let (tx, rx) = unbounded();
         self.sender
             .clone()
-            .send(TargetMessage::GetExecutionContext(GetExecutionContext {
-                dom_world,
-                frame_id,
-                tx,
-            }))
+            .send(TargetMessage::AddEventListener(
+                EventListenerRequest::new::<EventBindingCalled>(tx),
+            ))
             .await?;
-        Ok(rx.await?)
+        let mut calls = EventStream::<EventBindingCalled>::new(rx);
+        let capture = AddScriptToEvaluateOnNewDocumentParams::builder()
+            .source(format!(
+                "(()=>{{const n={name:?};const b=globalThis[n];if(typeof b!==\"function\")return;\
+                 delete globalThis[n];document.addEventListener(n,()=>b(\"\"),{{once:true}})}})()"
+            ))
+            .run_immediately(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        if let Err(error) = self.execute(AddBindingParams::new(name.clone())).await {
+            let _ = self.execute(RemoveBindingParams::new(name)).await;
+            return Err(error);
+        }
+        let script = match self.execute(capture).await {
+            Ok(script) => script.result.identifier,
+            Err(error) => {
+                let _ = self.execute(RemoveBindingParams::new(name)).await;
+                return Err(error);
+            }
+        };
+        let answered = tokio::time::timeout(timeout, async {
+            let world = CreateIsolatedWorldParams::builder()
+                .frame_id(frame_id)
+                .world_name(name.clone())
+                .build()
+                .map_err(CdpError::msg)?;
+            let world = self.execute(world).await?.result.execution_context_id;
+            let dispatch = EvaluateParams::builder()
+                .expression(format!("document.dispatchEvent(new Event({name:?}))"))
+                .context_id(world)
+                .build()
+                .map_err(CdpError::msg)?;
+            self.execute(dispatch).await?;
+            while let Some(call) = calls.next().await {
+                if call.name == name {
+                    return Ok(call.execution_context_id);
+                }
+            }
+            Err(CdpError::msg(
+                "the page closed before its main world answered",
+            ))
+        })
+        .await
+        .unwrap_or_else(|_| Err(CdpError::msg("the page's main world did not answer")));
+        // The binding goes first: a document started after the script is gone
+        // would otherwise keep the binding on its global object.
+        let _ = self.execute(RemoveBindingParams::new(name)).await;
+        let _ = self
+            .execute(RemoveScriptToEvaluateOnNewDocumentParams::new(script))
+            .await;
+        answered
+    }
+
+    /// A frame's isolated world, created on demand.
+    async fn resolve_isolated_world(&self, frame: &FrameContext) -> Result<ExecutionContextId> {
+        let world = CreateIsolatedWorldParams::builder()
+            .frame_id(frame.frame_id.clone())
+            .world_name(UTILITY_WORLD_NAME)
+            .grant_univeral_access(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        Ok(self.execute(world).await?.result.execution_context_id)
     }
 
     /// Returns metrics relating to the layout of the page
@@ -489,4 +629,154 @@ pub(crate) async fn execute<T: Command>(
     sender.send(TargetMessage::Command(msg)).await?;
     let resp = rx.await??;
     to_command_response::<T>(resp, method)
+}
+
+/// A fresh name of 13 lowercase letters a page cannot predict.
+fn binding_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    let mut bits = hasher.finish();
+    (0..13)
+        .map(|_| {
+            let letter = char::from(b'a' + (bits % 26) as u8);
+            bits /= 26;
+            letter
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chromiumoxide_cdp::cdp::browser_protocol::target::{SessionId, TargetId};
+    use chromiumoxide_types::{CallId, Response};
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn cancelled_context_lookup_removes_the_temporary_registration() {
+        use std::time::Duration;
+
+        let handle = PageHandle::new(TargetId::new("target"), SessionId::new("session"), None);
+        let PageHandle { mut rx, page } = handle;
+        let (installed, installed_rx) = oneshot_channel();
+        let mut installed = Some(installed);
+        let (resume, resume_rx) = oneshot_channel();
+        let mut resume_rx = Some(resume_rx);
+        let responder = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(message) = rx.next().await {
+                match message {
+                    TargetMessage::AddEventListener(_) => {}
+                    TargetMessage::Command(command) => {
+                        let (request, sender) = command.split();
+                        let method = request.method.to_string();
+                        let result = match method.as_str() {
+                            AddScriptToEvaluateOnNewDocumentParams::IDENTIFIER => {
+                                installed.take().unwrap().send(()).unwrap();
+                                resume_rx.take().unwrap().await.unwrap();
+                                serde_json::json!({ "identifier": "temporary-script" })
+                            }
+                            CreateIsolatedWorldParams::IDENTIFIER => {
+                                serde_json::json!({ "executionContextId": 11 })
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let _ = sender.send(Ok(Response {
+                            id: CallId::new(1),
+                            result: Some(result),
+                            error: None,
+                        }));
+                        methods.push(method.clone());
+                        if method == RemoveScriptToEvaluateOnNewDocumentParams::IDENTIFIER {
+                            return methods;
+                        }
+                    }
+                    other => panic!("unexpected target message: {other:?}"),
+                }
+            }
+            methods
+        });
+        let lookup = tokio::spawn(async move {
+            page.resolve_main_world(&FrameContext {
+                frame_id: FrameId::new("frame"),
+                document: 1,
+                context: None,
+                timeout: Duration::from_millis(50),
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), installed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        lookup.abort();
+        assert!(lookup.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        let methods = tokio::time::timeout(Duration::from_secs(2), responder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            methods.ends_with(&[
+                RemoveBindingParams::IDENTIFIER.to_owned(),
+                RemoveScriptToEvaluateOnNewDocumentParams::IDENTIFIER.to_owned(),
+            ]),
+            "{methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_resolved_across_navigation_is_not_returned() {
+        let handle = PageHandle::new(TargetId::new("target"), SessionId::new("session"), None);
+        let PageHandle { mut rx, page } = handle;
+        let responder = tokio::spawn(async move {
+            let mut document = 1u64;
+            let mut cached: Option<ExecutionContextId> = None;
+            let mut next_context = 11i64;
+            let mut navigated = false;
+            while let Some(message) = rx.next().await {
+                match message {
+                    TargetMessage::GetExecutionContext(request) => {
+                        let _ = request.tx.send(Some(FrameContext {
+                            frame_id: FrameId::new("frame"),
+                            document,
+                            context: cached,
+                            timeout: std::time::Duration::from_secs(1),
+                        }));
+                    }
+                    TargetMessage::SetExecutionContext(resolved) => {
+                        if !navigated {
+                            navigated = true;
+                            document += 1;
+                            cached = None;
+                        } else if resolved.document == document {
+                            cached = Some(resolved.context);
+                        }
+                    }
+                    TargetMessage::Command(command) => {
+                        let (request, sender) = command.split();
+                        assert_eq!(
+                            request.method.as_ref(),
+                            CreateIsolatedWorldParams::IDENTIFIER
+                        );
+                        let context = ExecutionContextId::new(next_context);
+                        next_context += 1;
+                        let response = Response {
+                            id: CallId::new(1),
+                            result: Some(serde_json::json!({ "executionContextId": context })),
+                            error: None,
+                        };
+                        let _ = sender.send(Ok(response));
+                    }
+                    other => panic!("unexpected target message: {other:?}"),
+                }
+            }
+        });
+
+        let resolved = page.secondary_execution_context().await.unwrap();
+        responder.abort();
+        assert_eq!(resolved, Some(ExecutionContextId::new(12)));
+    }
 }

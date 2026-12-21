@@ -200,18 +200,49 @@ struct StoreState {
 }
 
 struct CachedSite {
-    site: SiteContext,
+    site: Arc<SiteContext>,
+    oldest_day: Option<u32>,
     bytes: usize,
     last_used: u64,
+}
+
+// A sweep publishes its cutoff before it writes any files. A stale or
+// unverified entry must still be filtered if persistence fails partway.
+fn oldest_verified_day(site: &SiteContext) -> Option<u32> {
+    let mut oldest = u32::MAX;
+    for page in site.pages.values() {
+        if page.forms.is_empty() && page.labels.is_empty() {
+            return None;
+        }
+        for label in page.labels.values() {
+            oldest = oldest.min(label.stats.last_verified_day?);
+        }
+        for form in page.forms.values() {
+            if form.controls.is_empty() {
+                return None;
+            }
+            for control in &form.controls {
+                if control.intents.is_empty() {
+                    return None;
+                }
+                for stats in control.intents.values() {
+                    oldest = oldest.min(stats.last_verified_day?);
+                }
+            }
+        }
+    }
+    Some(oldest)
 }
 
 impl CachedSite {
     fn new(key: &str, site: SiteContext) -> Self {
         Self {
+            oldest_day: oldest_verified_day(&site),
             bytes: limits::site_bytes(&site)
+                .saturating_add(size_of::<SiteContext>() + 2 * size_of::<usize>())
                 .saturating_add(key.len())
                 .saturating_add(limits::node_bytes::<String, Self>()),
-            site,
+            site: Arc::new(site),
             last_used: 0,
         }
     }
@@ -286,18 +317,14 @@ impl StoreState {
         self.sites.insert(key, entry);
     }
 
-    fn get(&mut self, key: &str) -> Option<SiteContext> {
+    fn get(&mut self, key: &str) -> Option<(Arc<SiteContext>, Option<u32>)> {
         self.clock = self.clock.wrapping_add(1);
         let entry = self.sites.get_mut(key)?;
         entry.last_used = self.clock;
-        let mut site = entry.site.clone();
-        if let Some(cutoff) = self.retention_cutoff {
-            prune_site(&mut site, cutoff);
-            if site.pages.is_empty() && site.challenges.is_empty() {
-                return None;
-            }
-        }
-        Some(site)
+        let prune = self
+            .retention_cutoff
+            .filter(|cutoff| entry.oldest_day < Some(*cutoff));
+        Some((Arc::clone(&entry.site), prune))
     }
 
     fn mark_dirty(&mut self, key: &str) {
@@ -414,26 +441,34 @@ impl ContextStore {
         Ok((store, report))
     }
 
-    /// In-memory view of a site, if present.
+    /// Owned view for callers that need to modify a copy.
     pub async fn site(&self, site_key: &str) -> Option<SiteContext> {
-        {
+        self.site_snapshot(site_key).await.map(Arc::unwrap_or_clone)
+    }
+
+    /// An immutable view of one revision. Reacquire it after updates or
+    /// retention sweeps. Matching and any outstanding pruning run unlocked.
+    pub async fn site_snapshot(&self, site_key: &str) -> Option<Arc<SiteContext>> {
+        let mut guard = None;
+        loop {
             let mut state = self.state.lock().await;
-            if let Some(site) = state.get(site_key) {
-                return Some(site);
+            if let Some((mut site, prune)) = state.get(site_key) {
+                let retention = state.retention_cutoff.is_some();
+                drop(state);
+                if let Some(cutoff) = prune {
+                    prune_site(Arc::make_mut(&mut site), cutoff);
+                }
+                return (!retention || !site.pages.is_empty() || !site.challenges.is_empty())
+                    .then_some(site);
             }
             if state.dirty.contains_key(site_key) {
                 return None;
             }
-        }
-        let _guard = self.flushing.lock().await;
-        {
-            let mut state = self.state.lock().await;
-            if let Some(site) = state.get(site_key) {
-                return Some(site);
+            if guard.is_some() {
+                break;
             }
-            if state.dirty.contains_key(site_key) {
-                return None;
-            }
+            drop(state);
+            guard = Some(self.flushing.lock().await);
         }
         let (key, mut site) = load_envelope(&self.path(site_key), self.limits)
             .await
@@ -447,7 +482,8 @@ impl ContextStore {
                 return None;
             }
         }
-        let entry = CachedSite::new(&key, site.clone());
+        let entry = CachedSite::new(&key, site);
+        let site = Arc::clone(&entry.site);
         let mut state = self.state.lock().await;
         if state.make_room(&key, entry.bytes, false, self.limits) {
             state.insert(key, entry);
@@ -517,7 +553,7 @@ impl ContextStore {
             }
         };
         let mut site = match current {
-            Some(site) => site,
+            Some((site, _)) => Arc::unwrap_or_clone(site),
             None => {
                 let path = self.path(site_key);
                 match tokio::fs::try_exists(&path).await {
@@ -631,13 +667,14 @@ impl ContextStore {
     /// probabilistic prior a challenge detector boosts from. `None` when the
     /// site has no recorded challenge history.
     pub async fn challenge_prior(&self, site_key: &str) -> Option<(String, ChallengeStats)> {
-        self.site(site_key)
+        self.site_snapshot(site_key)
             .await?
             .challenges
-            .into_iter()
+            .iter()
             .max_by_key(|(_, stats)| {
                 u128::from(stats.success_count) + u128::from(stats.failure_count)
             })
+            .map(|(name, stats)| (name.clone(), stats.clone()))
     }
 
     /// Persists every dirty site. Returns the keys that failed to write;
@@ -758,10 +795,20 @@ impl ContextStore {
         let mut dropped = 0_u64;
         let keys: Vec<_> = self.state.lock().await.sites.keys().cloned().collect();
         for key in keys {
-            let mut site = match self.state.lock().await.sites.get(&key) {
-                Some(entry) => entry.site.clone(),
-                None => continue,
+            let snapshot = {
+                let state = self.state.lock().await;
+                let Some(entry) = state.sites.get(&key) else {
+                    continue;
+                };
+                if entry.oldest_day >= Some(cutoff)
+                    && !(entry.site.pages.is_empty() && entry.site.challenges.is_empty())
+                    && !state.dirty.contains_key(&key)
+                {
+                    continue;
+                }
+                Arc::clone(&entry.site)
             };
+            let mut site = Arc::unwrap_or_clone(snapshot);
             let (removed, changed) = prune_site(&mut site, cutoff);
             dropped += removed;
             let empty = site.pages.is_empty() && site.challenges.is_empty();

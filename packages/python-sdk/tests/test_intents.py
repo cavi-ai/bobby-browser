@@ -8,10 +8,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bobby_browser.intents import locate_envelope  # noqa: E402
+from bobby_browser.intents import follow_runtime_command, locate_envelope  # noqa: E402
 
 
 class IntentEnvelopeTests(unittest.TestCase):
+    def test_follow_target_wait(self) -> None:
+        wait = {"timeoutMs": 8000, "condition": {"kind": "networkQuiet", "idleMs": 200, "maxInFlight": 0}}
+        self.assertNotIn("targetWaitMs", follow_runtime_command("Next", wait)["input"]["input"])
+        for ms in (0, 5000):
+            body = follow_runtime_command("Next", wait, target_wait_ms=ms)["input"]["input"]
+            self.assertEqual(body["targetWaitMs"], ms)
+            self.assertEqual(body["expectedDestination"], wait)
+        for invalid in (-1, True, 0.5, 5001):
+            with self.assertRaises(ValueError):
+                follow_runtime_command("Next", wait, target_wait_ms=invalid)
+        with self.assertRaises(ValueError):
+            follow_runtime_command("Next", wait, boundary=True, target_wait_ms=0)
+
     def test_locate_envelope_uses_the_intent_command_shape(self) -> None:
         envelope = locate_envelope(
             {
