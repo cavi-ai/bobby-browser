@@ -18,9 +18,20 @@ impl From<String> for TimestampParseError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(transparent))]
 pub struct WireTimestamp(Timestamp);
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for WireTimestamp {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "WireTimestamp".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "string", "format": "date-time"})
+    }
+}
 
 // Earliest UTC instant that prints with a four-digit year. Jiff supplies
 // the upper bound, chosen to support all of its legal UTC offsets.

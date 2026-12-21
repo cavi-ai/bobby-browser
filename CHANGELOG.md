@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The Rust SDK timestamp arithmetic takes `jiff` 1.0 durations.
+
 ## 0.29.0 - 2026-12-21
 
 ### Added
