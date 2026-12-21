@@ -71,7 +71,7 @@ jobs:
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release-gate.py "$RELEASE_TAG" --assets --timeout 0
+        run: python3 scripts/release-gate.py "$RELEASE_TAG" --assets
 
       - name: Verify every artifact carries one version
         run: python3 scripts/check-version-agreement.py

@@ -8,14 +8,26 @@ spec.loader.exec_module(gate)
 
 
 class ReleaseGateTest(unittest.TestCase):
-    def test_ci_exact_identity_and_latest_attempt(self):
-        run = dict(event='push', head_branch='v0.27.0', head_sha='a' * 40, run_number=1, run_attempt=1, status='completed', conclusion='success', id=1)
-        jobs = lambda _: [dict(name=n, conclusion='success') for n in gate.REQUIRED_JOBS]
-        self.assertEqual(gate.ci_result([run], 'v0.27.0', 'a' * 40, jobs), 'success')
-        self.assertEqual(gate.ci_result([run], 'v0.27.0', 'b' * 40, jobs), 'failed')
-        self.assertEqual(gate.ci_result([run], 'v0.27.0', 'a' * 40, lambda _: []), 'failed')
-        failed = dict(run, run_number=2, conclusion='failure')
-        self.assertEqual(gate.ci_result([run, failed], 'v0.27.0', 'a' * 40, jobs), 'failed')
+    def test_tag_needs_merged_pull_request_with_same_tree_and_passing_checks(self):
+        tag, head = 'a' * 40, 'h' * 40
+        def api(pulls=None, head_tree='t', checks=None):
+            runs = checks if checks is not None else [dict(id=1, name=n, conclusion='success', app=dict(slug='github-actions')) for n in gate.REQUIRED_JOBS]
+            paths = {
+                f'repos/o/r/commits/{tag}/pulls': pulls if pulls is not None else [dict(merged_at='now', merge_commit_sha=tag, head=dict(sha=head))],
+                f'repos/o/r/git/commits/{tag}': {'tree': {'sha': 't'}},
+                f'repos/o/r/git/commits/{head}': {'tree': {'sha': head_tree}},
+                f'repos/o/r/commits/{head}/check-runs?per_page=100': {'check_runs': runs},
+            }
+            return paths.__getitem__
+        self.assertTrue(gate.pr_checks_passed('o/r', tag, api()))
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(pulls=[])))
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(pulls=[dict(merged_at=None, merge_commit_sha=tag, head=dict(sha=head))])))
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(head_tree='other')))
+        passing = [dict(id=1, name=n, conclusion='success', app=dict(slug='github-actions')) for n in gate.REQUIRED_JOBS]
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=passing[1:])))
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=[dict(r, app=dict(slug='other')) for r in passing])))
+        rerun_failed = passing + [dict(passing[0], id=2, conclusion='failure')]
+        self.assertFalse(gate.pr_checks_passed('o/r', tag, api(checks=rerun_failed)))
 
     def test_qualified_tag_peeling_and_checkout_identity(self):
         paths = {

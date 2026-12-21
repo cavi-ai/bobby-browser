@@ -18,7 +18,7 @@ cache-mode: none
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
     outputs:
       sha: ${{ steps.gate.outputs.sha }}
     permissions:
@@ -30,7 +30,7 @@ jobs:
           ref: refs/heads/${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require successful CI on the exact tag
+      - name: Require the merged pull request checks for the tag
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -267,7 +267,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: python3 scripts/release-gate.py "$TAG" --timeout 0
+        run: python3 scripts/release-gate.py "$TAG"
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -352,7 +352,7 @@ jobs:
           RELEASE_COMMIT: ${{ needs.preflight.outputs.sha }}
         run: |
           set -euo pipefail
-          python3 scripts/release-gate.py "$TAG" --assets --timeout 0
+          python3 scripts/release-gate.py "$TAG" --assets
           for workflow in publish.yml publish-crates.yml publish-python.yml; do
             gh workflow run "$workflow" --ref "$TAG" -f tag="$TAG" -f commit="$RELEASE_COMMIT" -f dry_run=false
           done

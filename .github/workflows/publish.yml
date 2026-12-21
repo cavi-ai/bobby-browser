@@ -54,7 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: python3 scripts/release-gate.py "$RELEASE_TAG" --assets --timeout 0
+        run: python3 scripts/release-gate.py "$RELEASE_TAG" --assets
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:

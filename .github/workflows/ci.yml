@@ -1,11 +1,9 @@
 name: CI
 
-# Runs on every pull request, a release tag, or by hand. Every job finishes
+# Runs on every pull request, or by hand. Every job finishes
 # within 15 minutes; a check that cannot does not belong here.
 on:
   pull_request:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -97,7 +95,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Chromium page and popup lifecycle
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'pull_request'
         run: |
           cargo test -p worker-pool --test chromium_worker --locked -- open_page_and_popup_settle_before_returning_evidence --ignored --exact
           cargo test -p worker-pool --test chromium_worker --locked -- concurrent_popup_discovery_shares_one_page_identity --ignored --exact
