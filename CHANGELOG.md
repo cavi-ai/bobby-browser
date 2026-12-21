@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+## 0.29.1 - 2026-12-21
+
 ### Changed
 
 - The Rust SDK timestamp arithmetic takes `jiff` 1.0 durations.
+
+### Fixed
+
+- The TypeScript SDK is published to npm again; 0.29.0 was not.
 
 ## 0.29.0 - 2026-12-21
 
