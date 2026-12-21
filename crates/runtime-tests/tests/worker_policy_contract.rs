@@ -864,3 +864,24 @@ async fn artifact_upload_chromium() {
 async fn artifact_upload_firefox() {
     artifact_upload_contract(Engine::Firefox).await;
 }
+
+const NAVIGATOR_PAGE: &str = "<!doctype html><title>Navigator</title><p id='own'></p>\
+    <script>document.getElementById('own').textContent = \
+    Object.getOwnPropertyNames(navigator).join(',') || 'none';</script>";
+
+/// workflow_start opens its page before any command runs; a session that did
+/// not opt into fingerprinting must still get the browser's own navigator.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn first_page_follows_the_fingerprint_policy_chromium() {
+    let site = FixtureSite::spawn(vec![("/", Route::Html(NAVIGATOR_PAGE.into()))]).await;
+    let rig = Rig::chromium().await;
+    let live = Live::open(&rig, &site.url("/")).await;
+    let read = live.call("inspect", json!({"selector":"#own"})).await;
+    assert_eq!(read["status"], "completed", "{read}");
+    assert_eq!(
+        read["evidence"][0]["text"], "none",
+        "a session without the fingerprint opt-in got a spoofed navigator: {read}"
+    );
+    live.close().await;
+}

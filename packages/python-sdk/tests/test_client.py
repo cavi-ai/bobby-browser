@@ -477,11 +477,51 @@ class ClientUnitTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.kind, "protocol")
 
+    def test_submit_command_rejects_invalid_status_and_failed_error(self) -> None:
+        responses = (
+            (200, {"status": ["completed"]}),
+            (500, {"status": "failed", "error": ["unexpected"]}),
+            (500, {"status": "failed", "error": {"code": 1}}),
+            (500, {"status": "failed"}),
+        )
+        pending = iter(responses)
+
+        def handler(req: _Handler) -> None:
+            req.read_body()
+            req.reply_json(*next(pending))
+
+        server = self._serve(handler)
+        client = BrowserRuntimeClient(server.base_url, "token")
+        for http_status, payload in responses:
+            with self.subTest(payload=payload):
+                with self.assertRaises(RuntimeClientError) as caught:
+                    client.submit_command({"schemaVersion": 1, "commandId": "cmd-x"})
+                self.assertEqual(caught.exception.kind, "protocol")
+                self.assertEqual(caught.exception.status, http_status)
+
+    def test_recover_workflow_rejects_unknown_status(self) -> None:
+        decisions = ("unrecognized", ["resumed"])
+        pending = iter(decisions)
+
+        def handler(req: _Handler) -> None:
+            req.reply_json(200, {"status": next(pending)})
+
+        server = self._serve(handler)
+        client = BrowserRuntimeClient(server.base_url, "token")
+        for status in decisions:
+            with self.subTest(status=status):
+                with self.assertRaises(RuntimeClientError) as caught:
+                    client.recover_workflow("00000000-0000-4000-8000-000000000002")
+                self.assertEqual(caught.exception.kind, "protocol")
+                self.assertEqual(caught.exception.status, 200)
+
     # ---- status discriminator preserved -----------------------------------
 
     def test_submit_command_status_discriminator_preserved(self) -> None:
         for status, http_status, extra in (
             ("completed", 200, {"evidence": []}),
+            ("failed", 422, {"error": {"code": "invalidRequest", "message": "x", "layer": "interface", "retryable": False}}),
+            ("failed", 500, {"error": {"code": "verificationFailed", "message": "x", "layer": "page", "retryable": False}}),
             ("policyDenied", 403, {"error": {"code": "policyDenied", "message": "x", "layer": "interface", "retryable": False}}),
             (
                 "resourceExhausted",

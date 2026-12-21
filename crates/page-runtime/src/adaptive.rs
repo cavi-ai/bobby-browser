@@ -11,7 +11,7 @@ use intent_engine::{
     IntentBrowser, IntentEngine, IntentOutcome, VisionAssist, VisionContext, TYPED_VALUE_VERIFIED,
 };
 use network_engine::{
-    DirectHttpExecutor, EligibilityDecision, EligibilityPolicy, HttpCandidate, NetworkPolicy,
+    DirectHttpExecutor, EligibilityDecision, EligibilityPolicy, HttpDownload, NetworkPolicy,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -45,6 +45,9 @@ pub struct SessionGate {
     pub fingerprint: bool,
     pub humanize: bool,
     pub collect_training_data: bool,
+    /// The session may drive windows opened by the extensions the operator
+    /// listed for its browser.
+    pub extension_windows: bool,
     /// The outcome of resolving this session's named vision node.
     pub vision_node: NodeSelection,
 }
@@ -105,6 +108,7 @@ impl std::fmt::Debug for SessionGate {
             .field("fingerprint", &self.fingerprint)
             .field("humanize", &self.humanize)
             .field("collect_training_data", &self.collect_training_data)
+            .field("extension_windows", &self.extension_windows)
             .field("vision_node", &self.vision_node)
             .finish()
     }
@@ -123,10 +127,10 @@ struct WorkerIntentBrowser<'a> {
     lease: &'a WorkerLease,
     /// The command's deadline; bounds the waits the intent runs.
     deadline: types::WireTimestamp,
-    /// Time this intent has spent waiting for absent targets. All its target
-    /// waits (each field of a form) share one [`TARGET_APPEAR_CAP`], so a form
-    /// waits for late fields once, not once per field.
-    target_waited: std::sync::Mutex<StdDuration>,
+    /// Remaining polling time for absent targets, shared across form fields.
+    target_wait_remaining: std::sync::Mutex<StdDuration>,
+    /// Only a best-effort follow with an authorized provider can escalate early.
+    assisted_follow: Option<&'a str>,
     /// Finds on-screen controls for vision windows; `None` finds none.
     control_detector: Option<Arc<crate::perception::ControlDetector>>,
     /// Keeps each screenshot's controls and text until the page changes.
@@ -135,25 +139,85 @@ struct WorkerIntentBrowser<'a> {
 
 /// Longest an action waits for its target to appear.
 /// It is the only wait for a late target: the resolvers fail at once.
-const TARGET_APPEAR_CAP: StdDuration = StdDuration::from_secs(5);
+const TARGET_APPEAR_CAP: StdDuration = StdDuration::from_millis(types::MAX_TARGET_WAIT_MS);
 
 /// How often an intent re-gathers while its target is absent.
 const TARGET_REGATHER_INTERVAL: StdDuration = StdDuration::from_millis(250);
 
+fn assisted_follow_name(
+    intent: &types::IntentCommand,
+    gate: VisionGate,
+    has_provider: bool,
+) -> Option<&str> {
+    let types::IntentCommand::Follow(follow) = intent else {
+        return None;
+    };
+    let hints = &follow.hints;
+    let name = hints.accessible_name.as_deref()?;
+    (gate.session_ok
+        && gate.capability_ok
+        && has_provider
+        && !follow.boundary
+        && hints.allow_best_match
+        && matches!(hints.role.as_deref(), Some("button" | "link"))
+        && hints.near_text.is_none()
+        && hints.ordinal.is_none()
+        && hints.attributes.is_empty()
+        && hints.frame_path.is_empty()
+        && hints.shadow_path.is_empty()
+        && name == follow.purpose.trim()
+        && !name.is_empty())
+    .then_some(name)
+}
+
+/// A role mismatch can be a stale hint. Only shorten the wait when exactly one
+/// actionable navigation control has the requested name across the whole page.
+/// The original target and census still go through normal resolution and vision.
+fn alternate_control<'a>(
+    name_only: &TargetSpec,
+    census: &'a [dom_engine::Candidate],
+) -> Option<&'a dom_engine::Candidate> {
+    // Avoid ranking and normalizing every name on a genuinely absent target.
+    if !census.iter().any(|c| c.name == name_only.accessible_name) {
+        return None;
+    }
+    let policy = dom_engine::ResolutionPolicy {
+        require_visible: false,
+        ..Default::default()
+    };
+    let matches = dom_engine::rank_candidates(name_only, census, &policy).ok()?;
+    let [(control, _)] = matches.as_slice() else {
+        return None;
+    };
+    (control.frame_path.is_empty()
+        && control.state.visible
+        && control.state.enabled
+        && control.name == name_only.accessible_name
+        && matches!(control.role.as_deref(), Some("button" | "link")))
+    .then_some(*control)
+}
+
 /// Waits until `target` resolves among the candidates `gather` returns, the
 /// census the intent's own locate reads (frames included), for at most
 /// `budget`. Only absence waits: a match, an ambiguous or invalid target, or a
-/// failed gather returns at once. Returns the time spent.
+/// failed gather returns at once.
 async fn await_gathered_target<F, Fut>(
     target: &TargetSpec,
     budget: StdDuration,
+    assisted_follow: Option<&str>,
     gather: F,
-) -> StdDuration
+) -> (StdDuration, Option<Vec<dom_engine::Candidate>>)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<dom_engine::Candidate>, CommandError>>,
 {
     let started = tokio::time::Instant::now();
+    let name_only = assisted_follow.map(|name| TargetSpec {
+        accessible_name: Some(name.to_owned()),
+        ..Default::default()
+    });
+    let mut previous = None;
+    let mut consecutive = 0;
     loop {
         let Ok(census) = gather().await else {
             break;
@@ -168,11 +232,25 @@ where
         );
         let elapsed = started.elapsed();
         if !absent || elapsed >= budget {
-            break;
+            return (elapsed, Some(census));
+        }
+        if let Some(probe) = &name_only {
+            // Give late controls two full polling intervals to take priority.
+            let current = alternate_control(probe, &census);
+            if current != previous.as_ref() {
+                previous = current.cloned();
+                consecutive = 0;
+            }
+            if current.is_some() {
+                consecutive += 1;
+                if consecutive == 3 {
+                    return (elapsed, Some(census));
+                }
+            }
         }
         tokio::time::sleep(TARGET_REGATHER_INTERVAL.min(budget - elapsed)).await;
     }
-    started.elapsed()
+    (started.elapsed(), None)
 }
 
 /// Half the time left before `deadline`, at most `cap`. The other half stays
@@ -484,18 +562,36 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
             .await
     }
 
-    async fn await_target(&self, page_id: &PageId, target: &TargetSpec) {
-        let waited = || {
-            self.target_waited
+    async fn wait_and_collect_candidates(
+        &self,
+        page_id: &PageId,
+        target: &TargetSpec,
+    ) -> Result<Vec<dom_engine::Candidate>, CommandError> {
+        let remaining = || {
+            self.target_wait_remaining
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let left = TARGET_APPEAR_CAP.saturating_sub(*waited());
-        let elapsed = await_gathered_target(target, wait_budget(self.deadline, left), || {
-            self.collect_candidates(page_id, target)
-        })
+        let left = *remaining();
+        // With no polling, let the intent resolve this single census itself.
+        if left.is_zero() {
+            return self.collect_candidates(page_id, target).await;
+        }
+        let (elapsed, census) = await_gathered_target(
+            target,
+            wait_budget(self.deadline, left),
+            self.assisted_follow,
+            || self.collect_candidates(page_id, target),
+        )
         .await;
-        *waited() += elapsed;
+        {
+            let mut left = remaining();
+            *left = left.saturating_sub(elapsed);
+        }
+        match census {
+            Some(census) => Ok(census),
+            None => self.collect_candidates(page_id, target).await,
+        }
     }
 
     async fn settle_page(&self, page_id: &PageId, requested_url: Option<&str>) {
@@ -1075,11 +1171,6 @@ fn single_filename(value: &str) -> Result<String, CommandError> {
 #[derive(Clone, Default)]
 pub struct AdaptivePageEngine {
     direct: Option<DirectComponents>,
-    /// Pages that have seen a non-read-only command since their last
-    /// navigation. A whole-page read of a tainted page must come from the
-    /// live DOM: a direct-HTTP refetch of the URL answers the app shell,
-    /// not the post-interaction state.
-    taints: Arc<tokio::sync::Mutex<std::collections::HashSet<types::PageId>>>,
     vision_assist: Option<Arc<dyn VisionAssist>>,
     structured_extractor: Option<Arc<dyn intent_engine::StructuredExtractor>>,
     /// Prefill proposal cache handle. `None` unless `[vision].prefill` is
@@ -1128,7 +1219,6 @@ impl AdaptivePageEngine {
                 downloads_root: None,
                 network,
             }),
-            taints: Default::default(),
             vision_assist: None,
             structured_extractor: None,
             proposals: None,
@@ -1291,46 +1381,6 @@ impl AdaptivePageEngine {
         page: Option<PageState>,
         gate: &SessionGate,
     ) -> Result<AdaptiveExecution, AdaptiveFailure> {
-        let result = self.execute_inner(envelope, lease, page, gate).await;
-        self.record_page_taint(envelope, result.is_ok()).await;
-        result
-    }
-
-    /// Taint bookkeeping: navigation replaces the DOM with a fresh document
-    /// (refetch == live again), so it clears the taint; any other
-    /// non-Replayable command that touches the page may have mutated it, so
-    /// it sets it.
-    async fn record_page_taint(&self, envelope: &CommandEnvelope, succeeded: bool) {
-        let Some(page_id) = envelope.page_id.as_ref() else {
-            return;
-        };
-        let mut taints = self.taints.lock().await;
-        if matches!(
-            envelope.command,
-            RuntimeCommand::Primitive(PrimitiveCommand::Navigate(_))
-        ) {
-            if succeeded {
-                taints.remove(page_id);
-            } else {
-                // A failed navigation may still have replaced or partially
-                // mutated the document. Preserve correctness by requiring a
-                // live-DOM read until a later navigation succeeds.
-                taints.insert(page_id.clone());
-            }
-        } else if envelope.command.class() != types::CommandClass::Replayable
-            && !side_band_of_the_dom(&envelope.command)
-        {
-            taints.insert(page_id.clone());
-        }
-    }
-
-    async fn execute_inner(
-        &self,
-        envelope: &CommandEnvelope,
-        lease: &WorkerLease,
-        page: Option<PageState>,
-        gate: &SessionGate,
-    ) -> Result<AdaptiveExecution, AdaptiveFailure> {
         let vision_gate = gate.vision;
         if let RuntimeCommand::Intent(intent) = &envelope.command {
             let assist = gate
@@ -1396,205 +1446,87 @@ impl AdaptivePageEngine {
             )
             .await;
         };
-        let page_url = page
-            .as_ref()
-            .and_then(|page| page.url.as_deref())
-            .unwrap_or_default();
-        // A whole-page read of a page that has mutated since load must come
-        // from the live DOM: a direct-HTTP refetch answers the app shell.
-        if matches!(command, PrimitiveCommand::Inspect(_)) {
-            let tainted = match envelope.page_id.as_ref() {
-                Some(page_id) => self.taints.lock().await.contains(page_id),
-                None => false,
-            };
-            if tainted {
-                return browser_execute(
-                    envelope,
-                    lease,
-                    ExecutionPath::Browser,
-                    ExecutionReason::PageMutated,
-                    0,
-                )
-                .await;
-            }
-        }
-        match direct.eligibility.classify(command, page_url) {
-            EligibilityDecision::Denied(error) => {
-                if matches!(command, PrimitiveCommand::Inspect(_)) {
-                    // The direct-HTTP path is a read optimization over a page
-                    // the browser already has open. A network-policy denial
-                    // there (e.g. loopback) must degrade to the browser, not
-                    // fail a DOM read with a network error code. Downloads
-                    // keep the hard denial: that denial is the boundary.
-                    browser_execute(
-                        envelope,
-                        lease,
-                        ExecutionPath::BrowserFallback,
-                        ExecutionReason::PolicyRequired,
-                        0,
-                    )
-                    .await
-                } else {
-                    Err(error.into())
-                }
-            }
+        match direct.eligibility.classify(command) {
+            EligibilityDecision::Denied(error) => Err(error.into()),
             EligibilityDecision::Browser(reason) => {
                 browser_execute(envelope, lease, ExecutionPath::Browser, reason, 0).await
             }
             EligibilityDecision::DirectHttp(reason) => {
-                let download_destination = match command {
-                    PrimitiveCommand::DownloadUrl(command) => {
-                        match (&direct.downloads_root, command.save_as.as_deref()) {
-                            (_, None) => None,
-                            (Some(root), Some(save_as)) => Some(
-                                DownloadDestination::validate(root, save_as, &envelope.command_id)
-                                    .await?,
-                            ),
-                            (None, Some(_)) => {
-                                return Err(download_policy_error(
-                                    "download destination storage is not configured",
-                                )
-                                .into())
-                            }
-                        }
-                    }
-                    _ => None,
+                let PrimitiveCommand::DownloadUrl(command) = command else {
+                    unreachable!("eligibility only selects downloads for direct HTTP");
                 };
+                let download_destination =
+                    match (&direct.downloads_root, command.save_as.as_deref()) {
+                        (_, None) => None,
+                        (Some(root), Some(save_as)) => Some(
+                            DownloadDestination::validate(root, save_as, &envelope.command_id)
+                                .await?,
+                        ),
+                        (None, Some(_)) => {
+                            return Err(download_policy_error(
+                                "download destination storage is not configured",
+                            )
+                            .into())
+                        }
+                    };
                 let page_id = envelope.page_id.as_ref().expect("validated page id");
                 let snapshot = worker_pool::web_state_or_default(lease.worker().web_state())
                     .http_state(page_id)
                     .await?;
                 let version = snapshot.version;
-                let candidate = match command {
-                    PrimitiveCommand::Inspect(command) => {
-                        match direct.executor.inspect(&snapshot, command).await {
-                            Ok(candidate) => candidate,
-                            // A network-policy denial (e.g. loopback) and cookie
-                            // state the HTTP mirror cannot prove equivalent are
-                            // only known at fetch time, after eligibility routed
-                            // the read here. Degrade to the browser — which has
-                            // the page open — instead of failing a DOM read
-                            // with a network error code.
-                            Err(error) if error.code == ErrorCode::NetworkPolicyDenied => {
-                                return browser_execute(
-                                    envelope,
-                                    lease,
-                                    ExecutionPath::BrowserFallback,
-                                    ExecutionReason::PolicyRequired,
-                                    version,
-                                )
-                                .await;
-                            }
-                            Err(error) if error.code == ErrorCode::HttpEquivalenceUnproven => {
-                                return browser_execute(
-                                    envelope,
-                                    lease,
-                                    ExecutionPath::BrowserFallback,
-                                    ExecutionReason::StateConflict,
-                                    version,
-                                )
-                                .await;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                let HttpDownload {
+                    bytes,
+                    filename,
+                    media_type,
+                    state,
+                    meta,
+                } = direct.executor.download(&snapshot, command).await?;
+                let extension = safe_extension(&filename);
+                let pending = direct
+                    .artifacts
+                    .put_pending(
+                        &envelope.session_id,
+                        page_id,
+                        &media_type,
+                        extension,
+                        &bytes,
+                        direct.network.max_download_bytes,
+                    )
+                    .await
+                    .map_err(artifact_error)?;
+                let mut saved_to: Option<String> = None;
+                let download = match download_destination {
+                    Some(destination) => {
+                        saved_to = Some(destination.reported_path.clone());
+                        Some(destination.stage(&bytes).await?)
                     }
-                    PrimitiveCommand::DownloadUrl(command) => {
-                        direct.executor.download(&snapshot, command).await?
-                    }
-                    _ => unreachable!("eligibility only selects supported HTTP commands"),
+                    None => None,
                 };
-                match candidate {
-                    HttpCandidate::FallbackRequired(fallback_reason) => {
-                        if matches!(command, PrimitiveCommand::Inspect(_)) {
-                            browser_execute(
-                                envelope,
-                                lease,
-                                ExecutionPath::BrowserFallback,
-                                fallback_reason,
-                                version,
-                            )
-                            .await
-                        } else {
-                            Err(equivalence_unproven(fallback_reason).into())
-                        }
-                    }
-                    HttpCandidate::Inspection {
-                        evidence,
+                let record = pending.record().clone();
+                Ok(AdaptiveExecution {
+                    evidence: vec![
+                        Evidence::Download {
+                            filename,
+                            path: record.artifact_id,
+                            bytes: record.bytes,
+                            sha256: record.sha256.clone(),
+                            saved_to,
+                        },
+                        execution_evidence(
+                            ExecutionPath::DirectHttp,
+                            reason,
+                            version,
+                            ExecutionMetrics::http(meta),
+                        ),
+                    ],
+                    used_browser: false,
+                    prepared_http: Some(PreparedHttpResult {
+                        state_version: version,
                         state,
-                        meta,
-                    } => Ok(AdaptiveExecution {
-                        evidence: vec![
-                            evidence,
-                            execution_evidence(
-                                ExecutionPath::DirectHttp,
-                                reason,
-                                version,
-                                ExecutionMetrics::http(meta),
-                            ),
-                        ],
-                        used_browser: false,
-                        prepared_http: Some(PreparedHttpResult {
-                            state_version: version,
-                            state,
-                            artifact: None,
-                            download: None,
-                        }),
+                        artifact: Some(pending),
+                        download,
                     }),
-                    HttpCandidate::Download {
-                        bytes,
-                        filename,
-                        media_type,
-                        state,
-                        meta,
-                    } => {
-                        let extension = safe_extension(&filename);
-                        let pending = direct
-                            .artifacts
-                            .put_pending(
-                                &envelope.session_id,
-                                page_id,
-                                &media_type,
-                                extension,
-                                &bytes,
-                                direct.network.max_download_bytes,
-                            )
-                            .await
-                            .map_err(artifact_error)?;
-                        let mut saved_to: Option<String> = None;
-                        let download = match download_destination {
-                            Some(destination) => {
-                                saved_to = Some(destination.reported_path.clone());
-                                Some(destination.stage(&bytes).await?)
-                            }
-                            None => None,
-                        };
-                        let record = pending.record().clone();
-                        Ok(AdaptiveExecution {
-                            evidence: vec![
-                                Evidence::Download {
-                                    filename,
-                                    path: record.artifact_id,
-                                    bytes: record.bytes,
-                                    sha256: record.sha256.clone(),
-                                    saved_to,
-                                },
-                                execution_evidence(
-                                    ExecutionPath::DirectHttp,
-                                    reason,
-                                    version,
-                                    ExecutionMetrics::http(meta),
-                                ),
-                            ],
-                            used_browser: false,
-                            prepared_http: Some(PreparedHttpResult {
-                                state_version: version,
-                                state,
-                                artifact: Some(pending),
-                                download,
-                            }),
-                        })
-                    }
-                }
+                })
             }
         }
     }
@@ -1661,19 +1593,6 @@ fn internal_artifact_error(message: impl Into<String>) -> CommandError {
     }
 }
 
-/// Non-Replayable commands that never touch the document. `DownloadUrl` is a
-/// side-band HTTP fetch against the session's own state mirror: it leaves the
-/// open page byte-for-byte as it was, so it must not taint the page and push
-/// the next whole-page read onto the browser. Tainting it also loses the state
-/// the download itself established (a `Set-Cookie` the DOM predates), which the
-/// deterministic refetch reflects and a stale DOM does not.
-fn side_band_of_the_dom(command: &RuntimeCommand) -> bool {
-    matches!(
-        command,
-        RuntimeCommand::Primitive(PrimitiveCommand::DownloadUrl(_))
-    )
-}
-
 fn equivalence_unproven(reason: ExecutionReason) -> CommandError {
     CommandError {
         code: ErrorCode::HttpEquivalenceUnproven,
@@ -1702,7 +1621,14 @@ async fn execute_intent(
     let browser = WorkerIntentBrowser {
         lease,
         deadline: envelope.deadline,
-        target_waited: std::sync::Mutex::new(StdDuration::ZERO),
+        target_wait_remaining: std::sync::Mutex::new(match intent {
+            types::IntentCommand::Follow(follow) => follow
+                .target_wait_ms
+                .map(StdDuration::from_millis)
+                .unwrap_or(TARGET_APPEAR_CAP),
+            _ => TARGET_APPEAR_CAP,
+        }),
+        assisted_follow: assisted_follow_name(intent, vision_gate, assist.is_some()),
         control_detector,
         context_graph: context_graph.clone(),
     };
@@ -1733,13 +1659,12 @@ async fn execute_intent(
         corpus,
         context_store,
     };
-    // Speculation may spend at most half of the remaining command time;
-    // normal execution and fresh fallback keep the rest. Capture the
-    // monotonic start before reading wall time so the conversion is conservative.
     let now = tokio::time::Instant::now();
     let remaining = std::time::Duration::try_from(envelope.deadline - types::WireTimestamp::now())
         .unwrap_or_default();
-    let prefill_deadline = now.checked_add(remaining / 2).unwrap_or(now);
+    let execution_reserve = TARGET_APPEAR_CAP + StdDuration::from_secs(2);
+    let prefill_budget = (remaining / 2).min(remaining.saturating_sub(execution_reserve));
+    let prefill_deadline = now.checked_add(prefill_budget).unwrap_or(now);
     let command_deadline = now.checked_add(remaining).unwrap_or(now);
     let outcome = IntentEngine::execute_with_deadlines(
         intent,
@@ -2323,33 +2248,163 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_authorized_best_effort_follows_probe_for_a_changed_role() {
+        let follow = types::FollowIntent {
+            target_wait_ms: None,
+            purpose: "Close".into(),
+            hints: types::IntentHints {
+                role: Some("link".into()),
+                accessible_name: Some("Close".into()),
+                allow_best_match: true,
+                ..Default::default()
+            },
+            boundary: false,
+            expected_destination: types::WaitForCommand {
+                condition: types::WaitCondition::Url {
+                    matcher: types::TextMatch::Contains("/closed".into()),
+                },
+                timeout_ms: 5000,
+            },
+        };
+        let gate = super::VisionGate {
+            session_ok: true,
+            capability_ok: true,
+        };
+        let eligible = |follow, gate, provider| {
+            super::assisted_follow_name(&types::IntentCommand::Follow(follow), gate, provider)
+                == Some("Close")
+        };
+        assert!(eligible(follow.clone(), gate, true));
+        assert!(!eligible(follow.clone(), gate, false));
+        assert!(!eligible(
+            follow.clone(),
+            super::VisionGate {
+                session_ok: false,
+                ..gate
+            },
+            true
+        ));
+        assert!(!eligible(
+            follow.clone(),
+            super::VisionGate {
+                capability_ok: false,
+                ..gate
+            },
+            true
+        ));
+        let restrictions: &[fn(&mut types::FollowIntent)] = &[
+            |f| f.boundary = true,
+            |f| f.hints.allow_best_match = false,
+            |f| f.hints.near_text = Some(types::TextMatch::Exact("Close".into())),
+            |f| f.hints.ordinal = Some(0),
+            |f| f.hints.frame_path.push(Default::default()),
+            |f| f.hints.shadow_path.push(Default::default()),
+            |f| {
+                f.hints.attributes.insert("name".into(), "other".into());
+            },
+            |f| f.hints.role = Some("checkbox".into()),
+            |f| f.purpose = "Close the dialog".into(),
+        ];
+        for restrict in restrictions {
+            let mut restricted = follow.clone();
+            restrict(&mut restricted);
+            assert!(!eligible(restricted, gate, true));
+        }
+    }
+
+    #[test]
+    fn hidden_duplicates_and_ineligible_controls_keep_the_full_wait() {
+        let name = types::TargetSpec {
+            accessible_name: Some("Close".into()),
+            ..Default::default()
+        };
+        let mut hidden = close_button();
+        hidden.state.visible = false;
+        // The same name with a required marker also matches the DOM resolver.
+        hidden.name = Some("Close *".into());
+        let mut nested = close_button();
+        nested.frame_path.push(Default::default());
+        let mut disabled = close_button();
+        disabled.state.enabled = false;
+        let mut other = close_button();
+        other.role = Some("textbox".into());
+        for census in [
+            vec![hidden, close_button()],
+            vec![nested],
+            vec![disabled],
+            vec![other],
+            vec![],
+        ] {
+            assert!(super::alternate_control(&name, &census).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn assisted_wait_requires_three_stable_samples_and_prefers_a_late_link() {
+        let link = types::TargetSpec {
+            role: Some("link".into()),
+            ..close_target()
+        };
+        for link_arrives in [true, false] {
+            let calls = AtomicUsize::new(0);
+            let (_, census) =
+                await_gathered_target(&link, Duration::from_secs(5), Some("Close"), || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let mut button = close_button();
+                        if n == 0 {
+                            button.id = "replaced".into();
+                        }
+                        let mut controls = vec![button];
+                        if link_arrives && n == 2 {
+                            let mut late = close_button();
+                            late.role = Some("link".into());
+                            controls.push(late);
+                        }
+                        Ok(controls)
+                    }
+                })
+                .await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if link_arrives { 3 } else { 4 }
+            );
+            assert_eq!(census.unwrap().len(), if link_arrives { 2 } else { 1 });
+        }
+    }
+
     #[tokio::test]
     async fn a_present_target_is_not_waited_for() {
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            gathers.fetch_add(1, Ordering::SeqCst);
-            async { Ok(vec![close_button()]) }
-        })
-        .await;
+        let (elapsed, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
+                gathers.fetch_add(1, Ordering::SeqCst);
+                async { Ok(vec![close_button()]) }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
+        assert_eq!(census.unwrap()[0].id, "close");
         assert!(elapsed < TARGET_REGATHER_INTERVAL, "waited {elapsed:?}");
     }
 
     #[tokio::test]
     async fn an_absent_target_is_gathered_again_until_it_appears() {
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            let seen = gathers.fetch_add(1, Ordering::SeqCst);
-            async move {
-                Ok(if seen >= 2 {
-                    vec![close_button()]
-                } else {
-                    Vec::new()
-                })
-            }
-        })
-        .await;
+        let (elapsed, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
+                let seen = gathers.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(if seen >= 2 {
+                        vec![close_button()]
+                    } else {
+                        Vec::new()
+                    })
+                }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 3);
+        assert_eq!(census.unwrap()[0].id, "close");
         assert!(
             elapsed >= TARGET_REGATHER_INTERVAL * 2,
             "waited {elapsed:?}"
@@ -2359,31 +2414,34 @@ mod tests {
     #[tokio::test]
     async fn a_failed_gather_ends_the_wait() {
         let gathers = AtomicUsize::new(0);
-        await_gathered_target(&close_target(), Duration::from_secs(5), || {
-            gathers.fetch_add(1, Ordering::SeqCst);
-            async {
-                Err(types::CommandError {
-                    code: types::ErrorCode::InvalidRequest,
-                    message: "unsupported target".into(),
-                    layer: types::ErrorLayer::Driver,
-                    retryable: false,
-                })
-            }
-        })
-        .await;
+        let (_, census) =
+            await_gathered_target(&close_target(), Duration::from_secs(5), None, || {
+                gathers.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(types::CommandError {
+                        code: types::ErrorCode::InvalidRequest,
+                        message: "unsupported target".into(),
+                        layer: types::ErrorLayer::Driver,
+                        retryable: false,
+                    })
+                }
+            })
+            .await;
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
+        assert!(census.is_none());
     }
 
     #[tokio::test]
     async fn an_absent_target_waits_no_longer_than_its_budget() {
         let budget = Duration::from_millis(300);
         let gathers = AtomicUsize::new(0);
-        let elapsed = await_gathered_target(&close_target(), budget, || {
+        let (elapsed, census) = await_gathered_target(&close_target(), budget, None, || {
             gathers.fetch_add(1, Ordering::SeqCst);
             async { Ok(Vec::new()) }
         })
         .await;
         assert!(elapsed >= budget, "waited {elapsed:?}");
+        assert_eq!(census, Some(Vec::new()), "reuse the final successful scan");
         // At 0, at one interval, then once at the budget: no gather after it.
         assert!(gathers.load(Ordering::SeqCst) <= 3, "{gathers:?}");
     }

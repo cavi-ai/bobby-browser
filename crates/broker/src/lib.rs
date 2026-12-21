@@ -253,6 +253,7 @@ pub struct AppState {
     mcp_startup_toolset: Option<mcp_gateway::toolset::Toolset>,
     mcp_success_screenshots: bool,
     mcp_workflow_dirs: Vec<std::path::PathBuf>,
+    mcp_operational_metrics: Option<observability::OperationalMetrics>,
     scheduler: Arc<JobScheduler>,
     gateway_lifecycle: gateway::Lifecycle,
     job_idempotency: Arc<IdempotencyStore<JobSubmitOutcome>>,
@@ -283,6 +284,7 @@ impl AppState {
             mcp_startup_toolset: None,
             mcp_success_screenshots: false,
             mcp_workflow_dirs: Vec::new(),
+            mcp_operational_metrics: None,
             scheduler: Arc::new(jobs::memory_scheduler()),
             gateway_lifecycle: gateway::Lifecycle::default(),
             job_idempotency: Arc::new(jobs::job_idempotency_store()),
@@ -319,6 +321,21 @@ impl AppState {
     pub fn with_mcp_resources(mut self, resources: mcp_gateway::ArtifactResources) -> Self {
         self.mcp_resources = resources;
         self
+    }
+
+    fn mcp_server(&self, handle: CapabilityHandle) -> mcp_gateway::Server {
+        mcp_gateway::Server::for_interface(
+            (self.bind_runtime)(handle.clone()),
+            handle,
+            self.events.clone(),
+            self.mcp_resources.clone(),
+        )
+        .with_success_screenshots(self.mcp_success_screenshots)
+        .with_workflow_dirs(self.mcp_workflow_dirs.clone())
+        .with_operational_metrics(self.mcp_operational_metrics.clone())
+        .with_jobs(Arc::new(mcp_gateway::InProcessJobPort::new(Arc::clone(
+            &self.scheduler,
+        ))))
     }
 }
 
@@ -672,6 +689,7 @@ async fn bootstrap_listener_with<T, Clock, Build, BuildFuture, Bind, BindFuture>
     Option<CdpBootstrap>,
     gateway::Lifecycle,
     RuntimeService,
+    interface_core::SessionOwnershipRecorder,
 )>
 where
     Clock: Fn() -> types::WireTimestamp,
@@ -701,7 +719,7 @@ where
     let runtime = build_runtime(config.clone()).await?;
     let impact_runtime = runtime.clone();
     gate.validate_at(now())?;
-    let (ownership, recorder) = SessionOwnershipRegistry::bounded(config.browser.max_active);
+    let (ownership, recorder) = SessionOwnershipRegistry::bounded(config.interface.max_sessions);
     let artifact_store = artifact_store::ArtifactStore::new(
         &config.browser.artifacts_dir,
         config.browser.max_artifact_bytes,
@@ -802,6 +820,7 @@ where
         .and_then(mcp_gateway::toolset::Toolset::parse);
     state.mcp_success_screenshots = config.mcp.success_screenshots;
     state.mcp_workflow_dirs = config.mcp.workflow_search_dirs();
+    state.mcp_operational_metrics = Some(runtime.operational_metrics());
     let gateway_lifecycle = state.gateway_lifecycle.clone();
     let app = router(state);
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
@@ -813,15 +832,39 @@ where
         cdp_bootstrap,
         gateway_lifecycle,
         impact_runtime,
+        recorder,
     ))
+}
+
+fn spawn_idle_session_reaper(
+    runtime: RuntimeService,
+    recorder: interface_core::SessionOwnershipRecorder,
+    idle_ttl_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if idle_ttl_secs == 0 {
+        return None;
+    }
+    let ttl = std::time::Duration::from_secs(idle_ttl_secs);
+    let interval = std::time::Duration::from_secs((idle_ttl_secs / 4).clamp(15, 60));
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            for id in runtime.reap_idle_sessions(ttl).await {
+                recorder.release_session(&id);
+            }
+        }
+    }))
 }
 
 pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Result<()> {
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
-    let (app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, runtime) =
+    let (app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, runtime, recorder) =
         bootstrap_listener_with(
             config,
             startup,
@@ -840,6 +883,7 @@ pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Res
         .await?;
     let cdp_listen = spawn_configured_cdp(&cdp_config, cdp_bootstrap).await?;
     runtime.sessions.activate_ledger().await;
+    let reaper_handle = spawn_idle_session_reaper(runtime, recorder, idle_session_ttl_secs);
     let run_handle = {
         let scheduler = Arc::clone(&scheduler);
         tokio::spawn(async move { scheduler.run().await })
@@ -854,6 +898,9 @@ pub async fn serve(config: AppConfig, startup: StartupCredential) -> anyhow::Res
         drain_after_signal(shutdown_timeout),
     )
     .await;
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
     gateway_lifecycle.drain(shutdown_timeout).await;
     jobs::shutdown_scheduler(&scheduler, run_handle, shutdown_timeout).await;
     if let Some(cdp) = cdp_listen {
@@ -1146,7 +1193,7 @@ pub mod testing {
         // life of this router. The observation hook fires on every bind *request*, cache
         // hit or not, so `last_bound_principal` tracks the most recent caller.
         let bindings = crate::RuntimeBindingCache::new(max_principals);
-        let state = AppState::new(
+        let mut state = AppState::new(
             persistent_authority as Arc<dyn Authority>,
             move |handle| {
                 record_bound_principal(handle.principal_id());
@@ -1160,6 +1207,7 @@ pub mod testing {
             },
             interface,
         );
+        state.mcp_operational_metrics = Some(served_runtime.operational_metrics());
         let scheduler = Arc::clone(&state.scheduler);
         let gateways = state.gateway_lifecycle.clone();
         let state_for_router = state;
@@ -1479,8 +1527,9 @@ where
     let max_connections = config.interface.max_connections;
     let max_rejection_workers = config.interface.max_rejection_workers;
     let shutdown_timeout = std::time::Duration::from_millis(config.server.shutdown_timeout_ms);
+    let idle_session_ttl_secs = config.interface.idle_session_ttl_secs;
     let cdp_config = config.cdp.clone();
-    let (mut app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, impact_runtime) =
+    let (mut app, listener, scheduler, cdp_bootstrap, gateway_lifecycle, impact_runtime, recorder) =
         bootstrap_listener_with(
             config,
             startup,
@@ -1500,6 +1549,7 @@ where
     }
     let cdp_listen = spawn_configured_cdp(&cdp_config, cdp_bootstrap).await?;
     impact_runtime.sessions.activate_ledger().await;
+    let reaper_handle = spawn_idle_session_reaper(impact_runtime, recorder, idle_session_ttl_secs);
     let run_handle = {
         let scheduler = Arc::clone(&scheduler);
         tokio::spawn(async move { scheduler.run().await })
@@ -1533,6 +1583,9 @@ where
         },
     )
     .await;
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
     gateway_lifecycle.drain(shutdown_timeout).await;
     jobs::shutdown_scheduler(&scheduler, run_handle, shutdown_timeout).await;
     if let Some(cdp) = cdp_listen {
@@ -1654,6 +1707,66 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(bind_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn open_sessions_are_not_capped_by_the_active_worker_limit() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.storage.journal_path = root.path().join("commands.jsonl");
+        config.storage.checkpoints_dir = root.path().join("checkpoints");
+        config.storage.authority_path = root.path().join("authority.json");
+        config.storage.scheduler_journal_path = root.path().join("jobs.jsonl");
+        config.interface.token_records_path = root.path().join("tokens.json");
+        config.browser.artifacts_dir = root.path().join("artifacts");
+        config.browser.downloads_dir = root.path().join("downloads");
+        config.browser.max_active = 1;
+        config.interface.max_sessions = 2;
+        let bearer = "session-cap-test-bearer-0000000001";
+        let startup = StartupCredential::new(
+            bearer.into(),
+            PrincipalId::from_uuid(uuid::Uuid::new_v4()),
+            Capability::ALL.to_vec(),
+            types::WireTimestamp::now() + Duration::from_mins(10),
+        )
+        .unwrap();
+        let (app, (), _scheduler, _cdp, _gateways, _runtime, _recorder) = bootstrap_listener_with(
+            config,
+            startup,
+            types::WireTimestamp::now,
+            |_| async { Ok(RuntimeService::default()) },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+
+        // One active worker still lets two idle agents each hold a session;
+        // `interface.max_sessions` alone bounds how many stay open.
+        for index in 0..3 {
+            let request = testing::context_headers(Request::post("/v1/sessions"), bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"profile":"agent-{index}","proxy":null}}"#
+                )))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body =
+                String::from_utf8_lossy(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .into_owned();
+            if index < 2 {
+                assert_eq!(status, StatusCode::OK, "session {index}: {body}");
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+                assert!(body.contains("resourceExhausted"), "{body}");
+                assert!(body.contains("interface.max_sessions"), "{body}");
+            }
+        }
     }
 
     async fn issued_handle(

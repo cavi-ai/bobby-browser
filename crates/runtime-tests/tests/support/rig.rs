@@ -27,7 +27,7 @@ pub struct Rig {
     _root: tempfile::TempDir,
 }
 
-fn config(root: &std::path::Path, upload_roots: Vec<std::path::PathBuf>) -> AppConfig {
+pub(crate) fn config(root: &std::path::Path, upload_roots: Vec<std::path::PathBuf>) -> AppConfig {
     AppConfig {
         http: config::HttpConfig {
             allow_loopback: true,
@@ -103,6 +103,33 @@ impl Rig {
         self._firefox.is_some()
     }
 
+    /// Keep control memory across sessions but only within this temporary rig.
+    pub async fn with_memory(firefox: bool) -> Self {
+        let root = tempfile::tempdir().expect("create rig root");
+        let mut config = config(root.path(), vec![]);
+        config.context.dir = Some(root.path().join("context"));
+        let browser = if firefox {
+            Some(Self::isolated_firefox(&root, &config).await)
+        } else {
+            None
+        };
+        let factory: Arc<dyn worker_pool::WorkerFactory> = if let Some(browser) = &browser {
+            browser.factory()
+        } else {
+            if let Some(path) = std::env::var_os("BOBBY_CHROME_EXECUTABLE") {
+                config.browser.executable = Some(path.into());
+            }
+            Arc::new(worker_pool::ChromiumWorkerFactory::new(
+                config.browser.clone(),
+            ))
+        };
+        let service =
+            RuntimeService::build_with_context_promotion(&config, factory, "site-regressions")
+                .await
+                .expect("build runtime with profile context");
+        Self::serve(root, service, browser).await
+    }
+
     pub async fn chromium() -> Self {
         Self::chromium_with_upload_roots(vec![]).await
     }
@@ -175,11 +202,20 @@ impl Rig {
     /// device pixels per CSS pixel, so screenshots are that much larger than
     /// the viewport.
     pub async fn chromium_with_vision_node_at(endpoint: &str, pixel_ratio: f64) -> Self {
+        Self::chromium_with_vision_config(endpoint, pixel_ratio, |_| {}).await
+    }
+
+    pub async fn chromium_with_vision_config(
+        endpoint: &str,
+        pixel_ratio: f64,
+        configure: impl FnOnce(&mut AppConfig),
+    ) -> Self {
         let root = tempfile::tempdir().expect("create rig root");
         let mut config = config(root.path(), vec![]);
         if let Some(executable) = std::env::var_os("BOBBY_CHROME_EXECUTABLE") {
             config.browser.executable = Some(executable.into());
         }
+        configure(&mut config);
         config.nodes.insert(
             "vision".to_owned(),
             config::NodeConfig {
@@ -225,24 +261,52 @@ impl Rig {
         Self::firefox_configured(|config| config.credentials = credentials).await
     }
 
-    async fn firefox_configured(configure: impl FnOnce(&mut AppConfig)) -> Self {
+    /// A Firefox rig whose principal may also ask for humanized input.
+    pub async fn firefox_humanized() -> Self {
+        let capabilities = all_capabilities()
+            .into_iter()
+            .chain([types::Capability::BrowserHumanize])
+            .collect();
+        Self::firefox_serving(|_| {}, capabilities, vec![]).await
+    }
+
+    /// A Firefox rig whose `workflow_run` reads workflow files from `dirs`.
+    pub async fn firefox_with_workflow_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+        Self::firefox_serving(|_| {}, all_capabilities().to_vec(), dirs).await
+    }
+
+    async fn isolated_firefox(
+        root: &tempfile::TempDir,
+        config: &AppConfig,
+    ) -> InstalledFirefoxRuntime {
         let mut installed = InstalledFirefoxConfig::from_env()
             .unwrap_or_else(|name| panic!("{name} must be set to run the Firefox suite"));
-        let root = tempfile::tempdir().expect("create rig root");
         // A rig retains browser state across its cases, but separate rigs must
         // not share crash counters, cookies, or profile locks.
         installed.profile = root.path().join("firefox-profile");
         std::fs::create_dir(&installed.profile).expect("create rig Firefox profile");
+        runtime_tests::launch_installed_firefox_runtime(installed, config, "about:blank")
+            .await
+            .expect("launch installed Firefox runtime")
+    }
+
+    async fn firefox_configured(configure: impl FnOnce(&mut AppConfig)) -> Self {
+        Self::firefox_serving(configure, all_capabilities().to_vec(), vec![]).await
+    }
+
+    async fn firefox_serving(
+        configure: impl FnOnce(&mut AppConfig),
+        capabilities: Vec<types::Capability>,
+        workflow_dirs: Vec<std::path::PathBuf>,
+    ) -> Self {
+        let root = tempfile::tempdir().expect("create rig root");
         let mut config = config(root.path(), vec![]);
         configure(&mut config);
-        let firefox =
-            runtime_tests::launch_installed_firefox_runtime(installed, &config, "about:blank")
-                .await
-                .expect("launch installed Firefox runtime");
+        let firefox = Self::isolated_firefox(&root, &config).await;
         let service = RuntimeService::build_with_worker_factory(&config, firefox.factory())
             .await
             .expect("build Firefox runtime");
-        Self::serve(root, service, Some(firefox)).await
+        Self::serve_with(root, service, Some(firefox), capabilities, workflow_dirs).await
     }
 
     /// A runtime over a Firefox factory the caller composes from the rig's
@@ -266,7 +330,7 @@ impl Rig {
         Self::serve_with(root, service, firefox, all_capabilities().to_vec(), vec![]).await
     }
 
-    async fn serve_with(
+    pub(crate) async fn serve_with(
         root: tempfile::TempDir,
         service: RuntimeService,
         firefox: Option<InstalledFirefoxRuntime>,
@@ -344,7 +408,7 @@ impl Rig {
         rig
     }
 
-    async fn request(&self, method: &str, params: Value) -> Value {
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Value {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         // Boxed: every awaiting case then holds a pointer instead of the
         // server's whole call chain, which in a debug build nears a test
@@ -383,6 +447,19 @@ impl Rig {
         usage
             .check(journey_budget::limit(engine, name))
             .unwrap_or_else(|error| panic!("{engine}/{name}: {error}"));
+    }
+
+    /// Closes every session the rig's principal still holds, so a case that
+    /// failed before closing its own leaves no capacity behind.
+    pub async fn close_open_sessions(&self) {
+        let listed = self.tool("session_list", json!({})).await;
+        for session in listed["sessions"].as_array().into_iter().flatten() {
+            self.request(
+                "tools/call",
+                json!({"name":"session_close","arguments":{"sessionId":session["id"]}}),
+            )
+            .await;
+        }
     }
 
     /// The tool's `structuredContent`.

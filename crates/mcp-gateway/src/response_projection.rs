@@ -1,21 +1,107 @@
 //! Compact MCP evidence without changing journaled runtime outcomes.
 
-use serde_json::Value;
+use serde_json::{json, Value};
+
+pub(crate) fn apply_text(response: &mut Value, mode: Option<bool>) {
+    match mode {
+        Some(true) => prepend_compact_text(response),
+        Some(false) => prepend_json_text(response),
+        None => {}
+    }
+}
+
+/// Measure the actual serialization (including escaped legacy text) without
+/// allocating another frame, stopping at the first byte beyond the limit.
+pub(crate) fn exceeds(value: &Value, budget: usize) -> bool {
+    !write_limited(value, budget, std::io::sink())
+}
+
+pub(crate) fn limited_json(value: &Value, budget: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    write_limited(value, budget, &mut bytes)
+        .then(|| String::from_utf8(bytes).expect("serialized JSON"))
+}
+
+fn write_limited(value: &Value, budget: usize, out: impl std::io::Write) -> bool {
+    struct Remaining<W>(usize, W);
+    impl<W: std::io::Write> std::io::Write for Remaining<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            self.1.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Remaining(budget, out), value).is_ok()
+}
+
+pub(crate) fn limit_workflow(response: &mut Value, details: Option<String>, mode: Option<bool>) {
+    let result = &mut response["result"];
+    result["content"] = json!([]);
+    let value = &mut result["structuredContent"];
+    value["steps"] = json!([]);
+    value["truncated"] = json!(true);
+    if let Some(uri) = details {
+        value["detailsUri"] = json!(uri);
+    } else {
+        value["detailsUnavailable"] = json!(true);
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("evidence");
+        for key in ["links", "outputs"] {
+            if fields
+                .get(key)
+                .is_some_and(|value| exceeds(value, 32 * 1024))
+            {
+                fields.remove(key);
+            }
+        }
+        if let Some(error) = fields.get_mut("error").and_then(Value::as_object_mut) {
+            error.retain(|key, value| {
+                matches!(
+                    key.as_str(),
+                    "code" | "message" | "repair" | "retryable" | "reconciliationRequired"
+                ) && !exceeds(value, 16 * 1024)
+            });
+        }
+    }
+    apply_text(response, mode);
+}
 
 pub(crate) fn compact_tool_response(response: &mut Value) {
-    let Some(result) = response.get_mut("result") else {
-        return;
-    };
-    let Some(outcome) = result.get_mut("structuredContent") else {
-        return;
-    };
-    if compact_outcome(outcome, false) {
-        // MCP clients may consume either representation. Keep the fallback
-        // text and structured result identical; resource/image blocks stay.
-        let text = outcome.to_string();
-        if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
-            if let Some(block) = content.first_mut().filter(|block| block["type"] == "text") {
-                block["text"] = Value::String(text);
+    if let Some(outcome) = response.pointer_mut("/result/structuredContent") {
+        compact_outcome(outcome, false);
+    }
+}
+
+pub(crate) fn prepend_json_text(response: &mut Value) {
+    prepend_tool_text(response, Value::to_string);
+}
+
+pub(crate) fn prepend_compact_text(response: &mut Value) {
+    prepend_tool_text(response, |outcome| {
+        match outcome.get("status").and_then(Value::as_str) {
+            Some("completed") => "Completed. Evidence in structuredContent.",
+            Some("needsReconciliation") => "Outcome uncertain. See structuredContent for recovery.",
+            Some("failed" | "retryableFailure" | "policyDenied" | "resourceExhausted") => {
+                "Failed. See structuredContent for the error and repair."
+            }
+            _ => "Result in structuredContent.",
+        }
+        .into()
+    });
+}
+
+fn prepend_tool_text(response: &mut Value, project: impl FnOnce(&Value) -> String) {
+    if let Some(result) = response.get_mut("result") {
+        if let Some(text) = result.get("structuredContent").map(project) {
+            if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+                content.insert(0, json!({"type":"text","text":text}));
             }
         }
     }
@@ -23,12 +109,11 @@ pub(crate) fn compact_tool_response(response: &mut Value) {
 
 /// `nested` marks a runtime-owned page-state wrapper; a direct snapshot result
 /// keeps every option.
-fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
+fn compact_outcome(outcome: &mut Value, nested: bool) {
     // Failures and uncertain side effects need their complete repair evidence.
     if outcome.get("status").and_then(Value::as_str) != Some("completed") {
-        return false;
+        return;
     }
-    let mut changed = false;
     if outcome.get("commandId").is_some() {
         if let Some(evidence) = outcome.get_mut("evidence").and_then(Value::as_array_mut) {
             evidence.retain_mut(|item| {
@@ -40,13 +125,10 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
                             .get("status")
                             .and_then(Value::as_u64)
                             .is_some_and(|status| status >= 400) => {}
-                    Some("executionPath" | "browserExecution" | "humanization") => {
-                        changed = true;
-                        return false;
-                    }
+                    Some("executionPath" | "browserExecution" | "humanization") => return false,
                     Some("resolution") => {
                         if let Some(item) = item.as_object_mut() {
-                            changed |= omit_candidate_details(item);
+                            omit_candidate_details(item);
                         }
                     }
                     Some("accessibilitySnapshot") if nested => {
@@ -56,15 +138,15 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
                             .into_iter()
                             .flatten()
                         {
-                            changed |= collapse_combobox_options(node, false);
+                            collapse_combobox_options(node, false);
                         }
                     }
                     Some("intentExecution") => {
                         if let Some(record) = item.get_mut("record").and_then(Value::as_object_mut)
                         {
-                            changed |= omit_candidate_details(record);
+                            omit_candidate_details(record);
                             for field in ["purpose", "waitElapsedMs", "visionProposalSha256"] {
-                                changed |= record.remove(field).is_some();
+                                record.remove(field);
                             }
                         }
                     }
@@ -78,30 +160,28 @@ fn compact_outcome(outcome: &mut Value, nested: bool) -> bool {
     // checkpoints, or events. Unknown evidence and nested payloads stay intact.
     for field in ["postState", "observationOutcome", "navigationOutcome"] {
         if let Some(child) = outcome.get_mut(field) {
-            changed |= compact_outcome(child, true);
+            compact_outcome(child, true);
         }
     }
-    changed
 }
 
 /// Option children kept per list inside a combobox; `selectOne` matches any
 /// option by value or label, so the rest is counted in `optionsOmitted`.
 const MAX_COMBOBOX_OPTIONS: usize = 10;
 
-fn collapse_combobox_options(node: &mut Value, in_combobox: bool) -> bool {
+fn collapse_combobox_options(node: &mut Value, in_combobox: bool) {
     let Some(node) = node.as_object_mut() else {
-        return false;
+        return;
     };
     let in_combobox = in_combobox || node.get("role").and_then(Value::as_str) == Some("combobox");
     let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
-        return false;
+        return;
     };
-    let mut changed = false;
     let mut kept = 0;
     let mut omitted = 0usize;
     children.retain_mut(|child| {
         if !in_combobox || child.get("role").and_then(Value::as_str) != Some("option") {
-            changed |= collapse_combobox_options(child, in_combobox);
+            collapse_combobox_options(child, in_combobox);
             return true;
         }
         kept += 1;
@@ -111,21 +191,19 @@ fn collapse_combobox_options(node: &mut Value, in_combobox: bool) -> bool {
     if omitted > 0 {
         node.insert("optionsOmitted".into(), Value::from(omitted));
     }
-    changed || omitted > 0
 }
 
-fn omit_candidate_details(record: &mut serde_json::Map<String, Value>) -> bool {
+fn omit_candidate_details(record: &mut serde_json::Map<String, Value>) {
     let Some(candidates) = record.get_mut("candidates").and_then(Value::as_array_mut) else {
-        return false;
+        return;
     };
     if candidates.is_empty() {
-        return false;
+        return;
     }
     // Keep the required array for existing typed MCP consumers. The marker
     // distinguishes withheld diagnostic details from an observed empty list.
     candidates.clear();
     record.insert("candidateDetailsOmitted".into(), Value::Bool(true));
-    true
 }
 
 #[cfg(test)]
@@ -135,10 +213,31 @@ mod tests {
 
     fn response(outcome: Value) -> Value {
         json!({"result":{
-            "content":[{"type":"text","text":outcome.to_string()},
-                {"type":"resource_link","uri":"artifact://proof"}],
+            "content":[{"type":"resource_link","uri":"artifact://proof"}],
             "structuredContent":outcome,"isError":false
         }})
+    }
+
+    #[test]
+    fn large_reconciliation_receipts_keep_the_action_and_loop_location() {
+        let mut call = response(json!({
+            "workflow":"batch","runId":"run","workflowId":"workflow","pageDerived":true,
+            "status":"needsReconciliation","stoppedAt":"send","stoppedItem":1,"commandId":"command",
+            "steps":[],"outputs":{"body":"x".repeat(40 * 1024)},
+            "error":{"code":"deadlineExceeded","repair":crate::repair::reconciliation_repair()}
+        }));
+        call["result"]["isError"] = json!(true);
+        limit_workflow(&mut call, None, Some(false));
+        let summary = &call["result"]["structuredContent"];
+        assert_eq!(summary["stoppedItem"], 1);
+        assert_eq!(summary["commandId"], "command");
+        assert_eq!(
+            summary["error"]["repair"],
+            crate::repair::reconciliation_repair()
+        );
+        assert_eq!(summary["detailsUnavailable"], true);
+        assert!(summary.get("outputs").is_none());
+        assert!(!exceeds(&call, 4096));
     }
 
     fn completed() -> Value {
@@ -169,8 +268,11 @@ mod tests {
     fn compact_success_keeps_decisions_and_reduces_response_bytes() {
         let raw = completed();
         let mut wire = response(raw.clone());
-        let before = wire.to_string().len();
+        let mut legacy = wire.clone();
+        prepend_json_text(&mut legacy);
+        let before = legacy.to_string().len();
         compact_tool_response(&mut wire);
+        prepend_json_text(&mut wire);
         let compact = &wire["result"]["structuredContent"];
         assert!(
             wire.to_string().len() * 4 < before,
@@ -226,6 +328,7 @@ mod tests {
             "evidence":[snapshot],"postState":post_state});
         let mut wire = response(raw.clone());
         compact_tool_response(&mut wire);
+        prepend_json_text(&mut wire);
         let compact = &wire["result"]["structuredContent"];
         assert_eq!(compact["evidence"], raw["evidence"]);
         let nodes = &compact["postState"]["evidence"][0]["nodes"];

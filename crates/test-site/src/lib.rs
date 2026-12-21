@@ -189,7 +189,7 @@ pub async fn spawn() -> FixtureServer {
         .route(
             "/js-shell",
             get(|| async {
-                Html("<!doctype html><div id='app'></div><script>document.querySelector('#app').innerHTML='<p id=dynamic>rendered fixture</p>'</script>")
+                Html("<!doctype html><div id='app'>loading fixture</div><script>document.querySelector('#app').innerHTML='<p id=dynamic>rendered fixture</p>'</script>")
             }),
         )
         .route(

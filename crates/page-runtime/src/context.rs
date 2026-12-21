@@ -75,6 +75,7 @@ pub struct ContextGraph {
     sequence: std::sync::atomic::AtomicU64,
 }
 
+#[derive(Default)]
 struct PageContext {
     /// Rotates on invalidation; a new entry has a distinct identity even if
     /// its numeric generation matches a previously forgotten entry.
@@ -94,7 +95,7 @@ struct PageContext {
     /// Kind names of those same commands, same order, same cap. Kinds are
     /// static strings ("fill", "click"), never values.
     command_kinds: Vec<&'static str>,
-    nodes: Vec<AccessibilityNode>,
+    nodes: Arc<Vec<AccessibilityNode>>,
     /// Vision proposals cached for this page, valid only while
     /// `proposals_at == generation`.
     proposals: Vec<CandidateProposal>,
@@ -130,21 +131,12 @@ impl ContextGraph {
             }
         }
         let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
-            proposal_generation: ProposalGeneration::default(),
-            generation: 0,
-            observed_at: 0,
             recorded_seq: seq,
-            commands: Vec::new(),
-            command_kinds: Vec::new(),
-            nodes: Vec::new(),
-            proposals: Vec::new(),
-            proposals_at: 0,
-            page_text: None,
-            screen_controls: None,
+            ..PageContext::default()
         });
         entry.observed_at = entry.generation;
         entry.recorded_seq = seq;
-        entry.nodes = nodes;
+        entry.nodes = Arc::new(nodes);
     }
 
     /// Records that `command` produced evidence against `page`.
@@ -161,17 +153,8 @@ impl ContextGraph {
             return;
         }
         let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
-            proposal_generation: ProposalGeneration::default(),
-            generation: 0,
-            observed_at: 0,
             recorded_seq: seq,
-            commands: Vec::new(),
-            command_kinds: Vec::new(),
-            nodes: Vec::new(),
-            proposals: Vec::new(),
-            proposals_at: 0,
-            page_text: None,
-            screen_controls: None,
+            ..PageContext::default()
         });
         if entry.commands.contains(&command) {
             return;
@@ -448,39 +431,18 @@ impl ContextGraph {
         }
     }
 
-    /// The observed controls a provider may choose among for `description`:
-    /// up to [`SEMANTIC_WINDOW`] named targets in near-miss order, with the
-    /// generation they were observed under. `None` when nothing current was
-    /// observed or no control qualifies.
+    /// The original near-miss ranking, including repeated occurrences.
+    /// For provider indices use [`SemanticWindow::capture`] and
+    /// [`SemanticWindow::resolve`] on the same window.
     pub fn semantic_window(
         &self,
         page: &PageId,
         description: &str,
     ) -> Option<(u64, Vec<AccessibilityTarget>)> {
-        let pages = self.lock();
-        let entry = pages.get(page)?;
-        if entry.observed_at != entry.generation {
-            return None;
-        }
-        let targets = document_order(&entry.nodes)
-            .filter_map(|node| node.target.as_ref())
-            .filter(|target| !target.accessible_name.trim().is_empty())
-            .collect::<Vec<_>>();
-        let rows = targets
-            .iter()
-            .map(|target| {
-                (
-                    Some(target.role.as_str()),
-                    Some(target.accessible_name.as_str()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let window = intent_engine::near_miss_order(Some(description), &rows)
-            .into_iter()
-            .take(SEMANTIC_WINDOW)
-            .map(|index| targets[index].clone())
-            .collect::<Vec<_>>();
-        (!window.is_empty()).then_some((entry.generation, window))
+        let window = SemanticWindow::rank(self, page, description, WindowOrder::Original)?;
+        window
+            .is_current()
+            .then_some((window.generation, window.targets))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PageId, PageContext>> {
@@ -489,6 +451,129 @@ impl ContextGraph {
         self.pages
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+enum WindowOrder {
+    Original,
+    DistinctLabels,
+}
+
+/// A provider sees role and name only. Give each label one prompt slot,
+/// but never bind a repeated label by its hidden frame or ordinal.
+pub struct SemanticWindow<'a> {
+    graph: &'a ContextGraph,
+    page: &'a PageId,
+    pub(crate) generation: u64,
+    recorded_seq: u64,
+    targets: Vec<AccessibilityTarget>,
+    selectable: [bool; SEMANTIC_WINDOW],
+}
+
+impl<'a> SemanticWindow<'a> {
+    pub fn capture(graph: &'a ContextGraph, page: &'a PageId, description: &str) -> Option<Self> {
+        Self::rank(graph, page, description, WindowOrder::DistinctLabels)
+    }
+
+    fn rank(
+        graph: &'a ContextGraph,
+        page: &'a PageId,
+        description: &str,
+        order: WindowOrder,
+    ) -> Option<Self> {
+        // Rank outside the graph-wide lock. Release the tree before awaiting a provider.
+        let (generation, recorded_seq, nodes) = {
+            let pages = graph.lock();
+            let entry = pages.get(page)?;
+            if entry.observed_at != entry.generation {
+                return None;
+            }
+            (
+                entry.generation,
+                entry.recorded_seq,
+                Arc::clone(&entry.nodes),
+            )
+        };
+        let observed = document_order(&nodes)
+            .filter_map(|node| node.target.as_ref())
+            .filter(|target| !target.accessible_name.trim().is_empty())
+            .collect::<Vec<_>>();
+        let rows = observed
+            .iter()
+            .map(|target| {
+                (
+                    Some(target.role.as_str()),
+                    Some(target.accessible_name.as_str()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut selectable = [false; SEMANTIC_WINDOW];
+        let mut targets: Vec<AccessibilityTarget> = Vec::with_capacity(SEMANTIC_WINDOW);
+        for index in intent_engine::near_miss_order(Some(description), &rows) {
+            let target = observed[index];
+            // Group before truncation. Keep the first ranked spelling and
+            // backfill in order. Only the five retained labels need comparing.
+            if matches!(order, WindowOrder::DistinctLabels)
+                && targets.iter().any(|prior| {
+                    intent_engine::same_selector_label(
+                        (&prior.role, &prior.accessible_name),
+                        (&target.role, &target.accessible_name),
+                    )
+                })
+            {
+                continue;
+            }
+            // The raw diagnostic view never resolves indices. For the prompt,
+            // even an ordinal on a lone visible row can signal a hidden sibling.
+            if matches!(order, WindowOrder::DistinctLabels) && target.ordinal.is_none() {
+                selectable[targets.len()] = intent_engine::selector_target_exclusion(
+                    &target.role,
+                    &target.accessible_name,
+                    observed.iter().map(|other| {
+                        (
+                            other.role.as_str(),
+                            other.accessible_name.as_str(),
+                            other.ordinal.is_some(),
+                        )
+                    }),
+                )
+                .is_none();
+            }
+            targets.push(target.clone());
+            if targets.len() == SEMANTIC_WINDOW {
+                break;
+            }
+        }
+        (!targets.is_empty()).then_some(Self {
+            graph,
+            page,
+            generation,
+            recorded_seq,
+            targets,
+            selectable,
+        })
+    }
+
+    /// Display order only. A repeated label occupies one blocked slot.
+    /// Only [`Self::resolve`] can turn a prompt index into an answer.
+    pub fn targets(&self) -> &[AccessibilityTarget] {
+        &self.targets
+    }
+
+    pub fn can_propose(&self) -> bool {
+        self.selectable.contains(&true) && self.is_current()
+    }
+
+    pub fn resolve(&self, index: usize) -> Option<&AccessibilityTarget> {
+        let target = self.targets.get(index)?;
+        (self.selectable[index] && self.is_current()).then_some(target)
+    }
+
+    // Recording a new observation need not bump the navigation generation.
+    fn is_current(&self) -> bool {
+        self.graph.lock().get(self.page).is_some_and(|entry| {
+            entry.generation == self.generation && entry.recorded_seq == self.recorded_seq
+        })
     }
 }
 
@@ -545,9 +630,17 @@ fn preserves_page_structure(command: &RuntimeCommand) -> bool {
 
 impl ProposalLookup for ContextGraph {
     fn proposal_generation(&self, page: &PageId) -> Option<ProposalGeneration> {
-        self.lock()
-            .get(page)
-            .map(|entry| entry.proposal_generation.clone())
+        let mut pages = self.lock();
+        if !pages.contains_key(page) && pages.len() >= MAX_RETAINED_PAGES {
+            return None;
+        }
+        let entry = pages.entry(page.clone()).or_insert_with(|| PageContext {
+            recorded_seq: self
+                .sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ..PageContext::default()
+        });
+        Some(entry.proposal_generation.clone())
     }
 
     fn record_proposals_if_current(
@@ -959,6 +1052,28 @@ mod tests {
         let answer = graph.proposal_for(&page, "email address").expect("a hit");
         assert_eq!(answer.confidence, 0.9);
         assert_eq!(answer.source, ProposalSource::Vision);
+    }
+
+    #[test]
+    fn prefill_can_capture_a_generation_before_the_first_observation() {
+        let graph = ContextGraph::new();
+        let page = PageId::new();
+        let generation = ProposalLookup::proposal_generation(&graph, &page)
+            .expect("the first intent can start a prefill batch");
+        assert!(graph.record_proposals_if_current(
+            &page,
+            &generation,
+            vec![proposal("Email address", 0.9)],
+        ));
+        assert!(graph.proposal_for(&page, "Email address").is_some());
+        graph.forget(&page);
+        let next = ProposalLookup::proposal_generation(&graph, &page).unwrap();
+        assert_ne!(next, generation);
+        assert!(!graph.record_proposals_if_current(
+            &page,
+            &generation,
+            vec![proposal("Email address", 0.9)],
+        ));
     }
 
     #[test]

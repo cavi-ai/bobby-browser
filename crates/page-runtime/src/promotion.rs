@@ -72,11 +72,28 @@ impl ContextPromotion {
         };
         let mut groups = Vec::new();
         let mut resolved = Vec::new();
+        let mut receipt = None;
         for item in evidence {
             match item {
                 Evidence::Resolution { target, .. } => resolved.push(target.as_ref()),
+                Evidence::ControlAction { action } if !action.node_replaced => {
+                    let target = &action.target;
+                    if target.frame_path.is_empty()
+                        && target.shadow_path.is_empty()
+                        && !target.accessible_name.is_empty()
+                        && !target.role.is_empty()
+                    {
+                        receipt = Some(ControlContext {
+                            role: target.role.clone(),
+                            accessible_name: target.accessible_name.clone(),
+                            ordinal: target.ordinal.map(|ordinal| ordinal as u32),
+                            form_membership: PAGE_LEVEL_FORM.to_string(),
+                            intents: BTreeMap::new(),
+                        });
+                    }
+                }
                 Evidence::IntentExecution { record } => {
-                    groups.push((record, std::mem::take(&mut resolved)));
+                    groups.push((record, std::mem::take(&mut resolved), receipt.take()));
                 }
                 _ => {}
             }
@@ -90,7 +107,8 @@ impl ContextPromotion {
 
         let mut controls = Vec::new();
         let mut labels = Vec::new();
-        for (record, targets) in groups {
+        for (record, targets, receipt) in groups {
+            let receipt = receipt.filter(|_| success && targets.is_empty());
             // A challenge solve has no resolved control — it acts on pixels
             // inside a widget iframe. Record it at site level as the challenge
             // prior instead of forcing it into the control schema.
@@ -114,7 +132,11 @@ impl ContextPromotion {
             if let (RecordSource::VisionPromoted, Some(key)) =
                 (source, record.purpose.as_deref().and_then(label_key))
             {
-                let resolved = targets.last().copied().and_then(control_from_target);
+                let resolved = targets
+                    .last()
+                    .copied()
+                    .and_then(control_from_target)
+                    .or_else(|| receipt.clone());
                 if !success || resolved.is_some() {
                     labels.push((key, resolved.filter(|_| success)));
                 }
@@ -131,6 +153,9 @@ impl ContextPromotion {
                 }) {
                     controls.push((control, record.intent_kind.clone(), source));
                 }
+            }
+            if let Some(receipt) = receipt {
+                controls.push((receipt, record.intent_kind.clone(), source));
             }
             for target in targets {
                 if let Some(control) = control_from_target(target) {
@@ -183,12 +208,24 @@ impl ContextPromotion {
     pub async fn ask(&self, page_url: Option<&str>, description: &str) -> Option<ContextAnswer> {
         let url = page_url?;
         let site = site_key(url)?;
+        let snapshot = self.store.site_snapshot(&site).await?;
+        Self::locate(&snapshot, description).map(|(answer, ..)| answer)
+    }
+
+    fn locate<'a>(
+        site_context: &'a context_store::SiteContext,
+        description: &str,
+    ) -> Option<(
+        ContextAnswer,
+        &'a str,
+        &'a str,
+        &'a context_store::FormContext,
+    )> {
         let needle = description.trim().to_lowercase();
         if needle.is_empty() {
             return None;
         }
         let query = crate::context::ContextQuery::new(&needle);
-        let site_context = self.store.site(&site).await?;
         // Ladder first, validation record second: the name-match ladder
         // (exact 1.0, role+name 0.9, fuzzy ≤0.8) decides which controls match
         // best; the validation weight only breaks ties between equal matches.
@@ -197,14 +234,16 @@ impl ContextPromotion {
         // match they tied on. Full ties (same match, same record) still
         // refuse, so iteration order stays irrelevant.
         let today = day_since_epoch(jiff::Timestamp::now());
-        let controls = site_context
-            .pages
-            .values()
-            .flat_map(|page| page.forms.values())
-            .flat_map(|form| form.controls.iter());
-        let mut best: Option<(f32, f32, &context_store::ControlContext)> = None;
+        let controls = site_context.pages.iter().flat_map(|(pattern, page)| {
+            page.forms.iter().flat_map(move |(key, form)| {
+                form.controls
+                    .iter()
+                    .map(move |control| (pattern, key, form, control))
+            })
+        });
+        let mut best: Option<(f32, f32, _)> = None;
         let mut tied = false;
-        for control in controls {
+        for location @ (_, _, _, control) in controls {
             let Some(score) = query.score(&control.role, &control.accessible_name, None) else {
                 continue;
             };
@@ -215,17 +254,17 @@ impl ContextPromotion {
                     if (*current_weight - weight).abs() < f32::EPSILON {
                         tied = true;
                     } else if weight > *current_weight {
-                        best = Some((score, weight, control));
+                        best = Some((score, weight, location));
                         tied = false;
                     }
                 }
                 _ => {
-                    best = Some((score, weight, control));
+                    best = Some((score, weight, location));
                     tied = false;
                 }
             }
         }
-        let (confidence, _, control) = best?;
+        let (confidence, _, (pattern, key, form, control)) = best?;
         if tied || confidence < crate::CONTEXT_CONFIDENCE_FLOOR {
             return None;
         }
@@ -238,7 +277,7 @@ impl ContextPromotion {
                 RecordSource::Observed => ContextAnswerSource::Observed,
                 RecordSource::VisionPromoted => ContextAnswerSource::VisionPromoted,
             });
-        Some(ContextAnswer {
+        let answer = ContextAnswer {
             target: types::AccessibilityTarget {
                 role: control.role.clone(),
                 accessible_name: control.accessible_name.clone(),
@@ -248,13 +287,14 @@ impl ContextPromotion {
             confidence,
             observed_at: types::ContextObservedAt::Persisted,
             source,
-        })
+        };
+        Some((answer, pattern, key, form))
     }
 
     /// The remembered structure of one whole site, or `None` when the
     /// store has never seen it.
     pub async fn site_view(&self, site: &str) -> Option<types::ContextSiteView> {
-        let site_context = self.store.site(site).await?;
+        let site_context = self.store.site_snapshot(site).await?;
         Some(types::ContextSiteView {
             site_key: site.to_string(),
             pages: site_context
@@ -288,26 +328,14 @@ impl ContextPromotion {
     ) -> Option<types::ContextNeighbors> {
         let url = page_url?;
         let site = site_key(url)?;
-        let answer = self.ask(page_url, description).await?;
-        let site_context = self.store.site(&site).await?;
-        for (pattern, page) in &site_context.pages {
-            for (form_key, form) in &page.forms {
-                if !form.controls.iter().any(|control| {
-                    control.role == answer.target.role
-                        && control.accessible_name == answer.target.accessible_name
-                        && control.ordinal.map(|ordinal| ordinal as usize) == answer.target.ordinal
-                }) {
-                    continue;
-                }
-                return Some(types::ContextNeighbors {
-                    answer,
-                    form: form_key.clone(),
-                    page_pattern: pattern.clone(),
-                    controls: form.controls.iter().map(control_view).collect(),
-                });
-            }
-        }
-        None
+        let snapshot = self.store.site_snapshot(&site).await?;
+        let (answer, pattern, key, form) = Self::locate(&snapshot, description)?;
+        Some(types::ContextNeighbors {
+            answer,
+            form: key.to_owned(),
+            page_pattern: pattern.to_owned(),
+            controls: form.controls.iter().map(control_view).collect(),
+        })
     }
 
     /// Flushes buffered writes; failures stay session-only (the store keeps

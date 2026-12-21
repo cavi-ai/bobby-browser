@@ -40,6 +40,8 @@ impl VisionAssist for FakeVision {
 struct FakeBrowser {
     candidates: Vec<dom_engine::Candidate>,
     gather_error: Option<CommandError>,
+    click_xy_error: Option<CommandError>,
+    wait_error: Option<CommandError>,
     click_xy_calls: Arc<AtomicUsize>,
     click_targets: Arc<std::sync::Mutex<Vec<Option<types::TargetSpec>>>>,
     type_text_calls: Arc<std::sync::Mutex<Vec<TypeTextCommand>>>,
@@ -87,6 +89,9 @@ impl IntentBrowser for FakeBrowser {
         _y: f64,
     ) -> Result<Vec<Evidence>, CommandError> {
         self.click_xy_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &self.click_xy_error {
+            return Err(error.clone());
+        }
         Ok(vec![Evidence::Configuration {
             name: "visionClick".into(),
             value: "ok".into(),
@@ -211,7 +216,10 @@ impl IntentBrowser for FakeBrowser {
         _page_id: &PageId,
         _command: &WaitForCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        Err(unsupported("wait_for"))
+        Err(self
+            .wait_error
+            .clone()
+            .unwrap_or_else(|| unsupported("wait_for")))
     }
 
     async fn capture_screenshot(
@@ -641,7 +649,13 @@ async fn type_into_candidate_uses_runtime_text_without_disclosing_it_to_the_prov
     let corpus = std::fs::read_to_string(dir.path().join("vision-corpus.jsonl")).unwrap();
     assert!(!corpus.contains("runtime secret"));
     let record: serde_json::Value = serde_json::from_str(corpus.trim()).unwrap();
-    assert_eq!(record["targetIndex"], 1);
+    assert_eq!(record["success"], true);
+    assert_eq!(record["outcomeStage"], "visionTargetAmbiguous");
+    assert!(record.get("targetIndex").is_none());
+    assert_eq!(
+        record["modelResponse"]["action"],
+        serde_json::json!({"kind": "typeIntoCandidate", "index": 1})
+    );
 }
 
 #[tokio::test]
@@ -1657,6 +1671,96 @@ async fn cache_hit_never_calls_the_provider() {
 }
 
 #[tokio::test]
+async fn reused_follow_does_not_escalate_after_activation_or_an_interrupted_click() {
+    let temp = tempfile::tempdir().unwrap();
+    for (path, code) in [
+        (
+            IntentResolutionPath::VisionPrefill,
+            ErrorCode::WaitConditionTimedOut,
+        ),
+        (
+            IntentResolutionPath::VisionPrefill,
+            ErrorCode::BrowserCommandFailed,
+        ),
+        (
+            IntentResolutionPath::Context,
+            ErrorCode::WaitConditionTimedOut,
+        ),
+    ] {
+        let called = Arc::new(AtomicBool::new(false));
+        let store = labelled_store(temp.path(), label("link", "Write", Some(0), 0)).await;
+        let mut vision = labelled_context(
+            Arc::new(FakeVision {
+                called: called.clone(),
+                proposal: click_proposal(0.91),
+            }),
+            store,
+            true,
+        );
+        if path == IntentResolutionPath::VisionPrefill {
+            vision.proposals = Some(Arc::new(FakeProposals {
+                hits: [("contact email".into(), cached_click(0.92))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }));
+        }
+        let browser = FakeBrowser {
+            click_xy_error: (code == ErrorCode::BrowserCommandFailed).then(|| CommandError {
+                code,
+                message: "interrupted".into(),
+                layer: types::ErrorLayer::Driver,
+                retryable: false,
+            }),
+            wait_error: (code == ErrorCode::WaitConditionTimedOut).then(|| CommandError {
+                code,
+                message: "destination missing".into(),
+                layer: types::ErrorLayer::Driver,
+                retryable: false,
+            }),
+            ..Default::default()
+        };
+        let outcome = IntentEngine::execute(
+            &IntentCommand::Follow(types::FollowIntent {
+                target_wait_ms: None,
+                purpose: "Contact email".into(),
+                hints: IntentHints::default(),
+                expected_destination: WaitForCommand {
+                    condition: types::WaitCondition::Url {
+                        matcher: types::TextMatch::Contains("/contact".into()),
+                    },
+                    timeout_ms: 100,
+                },
+                boundary: true,
+            }),
+            &PageId::new(),
+            &browser,
+            &vision,
+        )
+        .await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(
+            browser.click_targets.lock().unwrap().len()
+                + browser.click_xy_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(resolution_paths(&outcome), vec![path]);
+        let IntentOutcome::Failed { error, .. } = outcome else {
+            panic!("unverified follow succeeded");
+        };
+        assert_eq!(
+            error.code,
+            if code == ErrorCode::WaitConditionTimedOut {
+                ErrorCode::VerificationFailed
+            } else {
+                code
+            }
+        );
+        assert!(!error.retryable);
+    }
+}
+
+#[tokio::test]
 async fn cache_miss_falls_through_to_live_escalation() {
     let called = Arc::new(AtomicBool::new(false));
     let assist = Arc::new(FakeVision {
@@ -2389,6 +2493,70 @@ async fn complete_form_prefills_ambiguous_fields_before_the_first_action() {
         .unwrap_or_else(|p| p.into_inner());
     assert_eq!(actions.len(), 2, "both runtime-owned actions must execute");
     assert_eq!(actions[0].target.accessible_name, "Accept terms");
+}
+
+#[tokio::test]
+async fn prefill_keeps_distinct_fields_that_share_a_purpose() {
+    let proposes = Arc::new(AtomicUsize::new(0));
+    let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let browser = FakeBrowser {
+        candidates: vec![
+            form_candidate("enabled", "checkbox", "Enable notifications"),
+            form_candidate("cadence", "combobox", "Notification cadence"),
+        ],
+        control_action_calls: actions.clone(),
+        screenshot_png: b"png".to_vec(),
+        ..FakeBrowser::default()
+    };
+    let intent = IntentCommand::CompleteForm(types::CompleteFormIntent {
+        purpose: "Configure notifications".into(),
+        fields: vec![
+            checked_field("enabled", "Configure notices", Some("Old toggle")),
+            types::CompleteFormField {
+                name: "cadence".into(),
+                purpose: "configure notices".into(),
+                hints: IntentHints {
+                    role: Some("combobox".into()),
+                    accessible_name: Some("Old cadence".into()),
+                    ..Default::default()
+                },
+                value: ControlAction::SelectOne {
+                    value: "Weekly".into(),
+                },
+                revealed_by: None,
+            },
+        ],
+    });
+    let outcome = IntentEngine::execute(
+        &intent,
+        &PageId::new(),
+        &browser,
+        &VisionContext {
+            session_ok: true,
+            capability_ok: true,
+            assist: Some(Arc::new(CountingVision {
+                propose_calls: proposes.clone(),
+                confidence: 0.95,
+                metrics: OperationalMetrics::default(),
+            })),
+            proposals: Some(Arc::new(RecordingProposals::default())),
+            ..VisionContext::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, IntentOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        resolution_paths(&outcome),
+        [IntentResolutionPath::VisionPrefill; 2],
+        "{outcome:?}"
+    );
+    assert_eq!(proposes.load(Ordering::SeqCst), 2);
+    let actions = actions.lock().unwrap();
+    assert_eq!(actions[0].target.accessible_name, "Enable notifications");
+    assert_eq!(actions[1].target.accessible_name, "Notification cadence");
 }
 
 struct ConcurrentVision {

@@ -8,6 +8,16 @@ The tool catalog for agents. [MCP stdio](mcp-stdio.md) and [MCP over HTTP](mcp-h
 
 A tool appears in `tools/list` only when the caller holds its capability. Argument names are camelCase.
 
+## Response size
+
+Clients that consume `structuredContent` can avoid duplicate JSON text. Check
+`initialize.result.capabilities.experimental` for `cavi-ai.xyz/structuredOnly`,
+then send `"_meta":{"cavi-ai.xyz/structuredOnly":true}` alongside `name` and
+`arguments` in `tools/call` params. For a short text summary alongside the
+structured result, use `cavi-ai.xyz/compactToolText` instead. Leave both unset
+for clients that depend on the full text. Always inspect status and repair
+evidence before the next action.
+
 ## The working loop
 
 ```json
@@ -20,7 +30,7 @@ A tool appears in `tools/list` only when the caller holds its capability. Argume
 {"name": "workflow_observe", "arguments": {"workflowHandle": "wf_0123456789abcdef0123456789abcdef", "goal": "Find the sign-in button", "includeForms": true}}
 ```
 
-`workflow_observe` returns retained context when it can answer `goal`, otherwise a live accessibility tree. Pass `target: {"role": "main"}` to skip site navigation. `includeForms: true` adds a form snapshot and needs `page:read`. The default `evidenceDetail` is `compact`; use `full` to debug.
+Reuse relevant available `postState` first. Use `context_ask` only for a memory-only lookup. `workflow_observe` returns retained context when it can answer `goal`, otherwise a live accessibility tree. Pass `target: {"role": "main"}` to skip site navigation. `includeForms: true` adds a form snapshot and needs `page:read`. The default `evidenceDetail` is `compact`; use `full` to debug.
 
 Act with `click`, `type_text`, `navigate`, or an `intent_*` tool, passing the same handle. Close the session with `session_close`.
 
@@ -91,7 +101,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `type_text` | `browser:mutate` | Type text into a selector or target |
 | `upload_files` | `browser:mutate`, `file:upload` | Set files on a file input; on Chromium, a target with no file input is clicked and the files go to the input its file chooser opens |
 | `wait_for` | `browser:mutate` | Wait for a page condition |
-| `workflow_observe` | `browser:mutate` (+ `page:read` with `includeForms`) | Read page context for a goal |
+| `workflow_observe` | `page:read` | Read page context for a goal |
 | `workflow_recover` | `recovery:write` | Resume or restart from the last verified checkpoint |
 | `workflow_run` | `browser:mutate`, `intent:execute` (+ what each step's tool needs) | Run a named workflow of existing tools in one call |
 | `workflow_start` | `session:read`, `session:write`, `page:write` (+ `browser:mutate` with `url`) | Create session, page and workflow in one call |
@@ -102,12 +112,12 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 
 | Tool | Parameters |
 |---|---|
-| `session_create`, `workflow_start` | `profile` (required), `proxy`, `executionPolicy`, `zigzagzig`; `workflow_start` also takes `url` and `callerKey` (1 to 128 characters) |
+| `session_create`, `workflow_start` | `profile` (required by `session_create`; `workflow_start` uses `default` without it), `proxy`, `executionPolicy`, `zigzagzig`; `workflow_start` also takes `url` and `callerKey` (1 to 128 characters) |
 | `page_open` | `sessionId` (required), `url`. With `url` the result includes `navigationOutcome`. A load that runs out of time keeps the page open; any other failed load closes it and sets `pageClosed` |
 | `page_list`, `page_close`, `page_activate` | `sessionId`, `pageId` or `workflowHandle` |
 | `toolset_select` | `toolset`: `explore`, `act`, `intent`, `verify` or `full` |
 
-`executionPolicy` flags are all off by default: `javascriptEvaluation`, `visionAssist`, `fingerprint`, `humanize`, `passwordManager`. `visionNode` names the vision node the session escalates to; without it the session uses the runtime's loopback vision node, if one is configured. `engine` (`chromium` or `firefox`) picks the session's browser engine; without it the session uses the runtime's default (see `bobby engine`). Sessions on both engines run side by side in one runtime, `session_capabilities` reports each session's engine, and an engine the runtime cannot run, such as Firefox with no enrolled profile, declines the call. `zigzagzig: true` creates a session with `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` on and automatic recovery; it is advertised only to principals holding `browser:fingerprint` and `browser:humanize`.
+`executionPolicy` flags are all off by default: `javascriptEvaluation`, `visionAssist`, `fingerprint`, `humanize`, `passwordManager`, `extensionWindows`. `extensionWindows` lets the session drive the approval windows of the extensions its Chromium profile lists (see [configuration](../guides/configuration.md)). `visionNode` names the vision node the session escalates to; without it the session uses the runtime's loopback vision node, if one is configured. `engine` (`chromium` or `firefox`) picks the session's browser engine; without it the session uses the runtime's default (see `bobby engine`). Sessions on both engines run side by side in one runtime, `session_capabilities` reports each session's engine, and an engine the runtime cannot run, such as Firefox with no enrolled profile, declines the call. `zigzagzig: true` creates a session with `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` on and automatic recovery; it is advertised only to principals holding `browser:fingerprint` and `browser:humanize`.
 
 ### Reading a page
 
@@ -177,6 +187,8 @@ Intent tools find controls by purpose and verify the result. Behavior and parame
 
 ### Named workflows
 
+To discover `workflow_run` from Explore, call `toolset_select` with `{"toolset":"intent"}` and refresh `tools/list`.
+
 `workflow_run` runs a built-in workflow or a [workflow file](../guides/workflows.md) by name in one call, on the page its `workflowHandle` (or `sessionId` and `pageId`) names. `workflow` is the name and `inputs` its inputs; `bobby://workflows` lists every workflow with its inputs. Every step is a normal call of its tool, with that tool's capability checks, guards and evidence, under one `workflowId`. For a built-in, `url`, when set in `inputs`, is opened first with `navigate`.
 
 | `workflow` | `inputs` | Steps |
@@ -189,7 +201,7 @@ A `fillForm` without `submit` stops after filling, so the form can be checked be
 
 The result has `status`, `workflow`, `workflowId` and `steps`, each `{tool, result}` with that call's result. The run stops at the first step that does not complete: `stoppedAt` names its tool, and `status` and `error` are that step's. `evidence` lists every screenshot the steps took. `collectLinks` adds `links` (`{name, url}`, in page order, each URL once, at most 512) and `pages`; it ends without an error when `next` is not on the page.
 
-A workflow file's result also has `runId` and `outputs`, its steps carry their `id`, and `stoppedAt` names the step. `runId` with `from` reruns a failed run from that step, keeping the earlier steps' results.
+A workflow file's result also has `runId` and `outputs`, its steps carry their `id`, and `stoppedAt` names the step. Only a file workflow can reuse an unchanged prefix with `runId` and `from`. Check the [rerun and detail rules](../guides/workflows.md#results-and-reruns) before retrying. A stopped loop or `needsReconciliation` blocks replay.
 
 ### Recovery, events and jobs
 

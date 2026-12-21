@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use test_site::{FixtureSite, Route};
 
 /// Stands in for vision_server.py: binds `--bind` and serves until stdin closes.
 const SERVING: &str = r#"import argparse, http.server, sys, threading
@@ -254,49 +255,42 @@ fn a_model_server_makes_the_mlx_vision_server_send_its_requests_there() {
     );
 }
 
-/// Answers one request with an empty OpenAI models list and returns its
-/// request line.
-fn models_server() -> (u16, std::thread::JoinHandle<String>) {
-    use std::io::{BufRead, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream);
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).unwrap();
-        let mut header = String::new();
-        while reader.read_line(&mut header).unwrap() > 2 {
-            header.clear();
-        }
-        let body = r#"{"object":"list","data":[]}"#;
-        write!(
-            reader.get_mut(),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        request_line.trim_end().to_owned()
-    });
-    (port, server)
+const COMPLETIONS: &str = "/v1/chat/completions";
+const TEST_MODEL: &str = "/models/served-vision-model";
+
+async fn completion_server() -> FixtureSite {
+    FixtureSite::spawn(vec![(
+        COMPLETIONS,
+        Route::Raw {
+            content_type: "application/json",
+            body: r#"{"choices":[{"message":{"content":"Green"}}]}"#.into(),
+        },
+    )])
+    .await
 }
 
-#[test]
-fn install_selects_a_model_server_and_tests_that_it_answers() {
-    let root = tempfile::tempdir().unwrap();
-    let config = root.path().join("config.toml");
-    let (port, server) = models_server();
-    let model_server = format!("http://127.0.0.1:{port}");
+fn assert_vision_probe(site: &FixtureSite) {
+    let bodies = site.bodies(COMPLETIONS);
+    assert_eq!(bodies.len(), 1);
+    let request: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(request["model"], TEST_MODEL);
+    assert!(request["messages"][0]["content"][0]["image_url"]["url"]
+        .as_str()
+        .is_some_and(|url| url.starts_with("data:image/png;base64,")));
+}
 
+fn install_model_server(root: &Path, model_server: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_bobby"))
-        .args(["install", "--yes", "--vision-model-server", &model_server])
-        .args(["--vision-model", "/models/served-vision-model"])
+        .args(["install", "--yes", "--vision-model-server", model_server])
+        .args(["--vision-model", TEST_MODEL])
         .arg("--config")
-        .arg(&config)
+        .arg(root.join("config.toml"))
         .arg("--path")
-        .arg(root.path().join("bootstrap.env"))
+        .arg(root.join("bootstrap.env"))
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root)
         .env_remove("BOBBY_BROWSER_CONFIG")
-        .current_dir(root.path())
+        .current_dir(root)
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -305,13 +299,113 @@ fn install_selects_a_model_server_and_tests_that_it_answers() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("ok: configured and readiness-tested mlx / /models/served-vision-model"),
+        stdout.contains(&format!(
+            "ok: configured and readiness-tested mlx / {TEST_MODEL}"
+        )),
         "{stdout}\n{stderr}"
     );
-    assert_eq!(server.join().unwrap(), "GET /v1/models HTTP/1.1");
-    let vision = config::AppConfig::load(&config).unwrap().vision;
+}
+
+#[tokio::test]
+async fn install_selects_a_model_server_and_tests_that_it_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let server = completion_server().await;
+    let model_server = server.url("");
+    install_model_server(root.path(), &model_server);
+    assert_vision_probe(&server);
+    let vision = config::AppConfig::load(&root.path().join("config.toml"))
+        .unwrap()
+        .vision;
     assert_eq!(vision.model_server.as_deref(), Some(model_server.as_str()));
     let (provider, profile) = vision.selected_provider().unwrap();
     assert_eq!(provider, "mlx");
-    assert_eq!(profile.model, "/models/served-vision-model");
+    assert_eq!(profile.model, TEST_MODEL);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workbench_model_server_follows_the_saved_vision_port() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = if cfg!(target_os = "macos") {
+        root.path().join("Library/Application Support")
+    } else {
+        root.path().to_path_buf()
+    };
+    let workbench = data_dir.join("mlx-workbench");
+    std::fs::create_dir_all(&workbench).unwrap();
+    let fleet = workbench.join("endpoint-fleet.json");
+    let config_path = root.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[vision]\nmodelServer = \"http://127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let save_port = |site: &FixtureSite| {
+        let port = url::Url::parse(&site.url("")).unwrap().port().unwrap();
+        let state = serde_json::json!([{"installedAtLogin": false, "slots": [
+            {"role": "general", "enabled": true, "modelPath": TEST_MODEL, "port": 1},
+            {"role": "vision", "enabled": true, "modelPath": TEST_MODEL, "port": port},
+        ]}]);
+        std::fs::write(&fleet, state.to_string()).unwrap();
+    };
+
+    let first = completion_server().await;
+    save_port(&first);
+    install_model_server(root.path(), "mlx-workbench");
+    let saved = config::AppConfig::load(&config_path).unwrap().vision;
+    assert_eq!(saved.model_server.as_deref(), Some("mlx-workbench"));
+
+    let reconnect = completion_server().await;
+    save_port(&reconnect);
+    let output = Command::new(env!("CARGO_BIN_EXE_bobby"))
+        .args([
+            "vision",
+            "connect",
+            "--yes",
+            "--provider",
+            "mlx",
+            "--activate",
+            "--config",
+        ])
+        .arg(&config_path)
+        .env("HOME", root.path())
+        .env("XDG_DATA_HOME", root.path())
+        .env_remove("BOBBY_BROWSER_CONFIG")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = config::AppConfig::load(&config_path).unwrap().vision;
+    assert_eq!(saved.selected_provider().unwrap().1.model, TEST_MODEL);
+    assert_eq!(saved.model_server.as_deref(), Some("mlx-workbench"));
+    assert_vision_probe(&reconnect);
+
+    let second = completion_server().await;
+    save_port(&second);
+    let output = Command::new(env!("CARGO_BIN_EXE_bobby"))
+        .args(["doctor", "--skip-health", "--json", "--config"])
+        .arg(&config_path)
+        .arg("--bootstrap-env")
+        .arg(root.path().join("bootstrap.env"))
+        .env("HOME", root.path())
+        .env("XDG_DATA_HOME", root.path())
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let readiness = report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["checks"].as_array().unwrap())
+        .find(|check| check["name"] == "vision-readiness")
+        .unwrap();
+    assert_eq!(readiness["status"], "ok", "{readiness}");
+    assert_vision_probe(&first);
+    assert_vision_probe(&second);
 }

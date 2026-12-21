@@ -47,6 +47,7 @@ fn compile_complete_form_preserves_order_and_rejects_duplicate_names() {
         fields: vec![field("name", "Full name"), field("name", "Email address")],
     }))
     .unwrap_err();
+    assert_eq!(error.to_string(), "duplicate field name: name");
     assert!(matches!(error, CompileError::DuplicateFieldName(name) if name == "name"));
 }
 
@@ -238,8 +239,45 @@ fn compile_fill_preserves_snapshot_ordinal_for_duplicate_controls() {
 }
 
 #[test]
+fn follow_target_wait_cannot_shorten_boundary_or_extend_normal_polling() {
+    for (boundary, wait, allowed) in [
+        (false, 0, true),
+        (false, 5_000, true),
+        (false, 5_001, false),
+        (true, 0, false),
+    ] {
+        let follow = IntentCommand::Follow(FollowIntent {
+            purpose: "Details".into(),
+            hints: IntentHints::default(),
+            target_wait_ms: Some(wait),
+            expected_destination: WaitForCommand {
+                condition: WaitCondition::Url {
+                    matcher: TextMatch::Contains("/details".into()),
+                },
+                timeout_ms: 10_000,
+            },
+            boundary,
+        });
+        let plan = compile_intent(&follow);
+        if allowed {
+            let IntentPlan::Follow {
+                expected_destination,
+                ..
+            } = plan.unwrap()
+            else {
+                panic!("expected follow");
+            };
+            assert_eq!(expected_destination.timeout_ms, 10_000);
+        } else {
+            assert!(matches!(plan, Err(CompileError::InvalidTargetWait(_))));
+        }
+    }
+}
+
+#[test]
 fn compile_follow_carries_target_expected_destination_and_boundary_flag() {
     let plan = compile_intent(&IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Details".into(),
         hints: IntentHints {
             role: Some("link".into()),

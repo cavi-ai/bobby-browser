@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 /// The JSON Schema every workflow file must satisfy.
 pub const WORKFLOW_SCHEMA: &str = include_str!("workflow.schema.json");
@@ -88,7 +89,7 @@ impl fmt::Display for WorkflowError {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Definition {
     #[serde(rename = "$schema", default)]
@@ -103,7 +104,7 @@ pub(crate) struct Definition {
     pub(crate) outputs: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InputSpec {
     #[serde(rename = "type")]
@@ -114,7 +115,7 @@ pub(crate) struct InputSpec {
     pub(crate) default: Option<Value>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum InputType {
     String,
@@ -146,7 +147,7 @@ impl InputType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Step {
     pub(crate) id: String,
@@ -162,6 +163,52 @@ pub(crate) struct Step {
     pub(crate) for_each: Option<Value>,
     #[serde(default)]
     pub(crate) continue_on: Vec<String>,
+}
+
+pub(crate) type Fingerprint = [u8; 32];
+
+fn fingerprint(value: &impl Serialize) -> Fingerprint {
+    Sha256::digest(serde_json::to_vec(value).expect("JSON workflow data")).into()
+}
+
+impl Definition {
+    pub(crate) fn fingerprint(&self) -> Fingerprint {
+        fingerprint(self)
+    }
+}
+
+impl Step {
+    /// Bind the step to its definition and the input values it read. References
+    /// to other steps are already covered by the ordered prefix check.
+    pub(crate) fn fingerprint(&self, inputs: &Map<String, Value>, skipped: bool) -> Fingerprint {
+        fn collect<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
+            match value {
+                Value::Object(fields) => {
+                    if let Some(name) = fields.get("$input").and_then(Value::as_str) {
+                        names.insert(name);
+                    } else {
+                        fields.values().for_each(|value| collect(value, names));
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|value| collect(value, names)),
+                _ => {}
+            }
+        }
+        let mut names = BTreeSet::new();
+        if let Some(when) = &self.when {
+            collect(when, &mut names);
+        }
+        if !skipped {
+            if let Some(each) = &self.for_each {
+                collect(each, &mut names);
+            }
+            self.args
+                .values()
+                .for_each(|value| collect(value, &mut names));
+        }
+        let used: Vec<_> = names.into_iter().map(|name| inputs.get(name)).collect();
+        fingerprint(&(self, used))
+    }
 }
 
 /// Whether `name` can be a workflow file's name.

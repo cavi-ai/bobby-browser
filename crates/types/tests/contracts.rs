@@ -57,7 +57,7 @@ fn journal_safe_outcome_redacts_all_evidence_urls() {
             },
             Evidence::ExecutionPath {
                 path: ExecutionPath::DirectHttp,
-                reason: ExecutionReason::EligibleStaticDocument,
+                reason: ExecutionReason::EligibleExplicitDownload,
                 state_version: 1,
                 elapsed_ms: 2,
                 bytes: Some(3),
@@ -114,8 +114,8 @@ fn adaptive_http_download_preserves_requested_save_path() {
 #[test]
 fn adaptive_http_execution_path_evidence_is_stable_and_round_trips() {
     let evidence = Evidence::ExecutionPath {
-        path: ExecutionPath::BrowserFallback,
-        reason: ExecutionReason::JavascriptRequired,
+        path: ExecutionPath::Browser,
+        reason: ExecutionReason::IneligibleCommand,
         state_version: 7,
         elapsed_ms: 12,
         bytes: Some(128),
@@ -127,22 +127,17 @@ fn adaptive_http_execution_path_evidence_is_stable_and_round_trips() {
     };
 
     let value = serde_json::to_value(&evidence).unwrap();
-    assert_eq!(value["path"], "browserFallback");
+    assert_eq!(value["path"], "browser");
     let round_tripped: Evidence = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(round_tripped).unwrap(), value);
 }
 
-/// Journals recorded before the rename still replay: the engine-shaped names
-/// deserialize onto the strategy-shaped variants.
+/// Journals recorded before the rename still replay: the engine-shaped name
+/// deserializes onto the strategy-shaped variant.
 #[test]
 fn legacy_chromium_execution_path_names_still_deserialize() {
-    for (legacy, expected) in [
-        ("chromium", ExecutionPath::Browser),
-        ("chromiumFallback", ExecutionPath::BrowserFallback),
-    ] {
-        let path: ExecutionPath = serde_json::from_value(serde_json::json!(legacy)).unwrap();
-        assert_eq!(path, expected);
-    }
+    let path: ExecutionPath = serde_json::from_value(serde_json::json!("chromium")).unwrap();
+    assert_eq!(path, ExecutionPath::Browser);
 }
 
 #[test]
@@ -733,6 +728,7 @@ fn execution_policy_defaults_to_deny() {
     assert!(!default.fingerprint);
     assert!(!default.humanize);
     assert!(!default.password_manager);
+    assert!(!default.extension_windows);
 
     // Asserting the whole object, not just the flags read above, is what makes
     // this a deny-by-default guard rather than a spot check: a new privileged
@@ -745,7 +741,8 @@ fn execution_policy_defaults_to_deny() {
             "visionAssist": false,
             "fingerprint": false,
             "humanize": false,
-            "passwordManager": false
+            "passwordManager": false,
+            "extensionWindows": false
         })
     );
     for (name, flag) in value.as_object().expect("policy is an object") {
@@ -881,6 +878,7 @@ fn intent_commands_round_trip_and_classes() {
 #[test]
 fn follow_intent_class_is_driven_by_the_caller_supplied_boundary_flag() {
     let plain_follow = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Details".into(),
         hints: IntentHints::default(),
         expected_destination: WaitForCommand {
@@ -894,6 +892,7 @@ fn follow_intent_class_is_driven_by_the_caller_supplied_boundary_flag() {
     assert_eq!(plain_follow.class(), CommandClass::Reconciliable);
 
     let boundary_follow = IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "Sign out".into(),
         hints: IntentHints::default(),
         expected_destination: WaitForCommand {
@@ -927,6 +926,7 @@ fn follow_runtime_command_envelope_golden_json() {
             .parse::<types::WireTimestamp>()
             .unwrap(),
         command: RuntimeCommand::Intent(IntentCommand::Follow(FollowIntent {
+            target_wait_ms: None,
             purpose: "Details".into(),
             hints: IntentHints::default(),
             expected_destination: WaitForCommand {

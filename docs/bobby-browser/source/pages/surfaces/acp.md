@@ -26,7 +26,7 @@ The protocol is ACP schema version 1.
 | `session/cancel` | Interrupts the running prompt, including permission waits |
 | `session/close` | Cancels active work, deletes the session and frees its browser |
 
-Only one prompt runs per session at a time. If the editor disconnects, the gateway closes its sessions. ACP sessions count against `browser.max_active`.
+Only one prompt runs per session at a time. If the editor disconnects, the gateway closes its sessions. ACP sessions count against `interface.max_sessions`.
 
 ## Prompts
 

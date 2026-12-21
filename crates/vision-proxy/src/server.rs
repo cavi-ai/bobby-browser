@@ -2,12 +2,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{rejection::JsonRejection, FromRequest, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde_json::Value;
+use serde::de::{MapAccess, Visitor};
+use serde::Deserialize;
 
 use crate::auth;
 use crate::upstream::{ExtractInput, ProposeInput, Upstream, UpstreamError};
@@ -40,20 +41,35 @@ pub struct AppState {
     pub text_upstream: Option<Arc<dyn Upstream>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Propose,
-    Extract,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VisionRequest {
+    Propose(ProposeRequest),
+    Extract(ExtractRequest),
 }
 
-fn classify(v: &Value) -> Option<Kind> {
-    let has_propose = v.get("intentKind").is_some();
-    let has_extract = v.get("schema").is_some() && v.get("content").is_some();
-    match (has_propose, has_extract) {
-        (true, false) => Some(Kind::Propose),
-        (false, true) => Some(Kind::Extract),
-        _ => None,
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct VisionBody(#[serde(deserialize_with = "request_object")] VisionRequest);
+
+fn request_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VisionRequest, D::Error> {
+    struct Object;
+
+    impl<'de> Visitor<'de> for Object {
+        type Value = VisionRequest;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a vision request object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<VisionRequest, M::Error> {
+            VisionRequest::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
     }
+
+    deserializer.deserialize_map(Object)
 }
 
 fn error_response(
@@ -103,12 +119,8 @@ fn bound_diagnostic(message: String) -> String {
     message.chars().take(512).collect()
 }
 
-async fn handle_vision(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !auth::authorize(&headers, &state.bearer_token) {
+async fn handle_vision(State(state): State<AppState>, request: Request) -> Response {
+    if !auth::authorize(request.headers(), &state.bearer_token) {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "visionAuthRejected",
@@ -117,23 +129,21 @@ async fn handle_vision(
         );
     }
 
-    let kind = match classify(&body) {
-        Some(kind) => kind,
-        None => return bad_request("ambiguous or unsupported request body"),
-    };
-
-    match kind {
-        Kind::Propose => handle_propose(&state, body).await,
-        Kind::Extract => handle_extract(&state, body).await,
+    match Json::<VisionBody>::from_request(request, &state).await {
+        Ok(Json(VisionBody(VisionRequest::Propose(request)))) => {
+            handle_propose(&state, request).await
+        }
+        Ok(Json(VisionBody(VisionRequest::Extract(request)))) => {
+            handle_extract(&state, request).await
+        }
+        Err(JsonRejection::JsonDataError(_)) => {
+            bad_request("ambiguous or unsupported request body")
+        }
+        Err(error) => error.into_response(),
     }
 }
 
-async fn handle_propose(state: &AppState, body: Value) -> Response {
-    let request: ProposeRequest = match serde_json::from_value(body) {
-        Ok(request) => request,
-        Err(error) => return bad_request(&error.to_string()),
-    };
-
+async fn handle_propose(state: &AppState, request: ProposeRequest) -> Response {
     let intent_kind = request.intent_kind.clone();
     let candidate_count = request
         .context
@@ -171,12 +181,7 @@ async fn handle_propose(state: &AppState, body: Value) -> Response {
     Json(proposal).into_response()
 }
 
-async fn handle_extract(state: &AppState, body: Value) -> Response {
-    let request: ExtractRequest = match serde_json::from_value(body) {
-        Ok(request) => request,
-        Err(error) => return bad_request(&error.to_string()),
-    };
-
+async fn handle_extract(state: &AppState, request: ExtractRequest) -> Response {
     let input = ExtractInput {
         schema: request.schema,
         content: request.content,

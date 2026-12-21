@@ -95,12 +95,14 @@ pub enum CompileError {
     TooManyFormFields,
     #[error("extract field name must not be empty")]
     EmptyFieldName,
-    #[error("duplicate extract field name: {0}")]
+    #[error("duplicate field name: {0}")]
     DuplicateFieldName(String),
     #[error("the code must be 1 to {MAX_ONE_TIME_CODE_CHARS} printable characters once spaces and dashes are removed")]
     InvalidCode,
     #[error("hints set accessibleName and a nearText other than the same exact name")]
     ConflictingNameHints,
+    #[error("{0}")]
+    InvalidTargetWait(&'static str),
 }
 
 pub fn compile_intent(command: &IntentCommand) -> Result<IntentPlan, CompileError> {
@@ -186,6 +188,9 @@ pub fn compile_intent(command: &IntentCommand) -> Result<IntentPlan, CompileErro
         }),
         IntentCommand::Follow(intent) => {
             let purpose = validate_purpose(&intent.purpose)?;
+            intent
+                .validate_target_wait()
+                .map_err(CompileError::InvalidTargetWait)?;
             Ok(IntentPlan::Follow {
                 target: compile_target(purpose, &intent.hints)?,
                 expected_destination: intent.expected_destination.clone(),

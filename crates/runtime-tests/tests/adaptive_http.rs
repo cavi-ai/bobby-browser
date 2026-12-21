@@ -36,7 +36,6 @@ async fn build_runtime(config: &AppConfig) -> (RuntimeService, Arc<WorkerPool>, 
         allow_private_network: config.http.allow_private_network,
         max_redirects: config.http.max_redirects,
         max_header_bytes: config.http.max_header_bytes,
-        max_body_bytes: config.http.max_body_bytes,
         max_download_bytes: config.http.max_download_bytes,
         request_timeout_ms: config.http.request_timeout_ms,
         max_concurrent_requests: config.http.max_concurrent_requests,
@@ -246,7 +245,7 @@ async fn adaptive_http() {
     )
     .await;
     path(&chromium_static, ExecutionPath::Browser);
-    let direct_static = submit(
+    let page_static = submit(
         &runtime,
         &session.id,
         &page.id,
@@ -254,10 +253,10 @@ async fn adaptive_http() {
         PrimitiveCommand::Inspect(InspectCommand::default()),
     )
     .await;
-    path(&direct_static, ExecutionPath::DirectHttp);
-    assert!(inspection_text(&direct_static).contains(&inspection_text(&chromium_static)));
+    path(&page_static, ExecutionPath::Browser);
+    assert!(inspection_text(&page_static).contains(&inspection_text(&chromium_static)));
 
-    println!("live phase: dynamic chromium fallback");
+    println!("live phase: client-rendered page");
     submit(
         &runtime,
         &session.id,
@@ -278,8 +277,12 @@ async fn adaptive_http() {
         PrimitiveCommand::Inspect(InspectCommand::default()),
     )
     .await;
-    path(&dynamic, ExecutionPath::BrowserFallback);
-    assert!(inspection_text(&dynamic).contains("rendered fixture"));
+    let dynamic_text = inspection_text(&dynamic);
+    assert!(
+        dynamic_text.contains("rendered fixture"),
+        "inspect returned {dynamic_text:?}"
+    );
+    path(&dynamic, ExecutionPath::Browser);
 
     println!("live phase: explicit direct download");
     let download = submit(
@@ -396,7 +399,7 @@ async fn adaptive_http() {
         PrimitiveCommand::Inspect(InspectCommand::default()),
     )
     .await;
-    path(&recovered, ExecutionPath::DirectHttp);
+    path(&recovered, ExecutionPath::Browser);
     let recovered_chromium = submit(
         &runtime,
         &session.id,
@@ -412,18 +415,18 @@ async fn adaptive_http() {
         }),
     )
     .await;
-    let direct_text = inspection_text(&recovered);
+    let page_text = inspection_text(&recovered);
     let chromium_text = inspection_text(&recovered_chromium);
     let mut chromium_pairs = chromium_text.split("; ").collect::<Vec<_>>();
     chromium_pairs.sort_unstable();
     assert!(
         chromium_pairs
             .iter()
-            .all(|pair| direct_text.contains(pair)),
-        "recovered direct HTTP and Chromium must observe coherent cookie state: direct={direct_text:?} chromium={chromium_pairs:?} evidence={recovered_chromium:?}",
+            .all(|pair| page_text.contains(pair)),
+        "recovered whole-page and targeted reads must observe coherent cookie state: page={page_text:?} target={chromium_pairs:?} evidence={recovered_chromium:?}",
     );
 
     println!(
-        "adaptive HTTP live proof: directHttp static+download+recovered, browserFallback dynamic, workers=({pre_recovery_worker:?},{post_recovery_worker:?}), artifact={artifact_id}, sha256={sha256}"
+        "adaptive HTTP live proof: directHttp download, browser static+dynamic+recovered, workers=({pre_recovery_worker:?},{post_recovery_worker:?}), artifact={artifact_id}, sha256={sha256}"
     );
 }

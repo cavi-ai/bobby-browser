@@ -53,6 +53,16 @@ test("shared SDK responses preserve locate ordinals and accept 0.28.0 inspection
   });
 });
 
+test("runtimeInfo accepts a base URL with a version suffix and trailing slashes", async () => {
+  await withServer((request, response) => {
+    assert.equal(request.url, "/prefix/v1/runtime");
+    writeJson(response, 200, { version: "test", capabilities: [], active_sessions: 0, queued_jobs: 0, uptime_ms: 0 });
+  }, async (baseUrl) => {
+    const client = new BrowserRuntimeClient({ baseUrl: `${baseUrl}/prefix/v1///`, bearerToken: TOKEN });
+    assert.equal((await client.runtimeInfo()).version, "test");
+  });
+});
+
 test("runtimeInfoForEngine sends and accepts the requested scope", async () => {
   await withServer((request, response) => {
     assert.equal(request.url, "/v1/runtime?engine=firefox");

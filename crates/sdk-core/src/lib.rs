@@ -20,9 +20,10 @@ use session_manager::SessionManager;
 use sha2::Digest;
 use types::{
     AttemptId, CommandEnvelope, CommandError, CommandId, CommandOutcome, CreateSessionRequest,
-    ErrorCode, ErrorLayer, Evidence, NavigateCommand, NavigationRequest, NavigationResult,
-    OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision, RuntimeCommand, RuntimeError,
-    RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint, WorkflowId,
+    ErrorCode, ErrorLayer, Evidence, IntentCommand, NavigateCommand, NavigationRequest,
+    NavigationResult, OpenPageRequest, PageState, PrimitiveCommand, RecoveryDecision,
+    RuntimeCommand, RuntimeError, RuntimeInfo, SessionState, WaitUntil, WorkflowCheckpoint,
+    WorkflowId,
 };
 use worker_pool::{ChromiumWorkerFactory, WorkerFactory, WorkerPool};
 use workflow_journal::JsonlJournal;
@@ -145,6 +146,7 @@ pub struct RuntimeService {
     workers: Option<Arc<worker_pool::WorkerPool>>,
     started_at: std::time::Instant,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    page_actions: PageActionLocks,
     serialized_response_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Nodes this runtime can reach. Empty by default, so a `RuntimeService`
     /// built without configuration resolves no node for any session.
@@ -183,6 +185,71 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Actions share a page's document, layout and focus, so run them one at a time.
+#[derive(Clone, Default)]
+struct PageActionLocks(
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<types::PageId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+);
+
+impl PageActionLocks {
+    fn required(command: &RuntimeCommand) -> bool {
+        // A dialog handler may wait for an action on this page to open it.
+        !matches!(
+            command,
+            RuntimeCommand::Primitive(
+                PrimitiveCommand::HandleDialog(_)
+                    | PrimitiveCommand::Inspect(_)
+                    | PrimitiveCommand::OpenPage(_)
+                    | PrimitiveCommand::ListPages(_)
+                    | PrimitiveCommand::WaitFor(_)
+                    | PrimitiveCommand::NetworkLog(_)
+                    | PrimitiveCommand::AccessibilitySnapshot(_)
+                    | PrimitiveCommand::ExtractStructured(_)
+                    | PrimitiveCommand::GetCookies(_)
+                    | PrimitiveCommand::PrintToPdf(_)
+                    | PrimitiveCommand::CaptureScreenshot(_)
+            ) | RuntimeCommand::Intent(
+                IntentCommand::Locate(_)
+                    | IntentCommand::WaitForState(_)
+                    | IntentCommand::Extract(_)
+                    | IntentCommand::DetectChallenge(_)
+            )
+        )
+    }
+
+    async fn acquire(
+        &self,
+        page_id: &types::PageId,
+        deadline: types::WireTimestamp,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let remaining =
+            std::time::Duration::try_from(deadline.duration_since(types::WireTimestamp::now()))
+                .ok()?;
+        let lock = {
+            let mut locks = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(page_id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(page_id.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        tokio::time::timeout(remaining, lock.lock_owned())
+            .await
+            .ok()
+    }
+}
+
 impl Default for RuntimeService {
     fn default() -> Self {
         Self::new(SessionManager::default(), PageRuntime::default())
@@ -207,6 +274,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -232,6 +300,7 @@ impl RuntimeService {
             operational_metrics: OperationalMetrics::default(),
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            page_actions: PageActionLocks::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -345,6 +414,17 @@ impl RuntimeService {
         factory: Arc<dyn WorkerFactory>,
         profile_id: &str,
     ) -> Result<Self, RuntimeError> {
+        Self::build_with_profile_and_vision(config, factory, profile_id, None).await
+    }
+
+    /// A durable runtime with an optional in-process selector. Use the same
+    /// trusted profile for control memory and opt-in structural capture.
+    pub async fn build_with_profile_and_vision(
+        config: &AppConfig,
+        factory: Arc<dyn WorkerFactory>,
+        profile_id: &str,
+        assist: Option<Arc<dyn VisionAssist>>,
+    ) -> Result<Self, RuntimeError> {
         let promotion = match &config.context.dir {
             Some(dir) => match context_store::ContextStore::open_with_limits_and_ttl(
                 dir,
@@ -378,7 +458,7 @@ impl RuntimeService {
             },
             None => None,
         };
-        Self::build_inner(config, factory, None, None, None)
+        Self::build_inner(config, factory, None, assist, Some(profile_id))
             .await
             .map(|runtime| runtime.with_promotion(promotion))
     }
@@ -407,7 +487,7 @@ impl RuntimeService {
         factory: Arc<dyn WorkerFactory>,
         observer: Option<Arc<dyn ExecutionPhaseObserver>>,
         vision_assist: Option<Arc<dyn VisionAssist>>,
-        structured_extractor: Option<Arc<dyn intent_engine::StructuredExtractor>>,
+        profile_id: Option<&str>,
     ) -> Result<Self, RuntimeError> {
         let ledger_path = session_ledger_path(&config.storage)?;
         let operational_metrics = OperationalMetrics::with_health_budget(
@@ -482,7 +562,6 @@ impl RuntimeService {
             allow_private_network: config.http.allow_private_network,
             max_redirects: config.http.max_redirects,
             max_header_bytes: config.http.max_header_bytes,
-            max_body_bytes: config.http.max_body_bytes,
             max_download_bytes: config.http.max_download_bytes,
             request_timeout_ms: config.http.request_timeout_ms,
             max_concurrent_requests: config.http.max_concurrent_requests,
@@ -503,8 +582,7 @@ impl RuntimeService {
         .with_downloads_root(&config.browser.downloads_dir)
         .with_operational_metrics(operational_metrics.clone());
         let nodes = Arc::new(NodeRegistry::from_config(config));
-        let provider: Option<Arc<dyn intent_engine::StructuredExtractor>> =
-            structured_extractor.or_else(|| nodes.http_structured_extractor());
+        let provider = nodes.http_structured_extractor();
         // A session that names no node escalates to this host's own vision node.
         let vision_assist = vision_assist.or_else(|| nodes.local_vision_assist());
         let vision_assist_present = vision_assist.is_some();
@@ -517,7 +595,13 @@ impl RuntimeService {
         }
         if let Some(corpus_dir) = &config.vision.corpus_dir {
             match intent_engine::VisionCorpus::new(corpus_dir) {
-                Ok(corpus) => adaptive = adaptive.with_vision_corpus(corpus),
+                Ok(corpus) => {
+                    let corpus = match config.vision.corpus_mode {
+                        config::VisionCorpusMode::Masked => corpus,
+                        config::VisionCorpusMode::Structural => corpus.structural(profile_id),
+                    };
+                    adaptive = adaptive.with_vision_corpus(corpus);
+                }
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -645,9 +729,40 @@ impl RuntimeService {
         self.sessions.list().await
     }
 
+    pub async fn reap_idle_sessions(&self, max_idle: std::time::Duration) -> Vec<types::SessionId> {
+        let reaped = self
+            .sessions
+            .reap_idle_at(max_idle, types::WireTimestamp::now())
+            .await;
+        let mut ids = Vec::with_capacity(reaped.len());
+        let mut all_pages = Vec::new();
+        for (session_id, pages) in reaped {
+            ids.push(session_id);
+            all_pages.extend(pages);
+        }
+        if !all_pages.is_empty() {
+            self.pages.context().forget_all(&all_pages);
+        }
+        if !ids.is_empty() {
+            if let Some(promotion) = self.pages.context_promotion() {
+                promotion.flush().await;
+            }
+        }
+        ids
+    }
+
     pub async fn open_page(&self, req: OpenPageRequest) -> Result<PageState, RuntimeError> {
-        self.sessions.get(&req.session_id).await?;
-        let page = self.pages.open_browser(req.session_id).await?;
+        let policy = self.sessions.get(&req.session_id).await?.execution_policy;
+        let gate = SessionGate {
+            fingerprint: policy.fingerprint,
+            humanize: policy.humanize,
+            extension_windows: policy.extension_windows,
+            ..SessionGate::default()
+        };
+        let page = self
+            .pages
+            .open_browser_with_gate(req.session_id, &gate)
+            .await?;
         self.sync_live_page(&page.session_id, &page.id).await?;
         Ok(page)
     }
@@ -886,6 +1001,9 @@ impl RuntimeService {
         // flag is false: no vision escalation, fingerprint spoofing, or
         // humanized input.
         let session = self.sessions.get(&envelope.session_id).await;
+        if session.is_ok() {
+            self.sessions.touch(&envelope.session_id).await;
+        }
         let policy = session
             .as_ref()
             .map(|session| session.execution_policy.clone())
@@ -915,6 +1033,7 @@ impl RuntimeService {
             fingerprint: policy.fingerprint,
             humanize: policy.humanize,
             collect_training_data: self.collect_training_data,
+            extension_windows: policy.extension_windows,
             vision_node,
         };
         enum PageLifecycleSync {
@@ -940,6 +1059,25 @@ impl RuntimeService {
             _ => None,
         };
         let _in_flight = InFlightGuard::acquire(Arc::clone(&self.in_flight));
+        let _page_action = match envelope.page_id.as_ref() {
+            Some(page_id) if PageActionLocks::required(&envelope.command) => {
+                let Some(guard) = self.page_actions.acquire(page_id, envelope.deadline).await
+                else {
+                    return CommandOutcome::Failed {
+                        command_id: envelope.command_id,
+                        error: CommandError {
+                            code: ErrorCode::DeadlineExceeded,
+                            message: "command deadline has elapsed".into(),
+                            layer: ErrorLayer::Workflow,
+                            retryable: false,
+                        },
+                        evidence: Vec::new(),
+                    };
+                };
+                Some(guard)
+            }
+            _ => None,
+        };
         let ladder_ready = zigzagzig
             && envelope.page_id.is_some()
             && self.recovery.is_some()

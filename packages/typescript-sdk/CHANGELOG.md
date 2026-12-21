@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+## 0.29.0
+
+- `runtimeInfo()` and `runtimeInfoForEngine()` request `lostSessions` so callers can discover the sessions and pages from the previous runtime.
+- Accept the runtime's inspection truncation flag, candidate ordinals, Turnstile challenge type, and new submission verification codes.
+- Normalize base URLs with trailing slashes and an optional `/v1` suffix in linear time.
+
 ## 0.28.0
 
 - Session state includes the selected engine in `execution_policy.engine` when reported.

@@ -146,6 +146,7 @@ fn submit() -> IntentCommand {
 
 fn follow() -> IntentCommand {
     IntentCommand::Follow(FollowIntent {
+        target_wait_ms: None,
         purpose: "create the account".into(),
         hints: IntentHints {
             role: Some("button".into()),

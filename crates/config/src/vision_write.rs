@@ -139,6 +139,7 @@ pub fn set_vision_install_state(
     let vision = ensure_table(doc.as_table_mut(), "vision")?;
     vision["collect_training_data"] = value(collect_training_data);
     vision["training_data_dir"] = value(training_data_dir.to_string_lossy().as_ref());
+    vision.remove("modelServer");
     match model_server {
         Some(url) => vision["model_server"] = value(url),
         None => {

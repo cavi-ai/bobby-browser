@@ -75,6 +75,7 @@ def stop_server(server: subprocess.Popen) -> None:
     if server.poll() is None:
         server.kill()
     server.wait()
+    server.stdin.close()
 
 
 def post_status(port: int, timeout: float) -> int | None:
@@ -86,7 +87,8 @@ def post_status(port: int, timeout: float) -> int | None:
             with urllib.request.urlopen(request, timeout=1) as response:
                 return response.status
         except urllib.error.HTTPError as error:
-            return error.code
+            with error:
+                return error.code
         except OSError:
             time.sleep(0.2)
     return None
@@ -159,6 +161,7 @@ class ModelServerProviderTests(unittest.TestCase):
         finally:
             stop_server(server)
             model_server.shutdown()
+            model_server.server_close()
 
         # Qwen3-VL answers in [0, 1000) of each axis; the server returns frame pixels.
         self.assertEqual(answer, {"confidence": 0.9, "action": {"kind": "click", "x": 100.0, "y": 25.0}})

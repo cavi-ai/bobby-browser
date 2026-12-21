@@ -1,14 +1,9 @@
 {
   "name": "@cavi-ai/bobby-browser",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Typed client for the authenticated Bobby Browser runtime interface",
   "license": "MIT",
   "author": "Sasan Sotoodehfar",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cavi-ai/bobby-browser.git",
-    "directory": "packages/typescript-sdk"
-  },
   "homepage": "https://cavi-ai.xyz/docs/bobby-browser",
   "bugs": {
     "url": "https://github.com/cavi-ai/bobby-browser/issues"

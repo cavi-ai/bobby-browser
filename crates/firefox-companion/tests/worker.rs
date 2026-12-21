@@ -4247,7 +4247,16 @@ async fn download_correlates_bidi_events_after_one_click_and_returns_artifact_re
     })
     .await
     .unwrap();
-    let destination = downloads.join(session.0.to_string());
+    let destination = bidi
+        .calls()
+        .await
+        .iter()
+        .find(|call| call.method == "browser.setDownloadBehavior")
+        .and_then(|call| call.params["downloadBehavior"]["destinationFolder"].as_str())
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    assert!(destination
+        .starts_with(std::fs::canonicalize(downloads.join(session.0.to_string())).unwrap()));
     std::fs::write(destination.join("receipt.txt"), b"download fixture").unwrap();
     bidi.emit(
         "browsingContext.downloadWillBegin",
@@ -4530,6 +4539,66 @@ async fn wait_for_url_uses_exact_bounded_matcher_semantics() {
             ..
         }]
     ));
+}
+
+#[tokio::test]
+async fn wait_for_value_reads_multiline_editable_text_with_and_without_a_shadow_host() {
+    let expected = "First paragraph\n\nSecond paragraph";
+    for shadow_path in [
+        Vec::new(),
+        vec![Box::new(TargetSpec {
+            css: Some("#editor-host".into()),
+            ..TargetSpec::default()
+        })],
+    ] {
+        let value = if shadow_path.is_empty() {
+            expected.to_owned()
+        } else {
+            json!([expected]).to_string()
+        };
+        let bidi = FakeBidi::new(vec![
+            Ok(json!({"context":"context-1"})),
+            Ok(json!({"result":{"type":"string","value":value}})),
+        ]);
+        let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+        let page = PageId::new();
+        worker_pool::tabs_or_default(worker.tabs())
+            .open_page(page.clone())
+            .await
+            .unwrap();
+
+        let evidence = worker_pool::PageBehavior::wait_for(
+            worker.wait_provider(),
+            &page,
+            &WaitForCommand {
+                condition: WaitCondition::Value {
+                    target: Box::new(TargetSpec {
+                        css: Some("#editor".into()),
+                        shadow_path,
+                        ..TargetSpec::default()
+                    }),
+                    matcher: TextMatch::Exact(expected.into()),
+                },
+                timeout_ms: 100,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            evidence.as_slice(),
+            [Evidence::Wait { observed: Some(value), .. }] if value == expected
+        ));
+        assert!(bidi.calls().await.iter().any(|call| {
+            call.method == "script.evaluate"
+                && call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains("\"#editor\"")
+                            && expression
+                                .contains("el.isContentEditable?(el.innerText||''):(el.value??'')")
+                    })
+        }));
+    }
 }
 
 fn ambiguous_status_control(css_path: &str) -> ExtensionControl {
