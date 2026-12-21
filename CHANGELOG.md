@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.0 - 2026-12-21
+
 ### Added
 
 - A `schemaViolation` repair carries `example`, a complete argument object the tool's advertised schema accepts.
@@ -12,17 +14,28 @@
 - `intent_detect_challenge` classifies a Turnstile widget as its own `turnstile` challenge type.
 - `[http].allow_file_urls` lets `navigate` and `workflow_start` open `file://` URLs for local previews; it is off by default.
 - `intent_submit_and_verify` fails `verificationLinkRequired` on a page that asks to confirm an email address through a link, and `confirmedOutsideExpectedState` when the page reads as a confirmation but `expectedState` missed.
-- `workflow_start` takes `callerKey`; later `screenshot`, `checkpoint_save` and `intent_submit_and_verify` results on its session carry `evidenceKey` with the key, page URL and screenshot `sha256`, and `screenshot` takes `saveAs`.
-- The TypeScript SDK accepts the `turnstile` challenge type and the `verificationLinkRequired` and `confirmedOutsideExpectedState` error codes.
+- `workflow_start` takes `callerKey`; later `screenshot`, `checkpoint_save` and `intent_submit_and_verify` results on its session carry `evidenceKey` with the key, page URL and screenshot `sha256`.
+- `screenshot` takes `saveAs` to write the image to the downloads directory, and MCP advertises the tool as write-capable.
+- `workflow_start` uses the `default` profile when `profile` is omitted, and an `intent_complete_form` field uses its name when `purpose` is omitted.
+- `intent_follow` takes `targetWaitMs` to cap the wait for a missing control before a non-boundary click.
+- MCP `tools/call` accepts `cavi-ai.xyz/structuredOnly` in `_meta` to leave out the duplicate JSON text, or `cavi-ai.xyz/compactToolText` for a short text summary.
+- The TypeScript SDK accepts the `turnstile` challenge type, candidate ordinals, the inspection `truncated` flag, and the `verificationLinkRequired` and `confirmedOutsideExpectedState` error codes.
 - A listed Chromium profile with `"systemKeychain": true` launches its Chrome with the system keychain and password store instead of the mock keychain.
-- `runtime_info.lostSessions` names the sessions and pages the previous runtime held when it stopped.
+- `runtime_info.lostSessions` names the sessions and pages the previous runtime held when it stopped, and the TypeScript and Python SDKs request it.
 - `download_url` advertises the downloads root that `saveAs` resolves against in its `saveAs` description.
 - Chromium `upload_files` on a button that opens the file chooser, with no file input in the page, sets the files on the input the chooser opens.
 - Chromium `form_snapshot` lists forms inside frames from another site and sandboxed frames, with targets that act in those frames.
 - Chromium exposes a listed extension's approval window to an opted-in session when the session owns its opener tab or the one open tab on the site the window names. Field values stay private.
+- `[vision].corpus_mode = "structural"` writes `corpus_dir` records without screenshots.
+- `[vision].model_server` accepts `mlx-workbench` to use the server MLX Workbench saved for its Vision slot.
+- `bobby doctor` runs an image request through the configured MLX model server and reports open sessions against `[interface].max_sessions`.
 
 ### Changed
 
+- A session closes after 30 minutes without a command; `[interface].idle_session_ttl_secs` sets the time and `0` turns it off.
+- `workflow_observe` requires `page:read` instead of `browser:mutate`.
+- MCP `resources/list` returns artifacts 64 at a time with `nextCursor`.
+- `workflow_run` stops every enclosing workflow on `needsReconciliation`, names the item a loop stopped at in `stoppedItem`, returns `detailsUri` for a result too large to inline, and refuses a `from` rerun after a changed earlier step, a stopped loop or an uncertain action.
 - `inspect` reads the live page in the browser instead of refetching its URL over HTTP, so pages that render after load report their current content; `[http].max_body_bytes` and the `browserFallback` execution path are removed.
 
 ### Fixed
@@ -43,9 +56,6 @@
 - Chromium `selectOne` closes a menu another combobox left open over the control, and accepts an unchanged display that shows the full option label.
 - `setText` verifies the value after leaving the field and suggests `selectOne` if the page empties the field.
 - Role and ordinal targets skip an unfocusable element clipped to one pixel, such as a screen-reader-only heading.
-- The TypeScript SDK accepts candidate ordinals in locate and fill evidence so clients can use the retry target.
-- The Python SDK requests lost session IDs in both runtime info methods.
-- MCP advertises `screenshot` as write-capable because `saveAs` can write to disk.
 - Chromium `selectOne` on a framed button listbox commits the named option, not the highlighted one, and no longer reports a choice the control does not show beside hidden option text.
 - Chromium `selectOne` can pick a result from a search field’s open popup and verifies that the choice was committed.
 - Chromium `upload_files` resolves an unlabeled file input's accessibility snapshot target, named after the browser's own button text.
@@ -79,6 +89,11 @@
 - A session's `fingerprint`, `humanize` and `extensionWindows` policy applies before its first page opens, so a session that did not opt in never gets the spoofed persona.
 - Chromium no longer enables the CDP `Runtime` domain on pages, which pages could detect through console argument serialization; execution contexts resolve on demand.
 - Chromium keeps IPC flooding protection and popup blocking on, and `evaluate_javascript` runs as a user gesture so its `window.open` still opens a popup.
+- `intent_enter_code` on split code fields verifies every digit before it reports success.
+- `intent_dismiss_obstruction` verifies that the dialog its control belongs to closed.
+- A vision text tier that is unavailable at startup is checked again after 30 seconds instead of staying off.
+- Provider health reads `degraded` when at least half of a provider's last 16 calls failed.
+- `install.sh` checks the archive's SHA-256, and a failed install or upgrade puts back every binary and bundle it had replaced.
 
 ### Security
 

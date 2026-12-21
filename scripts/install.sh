@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Install bobby (+ mcp-gateway, acp-gateway) from the latest (or $BOBBY_VERSION)
-# release archive on cavi-ai.xyz, verified against its published SHA-256.
+# GitHub Release archive, verified against the SHA-256 GitHub records for it.
 # Usage:
-#   curl -fsSL https://cavi-ai.xyz/downloads/bobby-browser/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/cavi-ai/bobby-browser/main/scripts/install.sh | bash
 # Optional env:
 #   BOBBY_VERSION=0.6.0   # without leading v; default = latest release
 #   INSTALL_DIR=~/.local/bin
 #   BOBBY_SHARE_DIR=~/.local/share/bobby-browser
 #   BOBBY_ARCHIVE=/path/to/release.tar.gz
-#   BOBBY_DOWNLOAD_BASE=https://cavi-ai.xyz/downloads/bobby-browser
+#   BOBBY_RELEASES_URL=https://api.github.com/repos/cavi-ai/bobby-browser/releases
 set -euo pipefail
 
-DOWNLOAD_BASE="${BOBBY_DOWNLOAD_BASE:-https://cavi-ai.xyz/downloads/bobby-browser}"
-DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
+RELEASES_URL="${BOBBY_RELEASES_URL:-https://api.github.com/repos/cavi-ai/bobby-browser/releases}"
+RELEASES_URL="${RELEASES_URL%/}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BOBBY_SHARE_DIR="${BOBBY_SHARE_DIR:-$(dirname "$INSTALL_DIR")/share/bobby-browser}"
 
@@ -47,24 +47,39 @@ esac
 
 if [[ -n "${BOBBY_VERSION:-}" ]]; then
   VERSION="${BOBBY_VERSION#v}"
-  TAG="v${VERSION}"
+  release_path="tags/v${VERSION}"
 else
   if [[ -n "${BOBBY_ARCHIVE:-}" ]]; then
     echo "install.sh: BOBBY_VERSION is required with BOBBY_ARCHIVE" >&2
     exit 1
   fi
+  release_path="latest"
+fi
+
+if [[ -z "${BOBBY_ARCHIVE:-}" ]]; then
   need curl
-  VERSION="$(curl -fsSL "${DOWNLOAD_BASE}/LATEST")"
-  VERSION="${VERSION#v}"
-  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "install.sh: ${DOWNLOAD_BASE}/LATEST is not a version: ${VERSION}" >&2
+  need python3
+  if ! release="$(curl -fsSL "${RELEASES_URL}/${release_path}")"; then
+    echo "install.sh: no release at ${RELEASES_URL}/${release_path}" >&2
     exit 1
   fi
-  TAG="v${VERSION}"
+  asset_info="$(python3 -c '
+import json, sys
+release = json.load(sys.stdin)
+version = release["tag_name"].removeprefix("v")
+name = f"bobby-browser-{version}-{sys.argv[1]}.tar.gz"
+asset = next((a for a in release["assets"] if a["name"] == name), {})
+digest = (asset.get("digest") or "").removeprefix("sha256:")
+print(version, asset.get("browser_download_url", "-"), digest)
+' "${asset_os}-${asset_arch}" <<<"$release")"
+  read -r VERSION URL expected <<<"$asset_info"
+  if [[ "$URL" == "-" ]]; then
+    echo "install.sh: no ${asset_os}-${asset_arch} archive in release ${VERSION}" >&2
+    exit 1
+  fi
 fi
 
 ASSET="bobby-browser-${VERSION}-${asset_os}-${asset_arch}.tar.gz"
-URL="${DOWNLOAD_BASE}/${TAG}/${ASSET}"
 STAGE="bobby-browser-${VERSION}-${asset_os}-${asset_arch}"
 
 tmpdir="$(mktemp -d)"
@@ -116,15 +131,9 @@ if [[ -n "${BOBBY_ARCHIVE:-}" ]]; then
     exit 1
   fi
 else
-  need curl
   archive="${tmpdir}/${ASSET}"
   echo "install.sh: fetching ${URL}"
-  if ! curl -fsSL -o "$archive" "$URL"; then
-    echo "install.sh: no ${asset_os}-${asset_arch} archive for ${VERSION} at ${DOWNLOAD_BASE}/${TAG}/" >&2
-    exit 1
-  fi
-  expected="$(curl -fsSL "${URL}.sha256")"
-  expected="${expected%%[[:space:]]*}"
+  curl -fsSL -o "$archive" "$URL"
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$archive")"
   else
