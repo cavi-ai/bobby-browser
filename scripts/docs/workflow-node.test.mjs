@@ -93,6 +93,8 @@ test("release archives certify clean installs and upgrades on every release plat
   ]);
 
   assert.doesNotMatch(releaseWorkflow, /pull_request:/);
+  assert.doesNotMatch(ciWorkflow, /tags:/);
+  assert.doesNotMatch(releaseWorkflow, /--timeout/);
   assert.match(releaseWorkflow, /push:\s+tags:\s+- "v\*"/);
   assert.match(releaseWorkflow, /^  workflow_dispatch:$/m);
   assert.doesNotMatch(releaseWorkflow, /inputs\.tag/);
