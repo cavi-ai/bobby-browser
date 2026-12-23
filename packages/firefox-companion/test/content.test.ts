@@ -406,6 +406,7 @@ test("observations are bounded", () => {
   const observed = observeDocument(document);
 
   assert.equal(observed.visibleText.length, MAX_VISIBLE_TEXT_LENGTH);
+  assert.equal(observed.visibleTextTruncated, true);
   assert.equal(observed.controls.length, MAX_CONTROL_COUNT);
 });
 

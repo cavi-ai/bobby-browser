@@ -1173,6 +1173,7 @@ fn form_control_target(role: &str, accessible_name: &str) -> FormControlTarget {
         ordinal: None,
         frame_path: Vec::new(),
         shadow_path: Vec::new(),
+        snapshot_ref: None,
     }
 }
 

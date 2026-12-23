@@ -323,7 +323,7 @@ impl AppState {
         self
     }
 
-    fn mcp_server(&self, handle: CapabilityHandle) -> mcp_gateway::Server {
+    pub(crate) fn mcp_server(&self, handle: CapabilityHandle) -> mcp_gateway::Server {
         mcp_gateway::Server::for_interface(
             (self.bind_runtime)(handle.clone()),
             handle,

@@ -282,6 +282,7 @@ pub fn normalize_form_snapshot(
                 ordinal: None,
                 frame_path: form.frame_path,
                 shadow_path: form.shadow_path,
+                snapshot_ref: None,
             }),
             accessible_name: form.accessible_name,
             description: form.description,
@@ -442,6 +443,7 @@ fn normalize_control_target(
                     ordinal: None,
                     frame_path: raw.frame_path.clone(),
                     shadow_path: raw.shadow_path.clone(),
+                    snapshot_ref: None,
                 });
             }
             let key = target_key(role.clone(), name.clone(), raw);
@@ -468,6 +470,7 @@ fn normalize_control_target(
                 ordinal,
                 frame_path: raw.frame_path.clone(),
                 shadow_path: raw.shadow_path.clone(),
+                snapshot_ref: None,
             })
         })
 }
@@ -1373,6 +1376,7 @@ mod tests {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         };
         let control =
             decode_form_control(&serde_json::to_string(&editor).unwrap(), target.clone()).unwrap();
@@ -1792,6 +1796,7 @@ mod tests {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         };
         let mut explicit = base.clone();
         explicit.ordinal = Some(0);
@@ -1863,6 +1868,7 @@ mod slim_tests {
                 ordinal: None,
                 frame_path: Vec::new(),
                 shadow_path: Vec::new(),
+                snapshot_ref: None,
             }),
             control_kind: types::FormControlKind::Text,
             accessible_name: Some("Full name".into()),

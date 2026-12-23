@@ -77,12 +77,12 @@ These fields are opt-ins. The capability is checked at the listed operation befo
 | Operation or option | `chromium` | `firefox` |
 |---|---|---|
 | `captureScreenshot.viewport` | yes | yes |
-| `captureScreenshot.fullPage` | yes | no |
-| `captureScreenshot.clip` | yes | no |
-| `setCookies.httpOnly` | yes | no |
-| `deleteCookies.httpOnly` | yes | no |
-| `setFocusEmulation` | yes | no |
-| `setEmulatedMedia` | yes | no |
+| `captureScreenshot.fullPage` | yes | yes |
+| `captureScreenshot.clip` | yes | yes |
+| `setCookies.httpOnly` | yes | yes |
+| `deleteCookies.httpOnly` | yes | yes |
+| `setFocusEmulation` | yes | yes |
+| `setEmulatedMedia` | yes | yes |
 | `waitFor.networkQuiet` | yes | yes |
 | `evaluateJavaScript` | yes | yes |
 

@@ -353,6 +353,9 @@ pub struct AccessibilityNode {
     pub value_max: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<AccessibilityNode>,
+    /// Stable ref for this snapshot (`e12`). Callers may pass it as `target.snapshotRef`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

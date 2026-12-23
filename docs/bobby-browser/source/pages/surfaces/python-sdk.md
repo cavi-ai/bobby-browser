@@ -48,6 +48,7 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with `max
 | `open_page(input, options=None)` | `POST /v1/pages` |
 | `read_page(session_id, page_id, max_controls=None)` | `GET /v1/sessions/{session}/pages/{page}/forms` |
 | `submit_command(envelope, options=None)` | `POST /v1/commands`. Returns the outcome with its `status` unchanged |
+| `workflow_run(session_id, page_id, workflow, inputs=None)` | `POST /v1/workflows/run` |
 | `create_checkpoint(input, options=None)` | `POST /v1/checkpoints` |
 | `recovery_status(workflow_id)` | `GET /v1/recovery/{id}` |
 | `recover_workflow(workflow_id)` | `POST /v1/recovery/{id}`. `needsReconciliation` is HTTP 409 |

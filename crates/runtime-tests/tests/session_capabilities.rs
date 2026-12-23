@@ -42,7 +42,7 @@ async fn contract(rig: Rig, engine: &str) {
     );
     assert_eq!(
         feature(&report, "captureScreenshot.fullPage")["supported"],
-        engine == "chromium"
+        engine == "chromium" || engine == "firefox"
     );
     assert_eq!(
         feature(&report, "evaluateJavaScript")["reason"],

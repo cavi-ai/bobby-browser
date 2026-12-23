@@ -1814,6 +1814,7 @@ async fn select_by_name(
                     ordinal: None,
                     frame_path: Vec::new(),
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 action: ControlAction::SelectOne {
                     value: value.into(),
@@ -2682,6 +2683,7 @@ async fn control_action_activates_a11y_snapshot_button_targets_outside_a_form() 
             ordinal: ax_target.ordinal,
             frame_path: ax_target.frame_path.clone(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         };
         let result = worker_pool::input_or_default(worker.input())
             .control_action(
@@ -2749,6 +2751,7 @@ async fn control_action_select_one_verifies_an_option_past_the_snapshot_option_c
                     ordinal: None,
                     frame_path: Vec::new(),
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 action: ControlAction::SelectOne {
                     value: "University 1500".into(),
@@ -2813,6 +2816,7 @@ async fn combobox_options_leave_out_screen_reader_announcements() {
                     ordinal: None,
                     frame_path: Vec::new(),
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 action: ControlAction::SelectOne {
                     value: "Miami, Florida".into(),
@@ -2874,6 +2878,7 @@ async fn control_action_on_an_element_that_is_not_a_form_control_names_the_reaso
                         ordinal: None,
                         frame_path: Vec::new(),
                         shadow_path: Vec::new(),
+                        snapshot_ref: None,
                     },
                     action: ControlAction::Activate,
                 },

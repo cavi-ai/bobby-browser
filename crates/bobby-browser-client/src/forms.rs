@@ -44,6 +44,9 @@ pub struct FormControlTarget {
     pub frame_path: Vec<SemanticTargetSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadow_path: Vec<SemanticTargetSegment>,
+    /// Optional snapshot ref from the latest accessibility snapshot (`e12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<String>,
 }
 
 fn attributes_are_empty(attributes: &std::collections::BTreeMap<String, String>) -> bool {
@@ -749,6 +752,7 @@ mod tests {
                 ordinal: None,
             }],
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         }
     }
 

@@ -1251,6 +1251,7 @@ async fn control_action_reports_revealed_conditional_controls() {
                 ordinal: None,
                 frame_path: Vec::new(),
                 shadow_path: Vec::new(),
+                snapshot_ref: None,
             },
             action: types::ControlAction::SelectOne {
                 value: "growth".into(),
@@ -1612,6 +1613,7 @@ async fn a11y_snapshot_descends_into_iframes() {
             accessible_name: "Document preview widget".into(),
             ordinal: None,
         }],
+        snapshot_ref: None,
     };
 
     // Activate the widget-shadow confirm the same way the documents e2e does.

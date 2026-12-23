@@ -107,6 +107,7 @@ async fn a_verified_control_action_receipt_can_teach_a_vision_label() {
                     attributes: Default::default(),
                     frame_path: Vec::new(),
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 state: types::FormControlState::Selection {
                     values: vec!["selection-value-canary".into()],

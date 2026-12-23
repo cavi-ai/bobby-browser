@@ -881,3 +881,35 @@ async fn session_capability_route_returns_unknown_without_starting_a_worker() {
     assert!(!report.features.is_empty());
     assert!(!report.features.iter().any(|f| f.available));
 }
+
+#[tokio::test]
+async fn workflow_run_is_mounted_on_http() {
+    let (app, token) = authenticated_app(
+        [
+            Capability::BrowserMutate,
+            Capability::IntentExecute,
+            Capability::SessionWrite,
+            Capability::PageWrite,
+        ],
+        InterfaceConfig::default(),
+    )
+    .await;
+    let response = app
+        .oneshot(authorized(
+            "POST",
+            "/v1/workflows/run",
+            &token,
+            Body::from(
+                serde_json::json!({
+                    "sessionId": "20000000-0000-0000-0000-000000000021",
+                    "pageId": "30000000-0000-0000-0000-000000000031",
+                    "workflow": "fillForm",
+                    "inputs": {}
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::NOT_FOUND);
+}

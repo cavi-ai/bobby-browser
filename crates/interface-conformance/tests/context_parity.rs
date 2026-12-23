@@ -126,7 +126,7 @@ async fn context_answers_are_identical_over_mcp_and_http() {
         "MCP and HTTP context_ask answers diverged for the same principal"
     );
 
-    // A principal without context:read is denied over HTTP.
+    // A principal without context:read is denied over HTTP and MCP.
     let thin_token = authority
         .issue(
             PrincipalId::from_uuid(uuid::Uuid::new_v4()),
@@ -136,6 +136,23 @@ async fn context_answers_are_identical_over_mcp_and_http() {
         .await
         .unwrap()
         .expose_once();
+    let thin_server = Server::new(Arc::new(AuthenticatedRuntime::new(
+        RuntimeService::default(),
+        authority.verify(&thin_token).await.unwrap(),
+    )));
+    let thin_mcp = mcp_call(
+        &thin_server,
+        2,
+        "context_ask",
+        json!({"sessionId":session_id,"pageId":page_id,"description":"Email address"}),
+    )
+    .await;
+    assert!(
+        thin_mcp.get("error").is_some(),
+        "page:read alone must not call context_ask: {thin_mcp}"
+    );
+
+    // A principal without context:read is denied over HTTP.
     let thin_http = app
         .oneshot(http_request(
             &format!("/v1/context/ask?sessionId={session_id}&pageId={page_id}&description=Email%20address"),

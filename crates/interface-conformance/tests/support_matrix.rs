@@ -134,7 +134,7 @@ fn generated_options_expose_engine_limits() {
         "setEmulatedMedia",
     ] {
         assert!(
-            table.contains(&format!("| `{name}` | yes | no |")),
+            table.contains(&format!("| `{name}` | yes | yes |")),
             "{name}"
         );
     }

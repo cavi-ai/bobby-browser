@@ -124,7 +124,7 @@ fn config(root: &Path, endpoint: &str) -> config::AppConfig {
     }
 }
 
-const CAPABILITIES: [Capability; 7] = [
+const CAPABILITIES: [Capability; 8] = [
     Capability::SessionRead,
     Capability::SessionWrite,
     Capability::PageRead,
@@ -132,6 +132,7 @@ const CAPABILITIES: [Capability; 7] = [
     Capability::BrowserMutate,
     Capability::IntentExecute,
     Capability::VisionAssist,
+    Capability::ContextRead,
 ];
 
 /// Observes the page in a session with `vision_assist`, then asks for `description`.

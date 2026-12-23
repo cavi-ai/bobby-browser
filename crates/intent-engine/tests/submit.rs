@@ -544,6 +544,7 @@ fn email_snapshot(valid: bool) -> types::FormSnapshot {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         }),
         control_kind: types::FormControlKind::Email,
         accessible_name: Some("Email".into()),

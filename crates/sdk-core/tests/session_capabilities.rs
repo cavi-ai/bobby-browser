@@ -178,11 +178,7 @@ async fn session_availability_uses_existing_worker_policy_live_grants_and_connec
         .iter()
         .find(|f| f.name == "captureScreenshot.fullPage")
         .unwrap();
-    assert_eq!(full_page.supported, Some(false));
-    assert_eq!(
-        full_page.reason,
-        Some(SessionFeatureUnavailableReason::UnsupportedByEngine)
-    );
+    assert_eq!(full_page.supported, Some(true));
     assert!(
         report
             .features

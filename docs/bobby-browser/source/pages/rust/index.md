@@ -49,6 +49,7 @@ Get the token with `bobby token`. The client sends the authorization, interface 
 | `open_page` | `POST /v1/pages` |
 | `form_snapshot` | `GET /v1/sessions/{session}/pages/{page}/forms` |
 | `submit` | `POST /v1/commands` |
+| `workflow_run` | `POST /v1/workflows/run` |
 | `context_ask`, `context_neighbors`, `context_site` | `GET /v1/context/*` |
 | `checkpoint` | `POST /v1/checkpoints` |
 | `recovery_status`, `recover` | `/v1/recovery/{workflow}` |

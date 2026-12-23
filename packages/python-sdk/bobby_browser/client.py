@@ -487,6 +487,23 @@ class BrowserRuntimeClient:
 
     # ---- context --------------------------------------------------------
 
+    def workflow_run(
+        self,
+        session_id: str,
+        page_id: str,
+        workflow: str,
+        inputs: Optional[Mapping[str, Any]] = None,
+        options: Optional[RequestOptions] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/workflows/run`` -- run a named workflow."""
+        body: Dict[str, Any] = {
+            "sessionId": session_id,
+            "pageId": page_id,
+            "workflow": workflow,
+            "inputs": dict(inputs or {}),
+        }
+        return self._json("POST", "/v1/workflows/run", body, options, expected_status=200)
+
     def context_ask(
         self,
         session_id: str,

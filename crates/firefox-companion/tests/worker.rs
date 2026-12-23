@@ -791,6 +791,7 @@ fn observation() -> ExtensionObservation {
         }],
         html: Some("<main>Observed text</main>".into()),
         controls_truncated: false,
+        visible_text_truncated: false,
         redacted_fields: Vec::new(),
     }
 }
@@ -808,19 +809,24 @@ async fn worker(bidi: Arc<FakeBidi>, observer: Arc<FakeObserver>) -> FirefoxComp
 }
 
 #[tokio::test]
-async fn unsupported_firefox_configuration_names_the_operation_before_browser_calls() {
-    let bidi = FakeBidi::new(Vec::new());
+async fn firefox_focus_and_media_emulation_evaluate_on_the_page() {
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({"result": {"type": "boolean", "value": true}})),
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({"result": {"type": "string", "value": "screen"}})),
+    ]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
-    let before = bidi.calls.lock().await.len();
     let page = PageId::new();
-    let focus = worker_pool::PageConfigurationEngine::set_focus_emulation(
+    worker.open_page(page.clone()).await.unwrap();
+    worker_pool::PageConfigurationEngine::set_focus_emulation(
         &worker,
         &page,
         &types::SetFocusEmulationCommand { enabled: true },
     )
     .await
-    .unwrap_err();
-    let media = worker_pool::PageConfigurationEngine::set_emulated_media(
+    .unwrap();
+    worker_pool::PageConfigurationEngine::set_emulated_media(
         &worker,
         &page,
         &types::SetEmulatedMediaCommand {
@@ -829,16 +835,9 @@ async fn unsupported_firefox_configuration_names_the_operation_before_browser_ca
         },
     )
     .await
-    .unwrap_err();
-    for (error, operation) in [(focus, "setFocusEmulation"), (media, "setEmulatedMedia")] {
-        assert_eq!(error.code, ErrorCode::BrowserCommandFailed);
-        assert!(!error.retryable);
-        assert!(
-            error.message.contains(operation) && error.message.contains("Chromium"),
-            "{error:?}"
-        );
-    }
-    assert_eq!(bidi.calls.lock().await.len(), before);
+    .unwrap();
+    let calls = bidi.calls().await;
+    assert!(calls.iter().any(|call| call.method == "script.evaluate"));
 }
 
 #[tokio::test]
@@ -850,7 +849,12 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
         &worker,
         &PageId::new(),
         &types::CaptureScreenshotCommand {
-            mode: types::ScreenshotMode::FullPage,
+            mode: types::ScreenshotMode::Element {
+                target: Box::new(types::TargetSpec {
+                    css: Some("#go".into()),
+                    ..Default::default()
+                }),
+            },
             max_edge: None,
         },
     )
@@ -867,17 +871,21 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
 }
 
 #[tokio::test]
-async fn firefox_http_only_cookie_deletion_refuses_before_any_cookie_write() {
+async fn firefox_http_only_cookie_deletion_uses_storage_delete() {
     let cookies = json!({"cookies":[
         {"name":"normal","domain":"example.test","path":"/","value":{"type":"string","value":"public"}},
         {"name":"session","domain":"example.test","path":"/","httpOnly":true,"value":{"type":"string","value":"private"}}
     ]});
-    let bidi = FakeBidi::new(vec![Ok(json!({"context":"cookies"})), Ok(cookies)]);
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context":"cookies"})),
+        Ok(cookies.clone()),
+        Ok(json!({})),
+        Ok(json!({"cookies":[]})),
+    ]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let page = PageId::new();
     worker.open_page(page.clone()).await.unwrap();
-    let before = bidi.calls.lock().await.len();
-    let error = worker_pool::WebStateEngine::delete_cookies(
+    worker_pool::WebStateEngine::delete_cookies(
         &worker,
         &page,
         &types::DeleteCookiesCommand {
@@ -886,18 +894,11 @@ async fn firefox_http_only_cookie_deletion_refuses_before_any_cookie_write() {
         },
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert!(error.message.contains("HttpOnly") && error.message.contains("Chromium"));
-    assert!(!error.retryable);
-    let calls = bidi.calls.lock().await;
-    assert_eq!(
-        calls[before..]
-            .iter()
-            .map(|call| call.method.as_str())
-            .collect::<Vec<_>>(),
-        ["storage.getCookies"]
-    );
+    .unwrap();
+    let calls = bidi.calls().await;
+    assert!(calls
+        .iter()
+        .any(|call| call.method == "storage.deleteCookies"));
 }
 
 #[tokio::test]
@@ -3348,6 +3349,7 @@ async fn framed_select_control_action_is_denied_before_dispatch() {
                         ordinal: None,
                     }],
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 action: ControlAction::SelectOne {
                     value: "United States".into(),
@@ -4436,6 +4438,48 @@ async fn semantic_inspect_text_contains_matches_visible_page_text() {
     assert!(evidence.iter().any(|item| matches!(
         item,
         Evidence::Inspection { text, .. } if text.contains("Saved Ada Lovelace")
+    )));
+}
+
+#[tokio::test]
+async fn whole_page_inspect_lists_filled_fields_and_reports_truncation() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let mut observed = observation();
+    observed.visible_text = "Hello".into();
+    observed.visible_text_truncated = true;
+    observed.controls = vec![ExtensionControl {
+        css_path: "#email".into(),
+        test_id: None,
+        role: Some("textbox".into()),
+        name: Some("Email".into()),
+        label: Some("Email".into()),
+        value: Some("ada@example.test".into()),
+        attributes: BTreeMap::from([("type".into(), "email".into())]),
+        disabled: false,
+    }];
+    let worker = worker(bidi, FakeObserver::new(observed)).await;
+    let page = PageId::new();
+    worker_pool::tabs_or_default(worker.tabs())
+        .open_page(page.clone())
+        .await
+        .unwrap();
+
+    let evidence = worker_pool::observation_or_default(worker.observation())
+        .inspect(
+            &page,
+            &InspectCommand {
+                selector: None,
+                target: None,
+                include_html: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(evidence.iter().any(|item| matches!(
+        item,
+        Evidence::Inspection { text, truncated, .. }
+            if *truncated && text.contains("Form field values:") && text.contains("Email: \"ada@example.test\"")
     )));
 }
 

@@ -172,8 +172,8 @@ tools! {
     command_execute { order: 9, title: "Execute command envelope", description: "Execute one bounded browser command envelope naming its own capability and evidence. Requires browser:mutate, plus whatever the wrapped command needs. Produces the same evidence as the named command it wraps. On failure with deadlineOutOfRange, set the envelope's deadline within the allowed window and resubmit.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: command_execute_schema, args: CommandExecuteArgs,
         phases: ACT, group: Primitives, hints: (false, false, false, true) }
-    context_ask { order: 4, title: "Ask where a control is", description: "Memory-only control lookup. Requires page:read. Use workflow_observe with goal for live fallback.",
-        capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: context_ask_schema, args: ContextAskArgs,
+    context_ask { order: 4, title: "Ask where a control is", description: "Memory-only control lookup. Requires page:read and context:read. Use workflow_observe with goal for live fallback.",
+        capabilities: &[types::Capability::PageRead, types::Capability::ContextRead], operation: Some(types::InterfaceOperation::ReadPage), schema: context_ask_schema, args: ContextAskArgs,
         phases: ACT | INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Recall a control's form, siblings and per-intent success counts. Unknown sites or controls return nothing. Requires context:read.",
         capabilities: &[types::Capability::ContextRead], operation: Some(types::InterfaceOperation::ReadContext), schema: context_ask_schema, args: ContextNeighborsArgs,

@@ -55,7 +55,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `click_and_wait_for_download` | `browser:mutate`, `file:download` | Click and wait for the download; returns digest-verified artifact evidence |
 | `click_and_wait_for_popup` | `browser:mutate` | Click and register the `window.open` popup in `page_list` |
 | `command_execute` | `browser:mutate` | Submit one command envelope for anything the other tools do not cover |
-| `context_ask` | `page:read` | Locate a described control from retained context |
+| `context_ask` | `page:read`, `context:read` | Locate a described control from retained context |
 | `context_neighbors` | `context:read` | Remembered form structure around a described control |
 | `control_action` | `browser:mutate` | Native action on a form control target |
 | `cookie_delete` | `browser:mutate` | Delete cookies by URL and name |

@@ -354,6 +354,7 @@ mod tests {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         });
         let kept = control("postal-code", "Postal code", true);
         let before = fields(&snapshot(vec![kept.clone()]));

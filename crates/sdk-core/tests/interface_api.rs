@@ -316,6 +316,123 @@ impl worker_pool::InputEngine for BlockingNavigateWorker {
     }
 }
 
+struct BlockingClickWorker {
+    id: WorkerId,
+    profile: PathBuf,
+    started: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+    in_click: Arc<AtomicUsize>,
+    max_in_click: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BrowserWorker for BlockingClickWorker {
+    fn worker_id(&self) -> WorkerId {
+        self.id.clone()
+    }
+
+    fn profile_dir(&self) -> &Path {
+        &self.profile
+    }
+
+    async fn close(&self) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    fn tabs(&self) -> Option<&dyn worker_pool::TabsEngine> {
+        Some(self)
+    }
+
+    fn navigation(&self) -> Option<&dyn worker_pool::NavigationEngine> {
+        Some(self)
+    }
+
+    fn observation(&self) -> Option<&dyn worker_pool::ObservationEngine> {
+        Some(self)
+    }
+
+    fn input(&self) -> Option<&dyn worker_pool::InputEngine> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl worker_pool::TabsEngine for BlockingClickWorker {
+    async fn open_page(&self, _: PageId) -> Result<(), CommandError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl worker_pool::NavigationEngine for BlockingClickWorker {
+    async fn navigate(
+        &self,
+        _: &PageId,
+        _: &NavigateCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl worker_pool::ObservationEngine for BlockingClickWorker {
+    async fn inspect(&self, _: &PageId, _: &InspectCommand) -> Result<Vec<Evidence>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    async fn collect_candidates(
+        &self,
+        _: &PageId,
+        _: &TargetSpec,
+    ) -> Result<Vec<dom_engine::Candidate>, CommandError> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl worker_pool::InputEngine for BlockingClickWorker {
+    async fn click(&self, _: &PageId, _: &ClickCommand) -> Result<Vec<Evidence>, CommandError> {
+        let now = self.in_click.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_click.fetch_max(now, Ordering::SeqCst);
+        self.started.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        self.in_click.fetch_sub(1, Ordering::SeqCst);
+        Ok(vec![Evidence::Element {
+            selector: "#go".into(),
+            text: None,
+        }])
+    }
+
+    async fn type_text(
+        &self,
+        _: &PageId,
+        _: &TypeTextCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        Ok(Vec::new())
+    }
+}
+
+struct BlockingClickFactory {
+    started: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+    in_click: Arc<AtomicUsize>,
+    max_in_click: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl WorkerFactory for BlockingClickFactory {
+    async fn launch(&self, session_id: &SessionId) -> Result<Arc<dyn BrowserWorker>, CommandError> {
+        Ok(Arc::new(BlockingClickWorker {
+            id: WorkerId::new(),
+            profile: PathBuf::from(format!("/profiles/{}", session_id.0)),
+            started: Arc::clone(&self.started),
+            release: Arc::clone(&self.release),
+            in_click: Arc::clone(&self.in_click),
+            max_in_click: Arc::clone(&self.max_in_click),
+        }))
+    }
+}
+
 struct BlockingNavigateFactory {
     started: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Notify>,
@@ -2789,4 +2906,96 @@ async fn session_page_ids_sync_on_open_list_popup_close_and_add_page_is_idempote
         .unwrap()
         .page_ids
         .contains(&popup_id));
+}
+
+#[tokio::test]
+async fn same_page_clicks_run_one_at_a_time_and_honor_queued_deadlines() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = Arc::new(
+        workflow_journal::JsonlJournal::open(root.path().join("journal.jsonl"))
+            .await
+            .unwrap(),
+    );
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let max_in_click = Arc::new(AtomicUsize::new(0));
+    let workers = Arc::new(WorkerPool::new(
+        1,
+        Arc::new(BlockingClickFactory {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            in_click: Arc::new(AtomicUsize::new(0)),
+            max_in_click: Arc::clone(&max_in_click),
+        }),
+    ));
+    let service = RuntimeService::new(
+        SessionManager::new(Arc::clone(&workers)),
+        PageRuntime::new(journal, workers),
+    );
+    let session = service
+        .create_session(CreateSessionRequest {
+            profile: "same-page-lock".into(),
+            proxy: None,
+            execution_policy: ExecutionPolicy::default(),
+            zigzagzig: false,
+        })
+        .await
+        .unwrap();
+    let page = service
+        .open_page(OpenPageRequest {
+            session_id: session.id.clone(),
+        })
+        .await
+        .unwrap();
+    let click = |deadline| CommandEnvelope {
+        session_id: session.id.clone(),
+        page_id: Some(page.id.clone()),
+        deadline,
+        command: RuntimeCommand::Primitive(types::PrimitiveCommand::Click(ClickCommand {
+            selector: "#go".into(),
+            target: None,
+            boundary: false,
+            expected_url: None,
+            modifiers: Vec::new(),
+        })),
+        ..submit_request()
+    };
+
+    let first_service = service.clone();
+    let first = tokio::spawn({
+        let envelope = click(types::WireTimestamp::now() + Duration::from_secs(30));
+        async move { first_service.submit(envelope).await }
+    });
+    started.acquire().await.unwrap().forget();
+
+    let second_service = service.clone();
+    let second = tokio::spawn({
+        let envelope = click(types::WireTimestamp::now() + Duration::from_secs(30));
+        async move { second_service.submit(envelope).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(max_in_click.load(Ordering::SeqCst), 1);
+
+    let expired = service
+        .submit(click(
+            types::WireTimestamp::now() + Duration::from_millis(20),
+        ))
+        .await;
+    assert!(matches!(
+        expired,
+        CommandOutcome::Failed { error, .. } if error.code == types::ErrorCode::DeadlineExceeded
+    ));
+
+    release.add_permits(1);
+    started.acquire().await.unwrap().forget();
+    release.add_permits(1);
+    assert!(matches!(
+        first.await.unwrap(),
+        CommandOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        second.await.unwrap(),
+        CommandOutcome::Completed { .. }
+    ));
+    assert_eq!(max_in_click.load(Ordering::SeqCst), 1);
 }

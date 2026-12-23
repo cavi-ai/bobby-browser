@@ -197,6 +197,11 @@ export class BrowserRuntimeClient {
    * `POST /v1/commands` — submit a {@link CommandEnvelope} (primitive or intent).
    * Validates that the HTTP status matches the outcome `status` mapping.
    */
+  async workflowRun(input: { sessionId: string; pageId: string; workflow: string; inputs?: Record<string, unknown>; workflowId?: string; runId?: string; from?: string }, options?: RequestOptions): Promise<Record<string, unknown>> {
+    if (!isUuid(input.sessionId) || !isUuid(input.pageId)) throw this.#protocol("session and page ids must be UUIDs");
+    return this.#json("POST", "/v1/workflows/run", input, options, (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null);
+  }
+
   async submit(input: CommandEnvelope, options?: RequestOptions): Promise<CommandOutcome> {
     return this.#consumeJson("POST", "/v1/commands", input, options, (response, payload) => {
       if (!isCommandOutcome(payload)) throw this.#responseError(response.status, payload);

@@ -384,7 +384,7 @@ function isTextMatch(value: unknown): value is TextMatch {
 }
 
 function isTargetSpec(value: unknown, depth = 0): value is TargetSpec {
-  if (!hasExactKeys(value, ["css", "testId", "role", "accessibleName", "label", "text", "attributes", "framePath", "shadowPath", "ordinal", "allowBestMatch"]) || depth >= 64) return false;
+  if (!hasExactKeys(value, ["css", "testId", "role", "accessibleName", "label", "text", "attributes", "framePath", "shadowPath", "ordinal", "allowBestMatch"], ["snapshotRef"]) || depth >= 64) return false;
   return isNullableString(value.css)
     && isNullableString(value.testId)
     && isNullableString(value.role)
@@ -395,7 +395,8 @@ function isTargetSpec(value: unknown, depth = 0): value is TargetSpec {
     && Array.isArray(value.framePath) && value.framePath.every((item) => isTargetSpec(item, depth + 1))
     && Array.isArray(value.shadowPath) && value.shadowPath.every((item) => isTargetSpec(item, depth + 1))
     && (value.ordinal === null || isSafeUnsigned(value.ordinal))
-    && typeof value.allowBestMatch === "boolean";
+    && typeof value.allowBestMatch === "boolean"
+    && (value.snapshotRef === undefined || value.snapshotRef === null || isString(value.snapshotRef));
 }
 
 function isTargetFingerprint(value: unknown): value is TargetFingerprint {

@@ -59,6 +59,12 @@ impl EngineFeatureSupport {
             BrowserEngine::Chromium => EngineFeature::ALL,
             BrowserEngine::Firefox => &[
                 EngineFeature::ViewportScreenshot,
+                EngineFeature::FullPageScreenshot,
+                EngineFeature::ClippedScreenshot,
+                EngineFeature::HttpOnlyCookieWrite,
+                EngineFeature::HttpOnlyCookieDelete,
+                EngineFeature::FocusEmulation,
+                EngineFeature::EmulatedMedia,
                 EngineFeature::NetworkQuiet,
                 EngineFeature::JavaScriptEvaluation,
             ],
