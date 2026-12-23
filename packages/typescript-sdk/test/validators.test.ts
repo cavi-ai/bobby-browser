@@ -106,7 +106,7 @@ function evidenceFixtures(): Evidence[] {
     { kind: "configuration", name: "focusEmulation", value: "true" },
     { kind: "browserExecution", engine: "firefox", browserVersion: "128.0", profileId: ID, interactionPath: "engineNative" },
     { kind: "javaScriptResult", value: { answer: 42 }, truncated: false },
-    { kind: "accessibilitySnapshot", pageId: ID, nodes: [{ role: "link", target: { role: "link", accessibleName: "Docs", framePath: [{ role: "iframe", accessibleName: "Content", ordinal: null }] }, url: "https://example.test/docs" }], truncated: false, pageDerived: true },
+    { kind: "accessibilitySnapshot", pageId: ID, nodes: [{ role: "link", snapshotRef: "e12", target: { role: "link", accessibleName: "Docs", framePath: [{ role: "iframe", accessibleName: "Content", ordinal: null }] }, url: "https://example.test/docs" }], truncated: false, pageDerived: true },
     { kind: "formSnapshot", snapshot: { schemaVersion: 1, pageId: ID, forms: [], unownedControls: [], truncated: false } },
     { kind: "formValidation", issues: [{ controlId: "email", controlKind: "email", accessibleName: "Email", target: null, validity: { willValidate: true, valid: false, flags: ["valueMissing"], message: "Required", describedBy: [] } }] },
     { kind: "codeEntry", fields: [{ role: "textbox", accessibleName: "Verification code" }], codeLength: 6, destinationHint: "We sent a code to a***@example.test" },

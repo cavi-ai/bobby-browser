@@ -76,33 +76,29 @@ async fn cookie_contract(rig: Rig, firefox: bool) {
                 .unwrap()
                 .iter()
                 .any(|cookie| cookie["name"] == "session" && cookie["httpOnly"] == true)));
+    let write = live
+        .call(
+            "cookie_set",
+            json!({"cookies":[
+                {"name":"written","value":"example","url":url,"httpOnly":true}
+            ]}),
+        )
+        .await;
+    assert_eq!(write["status"], "completed", "{write}");
+    let after_write = live.call("cookie_get", json!({"urls":[url]})).await;
+    assert_eq!(
+        cookie_names(&after_write),
+        BTreeSet::from(["normal".into(), "session".into(), "written".into()])
+    );
     let deletion = live
         .call(
             "cookie_delete",
-            json!({"urls":[url], "names":["normal","session"]}),
+            json!({"urls":[url], "names":["session","written"]}),
         )
         .await;
-    if firefox {
-        assert_eq!(deletion["status"], "failed", "{deletion}");
-        assert_eq!(deletion["error"]["code"], "invalidRequest");
-        assert_eq!(deletion["error"]["retryable"], false);
-        let after = live.call("cookie_get", json!({"urls":[url]})).await;
-        assert_eq!(
-            cookie_names(&after),
-            cookie_names(&before),
-            "refusal must preserve every selected cookie"
-        );
-        let ordinary = live
-            .call("cookie_delete", json!({"urls":[url],"names":["normal"]}))
-            .await;
-        assert_eq!(ordinary["status"], "completed", "{ordinary}");
-        let after = live.call("cookie_get", json!({"urls":[url]})).await;
-        assert_eq!(cookie_names(&after), BTreeSet::from(["session".into()]));
-    } else {
-        assert_eq!(deletion["status"], "completed", "{deletion}");
-        let after = live.call("cookie_get", json!({"urls":[url]})).await;
-        assert!(cookie_names(&after).is_empty());
-    }
+    assert_eq!(deletion["status"], "completed", "{deletion}");
+    let after = live.call("cookie_get", json!({"urls":[url]})).await;
+    assert_eq!(cookie_names(&after), BTreeSet::from(["normal".into()]));
     live.close().await;
     server.abort();
 }
@@ -115,6 +111,6 @@ async fn chromium_cookie_support_matches_native_behavior() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Firefox and companion test host"]
-async fn firefox_cookie_support_refuses_before_partial_mutation() {
+async fn firefox_cookie_support_matches_native_behavior() {
     cookie_contract(Rig::firefox().await, true).await;
 }

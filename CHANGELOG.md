@@ -14,7 +14,7 @@
 ### Fixed
 
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.
-- Firefox supports full-page and clip screenshots, httpOnly cookie writes and deletes, focus emulation, and media emulation.
+- Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
 
 ## 0.29.1 - 2026-12-21
 

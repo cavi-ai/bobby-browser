@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use types::{
-    AccessibilityNode, AccessibilityTarget, CaptureScreenshotCommand,
+    AccessibilityNode, AccessibilitySnapshotCommand, AccessibilityTarget, CaptureScreenshotCommand,
     ClickAndWaitForDownloadCommand, ClickAndWaitForPopupCommand, ClickCommand, CommandError,
     ControlActionCommand, ErrorCode, ErrorLayer, Evidence, InspectCommand, IntentCommand,
     IntentHints, PrimitiveCommand, RuntimeCommand, ScreenshotMode, TargetSpec, TypeTextCommand,
@@ -11,17 +11,24 @@ use types::{
 
 #[derive(Clone, Default)]
 pub(crate) struct SnapshotRefs {
-    inner: Arc<Mutex<HashMap<types::PageId, HashMap<String, TargetSpec>>>>,
+    inner: Arc<Mutex<SnapshotRefState>>,
+}
+
+#[derive(Default)]
+struct SnapshotRefState {
+    next: u64,
+    pages: HashMap<types::PageId, HashMap<String, AccessibilityTarget>>,
 }
 
 impl SnapshotRefs {
     pub(crate) fn remember(&self, page_id: &types::PageId, nodes: &mut [AccessibilityNode]) {
-        let mut next = HashMap::new();
-        assign_refs(nodes, &mut 1, &mut next);
-        self.inner
+        let mut state = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(page_id.clone(), next);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut refs = HashMap::new();
+        assign_refs(nodes, &mut state.next, &mut refs);
+        state.pages.insert(page_id.clone(), refs);
     }
 
     pub(crate) fn resolve_command(
@@ -45,6 +52,10 @@ impl SnapshotRefs {
     ) -> Result<(), CommandError> {
         match command {
             PrimitiveCommand::Inspect(InspectCommand { target, .. })
+            | PrimitiveCommand::AccessibilitySnapshot(AccessibilitySnapshotCommand {
+                target,
+                ..
+            })
             | PrimitiveCommand::Click(ClickCommand { target, .. })
             | PrimitiveCommand::TypeText(TypeTextCommand { target, .. })
             | PrimitiveCommand::UploadFiles(UploadFilesCommand { target, .. })
@@ -168,16 +179,10 @@ impl SnapshotRefs {
             return Ok(());
         };
         let resolved = self.lookup(page_id, &reference)?;
-        hints.role = resolved.role.or(hints.role.take());
-        hints.accessible_name = resolved.accessible_name.or(hints.accessible_name.take());
-        hints.ordinal = resolved.ordinal.or(hints.ordinal);
-        if hints.frame_path.is_empty() {
-            hints.frame_path = resolved
-                .frame_path
-                .into_iter()
-                .map(|target| *target)
-                .collect();
-        }
+        hints.role = Some(resolved.role);
+        hints.accessible_name = Some(resolved.accessible_name);
+        hints.ordinal = resolved.ordinal;
+        hints.frame_path = resolved.frame_path.into_iter().map(frame_target).collect();
         hints.snapshot_ref = None;
         Ok(())
     }
@@ -191,13 +196,10 @@ impl SnapshotRefs {
             return Ok(());
         };
         let resolved = self.lookup(page_id, &reference)?;
-        if let Some(role) = resolved.role {
-            target.role = role;
-        }
-        if let Some(name) = resolved.accessible_name {
-            target.accessible_name = name;
-        }
-        target.ordinal = resolved.ordinal.or(target.ordinal);
+        target.role = resolved.role;
+        target.accessible_name = resolved.accessible_name;
+        target.ordinal = resolved.ordinal;
+        target.frame_path = resolved.frame_path;
         target.snapshot_ref = None;
         Ok(())
     }
@@ -209,7 +211,17 @@ impl SnapshotRefs {
     ) -> Result<(), CommandError> {
         if let Some(reference) = target.snapshot_ref.clone() {
             let resolved = self.lookup(page_id, &reference)?;
-            *target = resolved;
+            *target = TargetSpec {
+                role: Some(resolved.role),
+                accessible_name: Some(resolved.accessible_name),
+                ordinal: resolved.ordinal,
+                frame_path: resolved
+                    .frame_path
+                    .into_iter()
+                    .map(|segment| Box::new(frame_target(segment)))
+                    .collect(),
+                ..TargetSpec::default()
+            };
         }
         for nested in target
             .frame_path
@@ -221,10 +233,15 @@ impl SnapshotRefs {
         Ok(())
     }
 
-    fn lookup(&self, page_id: &types::PageId, reference: &str) -> Result<TargetSpec, CommandError> {
+    fn lookup(
+        &self,
+        page_id: &types::PageId,
+        reference: &str,
+    ) -> Result<AccessibilityTarget, CommandError> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pages
             .get(page_id)
             .and_then(|refs| refs.get(reference).cloned())
             .ok_or_else(|| CommandError {
@@ -238,37 +255,25 @@ impl SnapshotRefs {
 
 fn assign_refs(
     nodes: &mut [AccessibilityNode],
-    next: &mut usize,
-    out: &mut HashMap<String, TargetSpec>,
+    next: &mut u64,
+    out: &mut HashMap<String, AccessibilityTarget>,
 ) {
     for node in nodes {
         if let Some(target) = node.target.as_ref() {
-            let reference = format!("e{next}");
             *next += 1;
+            let reference = format!("e{next}");
             node.snapshot_ref = Some(reference.clone());
-            out.insert(reference, target_from_accessibility(target));
+            out.insert(reference, target.clone());
         }
         assign_refs(&mut node.children, next, out);
     }
 }
 
-fn target_from_accessibility(target: &AccessibilityTarget) -> TargetSpec {
+fn frame_target(segment: types::SemanticTargetSegment) -> TargetSpec {
     TargetSpec {
-        role: Some(target.role.clone()),
-        accessible_name: Some(target.accessible_name.clone()),
-        ordinal: target.ordinal,
-        frame_path: target
-            .frame_path
-            .iter()
-            .map(|segment| {
-                Box::new(TargetSpec {
-                    role: Some(segment.role.clone()),
-                    accessible_name: Some(segment.accessible_name.clone()),
-                    ordinal: segment.ordinal,
-                    ..TargetSpec::default()
-                })
-            })
-            .collect(),
+        role: Some(segment.role),
+        accessible_name: Some(segment.accessible_name),
+        ordinal: segment.ordinal,
         ..TargetSpec::default()
     }
 }
@@ -278,5 +283,48 @@ pub(crate) fn remember_snapshot(refs: &SnapshotRefs, evidence: &mut [Evidence]) 
         if let Evidence::AccessibilitySnapshot { page_id, nodes, .. } = item {
             refs.remember(page_id, nodes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_snapshot_reference_resolves_to_its_control_and_frame() {
+        let refs = SnapshotRefs::default();
+        let page = types::PageId::new();
+        let frames = vec![types::SemanticTargetSegment {
+            role: "iframe".into(),
+            accessible_name: "Checkout".into(),
+            ordinal: Some(1),
+        }];
+        let mut nodes = [AccessibilityNode {
+            target: Some(AccessibilityTarget {
+                role: "button".into(),
+                accessible_name: "Cancel".into(),
+                ordinal: Some(0),
+                frame_path: frames.clone(),
+            }),
+            ..Default::default()
+        }];
+        refs.remember(&page, &mut nodes);
+        let previous = nodes[0].snapshot_ref.clone().unwrap();
+        nodes[0].target.as_mut().unwrap().accessible_name = "Confirm".into();
+        refs.remember(&page, &mut nodes);
+        assert!(refs.lookup(&page, &previous).is_err());
+
+        let mut target = types::FormControlTarget {
+            role: "button".into(),
+            accessible_name: String::new(),
+            snapshot_ref: nodes[0].snapshot_ref.clone(),
+            attributes: Default::default(),
+            ordinal: None,
+            frame_path: Vec::new(),
+            shadow_path: Vec::new(),
+        };
+        refs.resolve_form_target(&page, &mut target).unwrap();
+        assert_eq!(target.accessible_name, "Confirm");
+        assert_eq!(target.frame_path, frames);
     }
 }

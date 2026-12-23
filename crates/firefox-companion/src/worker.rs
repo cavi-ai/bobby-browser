@@ -6494,49 +6494,6 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
 
 #[async_trait]
 impl worker_pool::PageConfigurationEngine for FirefoxCompanionWorker {
-    async fn set_focus_emulation(
-        &self,
-        page_id: &PageId,
-        command: &types::SetFocusEmulationCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let context = self.context(page_id).await?;
-        let enabled = command.enabled;
-        self.evaluate_page_script(
-            &context,
-            &format!(
-                "(()=>{{const on={enabled};document.hasFocus=()=>on;Object.defineProperty(document,'hidden',{{configurable:true,get:()=>!on}});Object.defineProperty(document,'visibilityState',{{configurable:true,get:()=>on?'visible':'hidden'}});document.dispatchEvent(new Event(on?'focus':'blur'));return on;}})()"
-            ),
-        )
-        .await?;
-        Ok(vec![Evidence::Configuration {
-            name: "focusEmulation".into(),
-            value: enabled.to_string(),
-        }])
-    }
-
-    async fn set_emulated_media(
-        &self,
-        page_id: &PageId,
-        command: &types::SetEmulatedMediaCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        let context = self.context(page_id).await?;
-        let media = serde_json::to_string(&command.media).unwrap_or_else(|_| "\"\"".into());
-        let features = serde_json::to_string(&command.features).unwrap_or_else(|_| "{}".into());
-        self.evaluate_page_script(
-            &context,
-            &format!(
-                "(()=>{{const media={media};const features={features};const original=window.matchMedia.bind(window);window.matchMedia=(query)=>{{const hit=Object.entries(features).some(([name,value])=>query.includes(name)&&query.includes(String(value)));const base=original(query);if(!media&&!hit)return base;return {{matches:hit||query.includes(media)||base.matches,media:query,onchange:null,addListener(){{}},removeListener(){{}},addEventListener(){{}},removeEventListener(){{}},dispatchEvent(){{return false;}}}};}};return media;}})()"
-            ),
-        )
-        .await?;
-        Ok(vec![Evidence::Configuration {
-            name: "emulatedMedia".into(),
-            value: serde_json::to_string(command).map_err(|error| {
-                driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
-            })?,
-        }])
-    }
-
     async fn emulate(
         &self,
         page_id: &PageId,
@@ -8220,36 +8177,6 @@ impl FirefoxCompanionWorker {
                 "actions": bidi_actions,
             }]
         })
-    }
-
-    /// Bounded, server-generated statement execution for operations Firefox
-    /// BiDi does not cover on this build (cookie mutation). Statements must be
-    /// built from validated parameters only, never from caller strings.
-    async fn evaluate_page_script(
-        &self,
-        context: &str,
-        expression: &str,
-    ) -> Result<(), CommandError> {
-        let response = self
-            .transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": expression,
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await?;
-        if let Some(exception) = response.get("exceptionDetails") {
-            return Err(driver_error(
-                ErrorCode::BrowserCommandFailed,
-                format!("Firefox cookie statement failed: {exception}"),
-                false,
-            ));
-        }
-        Ok(())
     }
 
     /// Whether a frame from another origin holds focus or covers a page

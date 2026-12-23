@@ -281,17 +281,9 @@ async fn workflow_run(
         .await
         .map_err(ProtocolError::from)?;
     let input: WorkflowRunBody = parse_json(body, &request.context.correlation_id)?;
-    let server = state.mcp_server(request.handle.clone());
-    server
-        .handle_message(serde_json::json!({
-            "jsonrpc":"2.0","id":1,"method":"initialize",
-            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"http","version":"1"}}
-        }))
-        .await;
-    server
-        .handle_message(
-            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
-        )
+    let server = state
+        .mcp_servers
+        .get_or_create(&state, request.handle)
         .await;
     let mut arguments = serde_json::json!({
         "sessionId": input.session_id,
@@ -308,29 +300,11 @@ async fn workflow_run(
     if let Some(from) = input.from {
         arguments["from"] = serde_json::json!(from);
     }
-    let response = server
-        .handle_message(serde_json::json!({
-            "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"workflow_run","arguments": arguments}
-        }))
+    server
+        .run_http_workflow(request.context, arguments)
         .await
-        .ok_or_else(|| ProtocolError::invalid(InterfaceErrorCode::Internal))?;
-    if let Some(error) = response.get("error") {
-        return Err(ProtocolError::from(interface_error(
-            InterfaceErrorCode::InvalidRequest,
-            error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("workflow_run failed"),
-            request.context.correlation_id,
-            None,
-        )));
-    }
-    let result = response
-        .pointer("/result/structuredContent")
-        .cloned()
-        .unwrap_or(response["result"].clone());
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ProtocolError::from)
 }
 
 async fn submit_command(

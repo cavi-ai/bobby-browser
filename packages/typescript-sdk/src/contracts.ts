@@ -218,6 +218,7 @@ export interface AccessibilityNode {
   inputType?: string;
   name?: string;
   target?: AccessibilityTarget;
+  snapshotRef?: string;
   value?: string;
   description?: string;
   required?: boolean;

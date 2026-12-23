@@ -213,6 +213,53 @@ async fn workflow_run_counts_once_with_an_internal_tool_call() {
     assert_eq!(calls["mutation"], 0, "{info}");
 }
 
+#[tokio::test]
+async fn http_workflow_runs_can_resume_from_their_saved_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("contact.json"),
+        r#"{"name":"contact","inputs":{"visit":{"type":"boolean"}},"steps":[
+            {"id":"first","tool":"navigate","when":{"$input":"visit"},"args":{"url":"https://example.test/"}},
+            {"id":"second","tool":"navigate","when":{"$input":"visit"},"args":{"url":"https://example.test/"}}
+        ]}"#,
+    ).unwrap();
+    let server = server(dir.path()).await;
+    let context = types::RequestContext::new_for_test(
+        PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000031")),
+        [
+            Capability::BrowserMutate,
+            Capability::IntentExecute,
+            Capability::SessionRead,
+        ],
+        types::WireTimestamp::now() + Duration::from_mins(1),
+    );
+    let mut arguments = json!({
+        "sessionId": SESSION, "pageId": PAGE, "workflow": "contact", "inputs": {"visit": false}
+    });
+    let first = server
+        .run_http_workflow(context.clone(), arguments.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "completed", "{first}");
+    assert!(first["runId"].is_string());
+    server
+        .handle_message(request(
+            9,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},
+               "clientInfo":{"name":"test","version":"1"}}),
+        ))
+        .await
+        .unwrap();
+    arguments["runId"] = first["runId"].clone();
+    arguments["from"] = json!("second");
+    let resumed = server.run_http_workflow(context, arguments).await.unwrap();
+    assert_eq!(resumed["runId"], first["runId"]);
+    assert_eq!(resumed["steps"][0]["reused"], true);
+    assert_eq!(resumed["steps"][0]["result"], first["steps"][0]["result"]);
+    assert_eq!(resumed["steps"][1], first["steps"][1]);
+}
+
 // A single 50-item step with nested, skipped actions. Its structured result
 // fits one frame but mirroring the same evidence as text does not.
 fn large_batch(dir: &Path) -> Value {

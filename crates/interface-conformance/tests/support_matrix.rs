@@ -130,14 +130,14 @@ fn generated_options_expose_engine_limits() {
         "captureScreenshot.clip",
         "setCookies.httpOnly",
         "deleteCookies.httpOnly",
-        "setFocusEmulation",
-        "setEmulatedMedia",
     ] {
         assert!(
             table.contains(&format!("| `{name}` | yes | yes |")),
             "{name}"
         );
     }
+    assert!(table.contains("| `setFocusEmulation` | yes | no |"));
+    assert!(table.contains("| `setEmulatedMedia` | yes | no |"));
     assert!(table.contains("| `waitFor.networkQuiet` | yes | yes |"));
 }
 

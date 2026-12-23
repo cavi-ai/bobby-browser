@@ -210,13 +210,20 @@ function containsSensitiveMaterial(value: string): boolean {
 function observationString(
   value: string | null | undefined,
   maximum = MAX_CONTROL_FIELD_LENGTH,
+  onTruncate?: () => void,
 ): string | undefined {
-  const normalized = value?.slice(0, maximum * 8).replace(/\s+/g, " ").trim();
+  const inputLimit = maximum * 8;
+  if (value && value.length > inputLimit) onTruncate?.();
+  const normalized = value?.slice(0, inputLimit).replace(/\s+/g, " ").trim();
   if (!normalized) return undefined;
-  if (containsSecretMaterial(normalized) || !isExtensionSafeString(normalized)) {
-    return byteLength(REDACTED) <= maximum ? REDACTED : undefined;
-  }
-  return boundedUtf8(normalized, maximum);
+  const safe = containsSecretMaterial(normalized) || !isExtensionSafeString(normalized)
+    ? REDACTED
+    : normalized;
+  const bounded = safe === REDACTED && byteLength(safe) > maximum
+    ? undefined
+    : boundedUtf8(safe, maximum);
+  if (bounded !== safe) onTruncate?.();
+  return bounded;
 }
 
 function observationUrl(value: string): string {
@@ -278,6 +285,7 @@ function visibleText(document: Document, root: Element): { text: string; truncat
   let output = "";
   let outputBytes = 0;
   let truncated = false;
+  const markTruncated = () => { truncated = true; };
   const walker = document.createTreeWalker(root, 4);
   let visited = 0;
   while (visited < MAX_VISIBLE_TEXT_VISITED_NODES) {
@@ -298,11 +306,12 @@ function visibleText(document: Document, root: Element): { text: string; truncat
       truncated = true;
       break;
     }
-    const text = isSensitiveTextContext(parent)
-      ? byteLength(REDACTED) <= remaining
-        ? REDACTED
-        : undefined
-      : observationString(node.nodeValue, remaining);
+    const sensitive = isSensitiveTextContext(parent);
+    if (sensitive && byteLength(REDACTED) > remaining) {
+      truncated = true;
+      break;
+    }
+    const text = sensitive ? REDACTED : observationString(node.nodeValue, remaining, markTruncated);
     if (text) {
       output += `${output ? " " : ""}${text}`;
       outputBytes += separatorBytes + byteLength(text);

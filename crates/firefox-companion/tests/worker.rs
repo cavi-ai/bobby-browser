@@ -809,24 +809,20 @@ async fn worker(bidi: Arc<FakeBidi>, observer: Arc<FakeObserver>) -> FirefoxComp
 }
 
 #[tokio::test]
-async fn firefox_focus_and_media_emulation_evaluate_on_the_page() {
-    let bidi = FakeBidi::new(vec![
-        Ok(json!({"context": "context-1"})),
-        Ok(json!({"result": {"type": "boolean", "value": true}})),
-        Ok(json!({"context": "context-1"})),
-        Ok(json!({"result": {"type": "string", "value": "screen"}})),
-    ]);
+async fn firefox_focus_and_media_emulation_fail_without_changing_the_page() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let page = PageId::new();
     worker.open_page(page.clone()).await.unwrap();
-    worker_pool::PageConfigurationEngine::set_focus_emulation(
+    let before = bidi.calls().await.len();
+    let focus = worker_pool::PageConfigurationEngine::set_focus_emulation(
         &worker,
         &page,
         &types::SetFocusEmulationCommand { enabled: true },
     )
     .await
-    .unwrap();
-    worker_pool::PageConfigurationEngine::set_emulated_media(
+    .unwrap_err();
+    let media = worker_pool::PageConfigurationEngine::set_emulated_media(
         &worker,
         &page,
         &types::SetEmulatedMediaCommand {
@@ -835,9 +831,11 @@ async fn firefox_focus_and_media_emulation_evaluate_on_the_page() {
         },
     )
     .await
-    .unwrap();
-    let calls = bidi.calls().await;
-    assert!(calls.iter().any(|call| call.method == "script.evaluate"));
+    .unwrap_err();
+    assert_eq!(focus.code, ErrorCode::BrowserCommandFailed);
+    assert_eq!(media.code, ErrorCode::BrowserCommandFailed);
+    assert!(!focus.retryable && !media.retryable);
+    assert_eq!(bidi.calls().await.len(), before);
 }
 
 #[tokio::test]
@@ -880,25 +878,68 @@ async fn firefox_http_only_cookie_deletion_uses_storage_delete() {
         Ok(json!({"context":"cookies"})),
         Ok(cookies.clone()),
         Ok(json!({})),
+        Ok(json!({"cookies":[cookies["cookies"][0].clone()]})),
+    ]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let evidence = worker_pool::WebStateEngine::delete_cookies(
+        &worker,
+        &page,
+        &types::DeleteCookiesCommand {
+            urls: vec![],
+            names: vec!["session".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let deletes: Vec<_> = bidi
+        .calls()
+        .await
+        .into_iter()
+        .filter(|call| call.method == "storage.deleteCookies")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        deletes[0].params,
+        json!({
+            "filter": {"name":"session", "domain":"example.test", "path":"/"},
+            "partition": {"type":"context", "context":"cookies"},
+        })
+    );
+    assert!(
+        matches!(&evidence[..], [Evidence::CookieState { cookies, .. }] if cookies.len() == 1 && cookies[0].name == "normal")
+    );
+}
+
+#[tokio::test]
+async fn firefox_cookie_writes_send_one_bidi_command_per_cookie() {
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context":"cookies"})),
+        Ok(json!({})),
+        Ok(json!({})),
         Ok(json!({"cookies":[]})),
     ]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let page = PageId::new();
     worker.open_page(page.clone()).await.unwrap();
-    worker_pool::WebStateEngine::delete_cookies(
-        &worker,
-        &page,
-        &types::DeleteCookiesCommand {
-            urls: vec![],
-            names: vec!["normal".into(), "session".into()],
-        },
-    )
-    .await
+    let command = serde_json::from_value(json!({"cookies": [
+        {"name":"theme", "value":"blue", "url":"https://example.test/"},
+        {"name":"session", "value":"example", "url":"https://example.test/", "httpOnly":true}
+    ]}))
     .unwrap();
+    worker_pool::WebStateEngine::set_cookies(&worker, &page, &command)
+        .await
+        .unwrap();
     let calls = bidi.calls().await;
-    assert!(calls
+    let writes: Vec<_> = calls
         .iter()
-        .any(|call| call.method == "storage.deleteCookies"));
+        .filter(|call| call.method == "storage.setCookie")
+        .collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].params["cookie"]["name"], "theme");
+    assert_eq!(writes[1].params["cookie"]["httpOnly"], true);
+    assert_eq!(writes[1].params["partition"]["context"], "cookies");
 }
 
 #[tokio::test]

@@ -81,8 +81,8 @@ These fields are opt-ins. The capability is checked at the listed operation befo
 | `captureScreenshot.clip` | yes | yes |
 | `setCookies.httpOnly` | yes | yes |
 | `deleteCookies.httpOnly` | yes | yes |
-| `setFocusEmulation` | yes | yes |
-| `setEmulatedMedia` | yes | yes |
+| `setFocusEmulation` | yes | no |
+| `setEmulatedMedia` | yes | no |
 | `waitFor.networkQuiet` | yes | yes |
 | `evaluateJavaScript` | yes | yes |
 

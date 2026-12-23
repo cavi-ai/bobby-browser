@@ -52,6 +52,10 @@ mod dispatch_workflow_run;
 mod tool_dispatch;
 mod workflow_outcome;
 
+tokio::task_local! {
+    static HTTP_WORKFLOW_CONTEXT: types::RequestContext;
+}
+
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
 /// Only the error text starting at this marker may cross the MCP boundary
 /// verbatim: it is written by the runtime as an operator-actionable diagnostic
@@ -292,6 +296,8 @@ pub struct Server {
     /// Recent file-workflow runs, for reruns with `runId` and `from`.
     workflow_runs:
         std::sync::Mutex<std::collections::VecDeque<Arc<dispatch_workflow_run::StoredRun>>>,
+    http_workflow_requests:
+        interface_core::IdempotencyStore<dispatch_workflow_run::HttpWorkflowOutcome>,
 }
 
 impl Server {
@@ -345,6 +351,10 @@ impl Server {
             success_screenshots: false,
             workflow_dirs: Vec::new(),
             workflow_runs: std::sync::Mutex::default(),
+            http_workflow_requests: interface_core::IdempotencyStore::new(
+                16,
+                Duration::from_mins(15),
+            ),
         }
     }
 
@@ -488,7 +498,7 @@ impl Server {
             self.workflow_runs
                 .lock()
                 .expect("workflow runs lock")
-                .clear();
+                .retain(|run| run.generation.is_none());
             self.boundary_executions.lock().await.clear();
             if *lifecycle != Lifecycle::Ready {
                 *lifecycle = Lifecycle::AwaitingInitializedNotification;
@@ -658,8 +668,12 @@ impl Server {
     }
 
     fn request_context(&self) -> types::RequestContext {
-        self.handle
-            .context(types::WireTimestamp::now() + Duration::from_mins(1), None)
+        HTTP_WORKFLOW_CONTEXT
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| {
+                self.handle
+                    .context(types::WireTimestamp::now() + Duration::from_mins(1), None)
+            })
     }
 
     /// Read newline-delimited JSON-RPC from `input` and write responses to
@@ -1100,8 +1114,8 @@ impl Server {
         params: Value,
         metrics: Option<&observability::OperationalMetrics>,
     ) -> Value {
-        let identity_context = self.request_context();
-        if let Err(interface_error) = self.authorization.validate(&identity_context) {
+        let context = self.request_context();
+        if let Err(interface_error) = self.authorization.validate(&context) {
             return interface_error_response(id, interface_error);
         }
         let mut call: ToolCall = match bounded_parse(params) {
@@ -1145,9 +1159,6 @@ impl Server {
                 Err(interface_error) => interface_error_response(id, interface_error),
             };
         }
-        let context = self
-            .handle
-            .context(types::WireTimestamp::now() + Duration::from_mins(1), None);
         let operation = if legacy_observation_grant(&call.name, &context.capabilities) {
             types::InterfaceOperation::SubmitCommand
         } else {
@@ -2627,12 +2638,14 @@ fn command_envelope(
 ) -> (types::RequestContext, types::CommandEnvelope) {
     // A command that waits outlasts its own timeout by the default command budget,
     // within the furthest deadline a runtime accepts, so the wait reports its own timeout.
-    if let Some(wait_ms) = requested_wait_ms(&command) {
-        let budget_ms = wait_ms
-            .saturating_add(DEFAULT_COMMAND_TIMEOUT_MS)
-            .min(MAX_COMMAND_DEADLINE_MS as u64);
-        let needed = types::WireTimestamp::now() + Duration::from_millis(budget_ms as i64);
-        context.deadline = context.deadline.max(needed);
+    if HTTP_WORKFLOW_CONTEXT.try_with(|_| ()).is_err() {
+        if let Some(wait_ms) = requested_wait_ms(&command) {
+            let budget_ms = wait_ms
+                .saturating_add(DEFAULT_COMMAND_TIMEOUT_MS)
+                .min(MAX_COMMAND_DEADLINE_MS as u64);
+            let needed = types::WireTimestamp::now() + Duration::from_millis(budget_ms as i64);
+            context.deadline = context.deadline.max(needed);
+        }
     }
     let deadline = context.deadline;
     (
@@ -3001,6 +3014,32 @@ mod tests {
             envelope.deadline
                 <= types::WireTimestamp::now() + Duration::from_millis(MAX_COMMAND_DEADLINE_MS)
         );
+    }
+
+    #[test]
+    fn http_workflow_steps_cannot_extend_the_request_deadline() {
+        let deadline = types::WireTimestamp::now() + Duration::from_secs(1);
+        let context = types::RequestContext::new_for_test(
+            types::PrincipalId::from_uuid(uuid::Uuid::from_u128(706)),
+            [],
+            deadline,
+        );
+        let command = serde_json::from_value(json!({"kind":"waitFor","input":{
+            "condition":{"kind":"url","matcher":{"kind":"contains","value":"done"}},
+            "timeoutMs":90_000
+        }}))
+        .unwrap();
+        HTTP_WORKFLOW_CONTEXT.sync_scope(context.clone(), || {
+            let (context, envelope) = primitive_envelope(
+                context,
+                types::SessionId::new(),
+                Some(types::PageId::new()),
+                None,
+                command,
+            );
+            assert_eq!(context.deadline, deadline);
+            assert_eq!(envelope.deadline, deadline);
+        });
     }
 
     #[test]

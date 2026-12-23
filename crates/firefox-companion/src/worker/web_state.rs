@@ -11,8 +11,14 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &types::GetCookiesCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        self.context(page_id).await?;
-        let response = self.transport.send("storage.getCookies", json!({})).await?;
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "storage.getCookies",
+                json!({"partition": {"type": "context", "context": context}}),
+            )
+            .await?;
         let cookies = response
             .get("cookies")
             .and_then(Value::as_array)
@@ -116,10 +122,14 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
             }
             cookies.push(record);
         }
-        self.transport
-            .send("storage.setCookies", json!({ "cookies": cookies }))
-            .await?;
-        let _ = context;
+        for cookie in cookies {
+            self.transport
+                .send(
+                    "storage.setCookie",
+                    json!({"cookie": cookie, "partition": {"type": "context", "context": context}}),
+                )
+                .await?;
+        }
         worker_pool::WebStateEngine::get_cookies(
             self,
             page_id,
@@ -151,23 +161,20 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
         let Some(Evidence::CookieState { cookies, .. }) = current.first() else {
             return Ok(current);
         };
-        let mut doomed = Vec::new();
         for cookie in cookies {
             if !command.names.is_empty() && !command.names.contains(&cookie.name) {
                 continue;
             }
-            doomed.push(json!({
-                "name": cookie.name,
-                "domain": cookie.domain,
-                "path": cookie.path,
-            }));
-        }
-        if !doomed.is_empty() {
             self.transport
-                .send("storage.deleteCookies", json!({ "cookies": doomed }))
+                .send(
+                    "storage.deleteCookies",
+                    json!({
+                        "filter": {"name": cookie.name, "domain": cookie.domain, "path": cookie.path},
+                        "partition": {"type": "context", "context": context},
+                    }),
+                )
                 .await?;
         }
-        let _ = context;
         worker_pool::WebStateEngine::get_cookies(
             self,
             page_id,
