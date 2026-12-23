@@ -59,6 +59,9 @@ _MAX_EVENT_LIMIT = 256
 _MAX_EVENT_TRANSPORT_RETRIES = 10
 _MAX_EVENT_RETRY_DELAY_MS = 60_000
 _EVENT_GAP_REASONS = ("historyLost", "invalidLimit", "invalidCursor")
+_TIMESTAMP = re.compile(
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})", re.ASCII
+)
 
 
 def _bounded_int(value: object, minimum: int, maximum: int) -> bool:
@@ -92,6 +95,37 @@ def _is_event_batch(value: object, after: int, limit: int) -> bool:
             return False
         previous = cursor
     return True
+
+
+def _is_uuid(value: object) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _is_timestamp(value: object) -> bool:
+    match = _TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return False
+    try:
+        datetime.fromisoformat(match[1] + match[2].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _is_principal(value: object, *extra: str) -> bool:
+    """Whether ``value`` has exactly the principal request fields plus ``extra``."""
+    return (
+        isinstance(value, Mapping)
+        and set(value) == {"principalId", "capabilities", "expiresAt", *extra}
+        and _is_uuid(value["principalId"])
+        and isinstance(value["capabilities"], (list, tuple))
+        and len(value["capabilities"]) > 0
+        and all(isinstance(capability, str) and capability for capability in value["capabilities"])
+        and _is_timestamp(value["expiresAt"])
+    )
 
 
 @dataclass
@@ -629,6 +663,36 @@ class BrowserRuntimeClient:
     def cancel_job(self, job_id: str, options: Optional[RequestOptions] = None) -> None:
         """``DELETE /v1/jobs/{jobId}`` -- cancel the authenticated principal's job."""
         self._empty("DELETE", f"/v1/jobs/{urllib.parse.quote(job_id)}", options)
+
+    # ---- principals ------------------------------------------------------
+
+    def issue_principal(
+        self, input: Mapping[str, Any], options: Optional[RequestOptions] = None
+    ) -> Dict[str, Any]:
+        """``POST /v1/principals`` -- issue a scoped principal; requires authority:admin."""
+        if not _is_principal(input):
+            raise self._protocol("principal request has an invalid shape")
+        request = dict(input)
+        status, content_type, _headers, raw = self._request_raw("POST", "/v1/principals", request, options)
+        payload = self._decode_json_or_none(raw, content_type)
+        if not 200 <= status < 300:
+            raise self._response_error(status, payload)
+        # The body holds the issued bearer, so the error text is fixed.
+        if (
+            status != 201
+            or not _is_principal(payload, "bearer")
+            or not isinstance(payload["bearer"], str)
+            or not payload["bearer"]
+            or payload["principalId"] != request["principalId"]
+        ):
+            raise self._protocol("issued principal response has an unexpected shape", status)
+        return payload
+
+    def revoke_principal(self, principal_id: str, options: Optional[RequestOptions] = None) -> None:
+        """``DELETE /v1/principals/{id}`` -- revoke a principal; requires authority:admin."""
+        if not _is_uuid(principal_id):
+            raise self._protocol("principal id must be a UUID")
+        self._empty("DELETE", f"/v1/principals/{principal_id}", options)
 
     # ---- transport --------------------------------------------------------
 

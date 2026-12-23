@@ -105,10 +105,12 @@ role/name pairs.
 | `submit` | Submit a `CommandEnvelope`, primitive or intent |
 | `checkpoint` / `recoveryStatus` / `recover` | Workflow checkpoint and recovery |
 | `events` | Async-iterate retained events from a cursor |
+| `issuePrincipal` / `revokePrincipal` | Issue and revoke scoped principals |
 | `artifact` | Stream a digest-verified artifact |
 
-Every method accepts an `idempotencyKey`, so a retried call replays the
-retained result instead of acting twice.
+For operations that support replay, reuse the same `idempotencyKey` when
+retrying. `issuePrincipal` ignores the key, so retrying issuance can create
+another live credential.
 
 ## Errors and redaction
 

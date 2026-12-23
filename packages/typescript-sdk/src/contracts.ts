@@ -46,6 +46,10 @@ export interface JobResult {
 export type JobResolutionDecision = "effectObserved" | "effectAbsent";
 export interface JobResolutionRequest { decision: JobResolutionDecision; evidenceSha256: string; }
 export interface JobResolutionReceipt extends JobResolutionRequest { jobId: string; actor: string; resolvedAt: string; provenance: "operatorAttested"; }
+/** Body of `POST /v1/principals`. */
+export interface IssuePrincipalRequest { principalId: string; capabilities: Capability[]; expiresAt: string; }
+/** Scoped principal answered by `POST /v1/principals`; the bearer is returned once. */
+export interface IssuedPrincipal extends IssuePrincipalRequest { bearer: string; }
 export interface JobStatusResponse {
   resolution?: JobResolutionReceipt;
   id: string;

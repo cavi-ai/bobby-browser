@@ -8,6 +8,8 @@
 
 ### Added
 
+- The Rust, TypeScript and Python clients issue and revoke scoped principals.
+- The Rust client reads events after a cursor with `events` and returns a cursor gap as `ClientError::EventGap`.
 - `POST /v1/workflows/run` and matching TypeScript, Python, and Rust SDK helpers run named workflows.
 - Accessibility snapshots emit `snapshotRef` values that `target.snapshotRef` can reuse.
 

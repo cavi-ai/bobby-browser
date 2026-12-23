@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `issuePrincipal()` and `revokePrincipal()` issue and revoke scoped principals.
+
 ## 0.29.1
 
 - Package metadata links to the GitHub repository. Version 0.29.0 was not published to npm.

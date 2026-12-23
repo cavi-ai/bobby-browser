@@ -1,5 +1,5 @@
 import type { InterfaceError } from "./contracts.js";
-import { hasExactKeys, isRecord, isUuid } from "./validators.js";
+import { hasExactKeys, isCapability, isRecord, isUuid } from "./validators.js";
 
 export { isEventBatch, isEventGap, isRecord } from "./validators.js";
 
@@ -16,8 +16,4 @@ export function isErrorLayer(value: unknown): boolean {
 /** Type guard for `InterfaceError.code` values. */
 export function isInterfaceErrorCode(value: unknown): boolean {
   return value === "invalidRequest" || value === "unsupportedInterfaceVersion" || value === "invalidIdempotencyKey" || value === "idempotencyConflict" || value === "deadlineExceeded" || value === "authenticationFailed" || value === "tokenExpired" || value === "missingCapability" || value === "malformedScope" || value === "artifactDenied" || value === "unsupportedOperation" || value === "notFound" || value === "resourceExhausted" || value === "engineUnreachable" || value === "browserCommandFailed" || value === "internal";
-}
-
-function isCapability(value: unknown): boolean {
-  return value === "session:read" || value === "session:write" || value === "page:read" || value === "page:write" || value === "context:read" || value === "browser:mutate" || value === "network:egress" || value === "file:upload" || value === "file:download" || value === "javascript:evaluate" || value === "intent:execute" || value === "vision:assist" || value === "recovery:read" || value === "recovery:write" || value === "artifact:read" || value === "artifact:capture" || value === "job:submit" || value === "job:read" || value === "job:cancel" || value === "authority:admin" || value === "browser:fingerprint" || value === "browser:humanize";
 }

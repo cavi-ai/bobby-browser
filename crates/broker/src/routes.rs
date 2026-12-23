@@ -600,14 +600,6 @@ async fn artifact(
     Ok(response)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct IssuePrincipalRequest {
-    principal_id: Uuid,
-    capabilities: Vec<types::Capability>,
-    expires_at: types::WireTimestamp,
-}
-
 /// Longest lifetime an interface-issued principal token may be granted.
 const MAX_TOKEN_TTL_DAYS: i64 = 90;
 
@@ -617,7 +609,7 @@ async fn issue_principal(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ProtocolError> {
     authorize_boundary(&request, InterfaceOperation::IssuePrincipal)?;
-    let input: IssuePrincipalRequest = parse_json(body, &request.context.correlation_id)?;
+    let input: types::IssuePrincipalRequest = parse_json(body, &request.context.correlation_id)?;
     if input.capabilities.is_empty() {
         return Err(ProtocolError::invalid_with(
             InterfaceErrorCode::InvalidRequest,
@@ -661,7 +653,7 @@ async fn issue_principal(
     let issued = state
         .authority
         .issue(
-            PrincipalId::from_uuid(input.principal_id),
+            input.principal_id.clone(),
             input.capabilities.clone(),
             input.expires_at,
         )
@@ -670,12 +662,12 @@ async fn issue_principal(
     tracing::info!("principal.issued");
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::json!({
-            "bearer": issued.expose_once(),
-            "principalId": input.principal_id,
-            "capabilities": input.capabilities,
-            "expiresAt": input.expires_at,
-        })),
+        Json(types::IssuedPrincipal {
+            bearer: issued.expose_once(),
+            principal_id: input.principal_id,
+            capabilities: input.capabilities,
+            expires_at: input.expires_at,
+        }),
     )
         .into_response())
 }

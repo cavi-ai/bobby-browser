@@ -18,6 +18,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable
 from urllib.error import URLError
 
@@ -369,6 +370,95 @@ class ClientUnitTests(unittest.TestCase):
         client.delete_session("11111111-1111-4111-8111-111111111111")
 
         self.assertIsNone(seen["idempotency_key"])
+
+    # ---- principals ------------------------------------------------------
+
+    def test_issue_principal_posts_the_request_and_revoke_deletes_it(self) -> None:
+        principal_id = "00000000-0000-4000-8000-000000000011"
+        request = {
+            "principalId": principal_id,
+            "capabilities": ["session:read", "page:read"],
+            "expiresAt": "2030-01-01T00:00:00.000Z",
+        }
+        answer = {"bearer": "issued-secret-bearer-0123456789", **request}
+        seen = []
+
+        def handler(req: _Handler) -> None:
+            body = req.read_body()
+            seen.append(
+                (req.command, req.path, req.headers.get("idempotency-key"), json.loads(body) if body else None)
+            )
+            if req.command == "POST":
+                req.reply_json(201, answer)
+                return
+            req.send_response(204)
+            req.end_headers()
+
+        client = BrowserRuntimeClient(self._serve(handler).base_url, "token")
+        issued = client.issue_principal(MappingProxyType(request), RequestOptions(idempotency_key="issue-1"))
+        self.assertEqual(issued, answer)
+        client.revoke_principal(principal_id)
+        self.assertEqual(
+            seen,
+            [
+                ("POST", "/v1/principals", "issue-1", request),
+                ("DELETE", f"/v1/principals/{principal_id}", None, None),
+            ],
+        )
+
+    def test_principal_calls_reject_invalid_input_before_dispatch(self) -> None:
+        request = {
+            "principalId": "00000000-0000-4000-8000-000000000011",
+            "capabilities": ["session:read"],
+            "expiresAt": "2030-01-01T00:00:00Z",
+        }
+        seen = []
+
+        def handler(req: _Handler) -> None:
+            req.read_body()
+            seen.append(req.path)
+            req.reply_json(201, {"bearer": "issued-secret-bearer-0123456789", **request})
+
+        client = BrowserRuntimeClient(self._serve(handler).base_url, "token")
+        for change in (
+            {"principalId": "not-a-uuid"},
+            {"capabilities": []},
+            {"capabilities": [""]},
+            {"capabilities": "session:read"},
+            {"expiresAt": "tomorrow"},
+        ):
+            with self.subTest(change=change), self.assertRaises(RuntimeClientError) as caught:
+                client.issue_principal({**request, **change})
+            self.assertEqual(caught.exception.kind, "protocol")
+        with self.assertRaises(RuntimeClientError) as caught:
+            client.revoke_principal("not-a-uuid")
+        self.assertEqual(caught.exception.kind, "protocol")
+        self.assertEqual(seen, [])
+
+    def test_malformed_issue_response_never_exposes_the_returned_bearer(self) -> None:
+        bearer = "issued-secret-bearer-0123456789"
+        request = {
+            "principalId": "00000000-0000-4000-8000-000000000011",
+            "capabilities": ["session:read"],
+            "expiresAt": "2030-01-01T00:00:00Z",
+        }
+        answer = {"bearer": bearer, **request}
+        for status, body in (
+            (200, answer),
+            (201, {**answer, "principalId": "00000000-0000-4000-8000-000000000005"}),
+            (201, {**answer, "extra": True}),
+        ):
+            with self.subTest(status=status, body=body):
+                def handler(req: _Handler, status=status, body=body) -> None:
+                    req.read_body()
+                    req.reply_json(status, body)
+
+                client = BrowserRuntimeClient(self._serve(handler).base_url, "token")
+                with self.assertRaises(RuntimeClientError) as caught:
+                    client.issue_principal(request)
+                self.assertEqual(caught.exception.kind, "protocol")
+                self.assertNotIn(bearer, str(caught.exception))
+                self.assertNotIn(bearer, repr(caught.exception))
 
     # ---- interface error reasons ------------------------------------------
 

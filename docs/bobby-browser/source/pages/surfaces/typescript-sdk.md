@@ -60,8 +60,10 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with the 
 | `artifact(reference)` | `GET /v1/artifacts/{id}`. Verified byte stream |
 | `submitJob`, `jobStatus`, `cancelJob` | `/v1/jobs` |
 | `resolveJob(jobId, input)` | `POST /v1/jobs/{job}/resolution` |
+| `issuePrincipal(input, options?)` | `POST /v1/principals`. Returns the scoped principal with its one-time `bearer` |
+| `revokePrincipal(principalId)` | `DELETE /v1/principals/{id}` |
 
-Issue and revoke principals with the HTTP API; see [Authentication](../guides/auth.md).
+`issuePrincipal` and `revokePrincipal` need `authority:admin`; see [Multi-principal runtime](../concepts/multi-principal.md).
 
 `resolveJob` records an operator attestation for a job whose outcome is uncertain. `input` is `{decision: "effectObserved" | "effectAbsent", evidenceSha256}`. The caller needs `job:read`, `job:cancel` and `authority:admin`. See [Events and recovery](../guides/events-recovery.md).
 

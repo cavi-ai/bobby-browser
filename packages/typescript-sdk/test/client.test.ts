@@ -5,7 +5,7 @@ import test from "node:test";
 import { inspect } from "node:util";
 import { gzipSync } from "node:zlib";
 
-import { BrowserRuntimeClient, INTERFACE_VERSION, RuntimeClientError, type Capability, type CommandEnvelope, type EventOptions, type InterfaceErrorCode } from "../src/index.js";
+import { BrowserRuntimeClient, INTERFACE_VERSION, RuntimeClientError, type Capability, type CommandEnvelope, type EventOptions, type InterfaceErrorCode, type IssuePrincipalRequest } from "../src/index.js";
 
 const TOKEN = "test-bearer-token";
 const COMMAND_ID = "00000000-0000-4000-8000-000000000001";
@@ -18,6 +18,8 @@ const CHECKPOINT_ID = "00000000-0000-4000-8000-000000000007";
 const CORRELATION_ID = "00000000-0000-4000-8000-000000000008";
 const PAGE_ID = "00000000-0000-4000-8000-000000000009";
 const JOB_ID = "job_00000000-0000-4000-8000-000000000010";
+const PRINCIPAL_ID = "00000000-0000-4000-8000-000000000011";
+const ISSUED_BEARER = "issued-secret-bearer-0123456789";
 
 test("shared reconciliation and event gap responses preserve evidence", async () => {
   const fixtures = JSON.parse(readFileSync(new URL("../../../../crates/bobby-browser-client/tests/fixtures/sdk-responses.json", import.meta.url), "utf8"));
@@ -394,6 +396,68 @@ test("job helpers reject invalid inputs and malformed nested responses", async (
     const client = new BrowserRuntimeClient({ baseUrl, bearerToken: TOKEN });
     await assert.rejects(client.jobStatus(JOB_ID), (error: unknown) => error instanceof RuntimeClientError && error.kind === "protocol");
   });
+});
+
+test("issuePrincipal posts the request and revokePrincipal deletes the principal", async () => {
+  const input: IssuePrincipalRequest = { principalId: PRINCIPAL_ID, capabilities: ["session:read", "page:read"], expiresAt: "2030-01-01T00:00:00.000Z" };
+  const answer = { bearer: ISSUED_BEARER, ...input };
+  const requests: Array<{ method: string | undefined; url: string | undefined; idempotencyKey: string | undefined; body: unknown }> = [];
+  await withServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    requests.push({
+      method: request.method,
+      url: request.url,
+      idempotencyKey: request.headers["idempotency-key"] as string | undefined,
+      body: chunks.length === 0 ? undefined : JSON.parse(Buffer.concat(chunks).toString("utf8")),
+    });
+    if (request.method === "POST") return writeJson(response, 201, answer);
+    response.writeHead(204);
+    response.end();
+  }, async (baseUrl) => {
+    const client = new BrowserRuntimeClient({ baseUrl, bearerToken: TOKEN });
+    assert.deepEqual(await client.issuePrincipal(input, { idempotencyKey: "issue-1" }), answer);
+    await client.revokePrincipal(PRINCIPAL_ID);
+  });
+  assert.deepEqual(requests, [
+    { method: "POST", url: "/v1/principals", idempotencyKey: "issue-1", body: input },
+    { method: "DELETE", url: `/v1/principals/${PRINCIPAL_ID}`, idempotencyKey: undefined, body: undefined },
+  ]);
+});
+
+test("principal calls reject invalid input before any request", async () => {
+  const input: IssuePrincipalRequest = { principalId: PRINCIPAL_ID, capabilities: ["session:read"], expiresAt: "2030-01-01T00:00:00Z" };
+  let requests = 0;
+  await withServer((_request, response) => { requests += 1; writeJson(response, 201, { bearer: ISSUED_BEARER, ...input }); }, async (baseUrl) => {
+    const client = new BrowserRuntimeClient({ baseUrl, bearerToken: TOKEN });
+    const protocol = (error: unknown) => error instanceof RuntimeClientError && error.kind === "protocol";
+    await assert.rejects(client.issuePrincipal({ ...input, principalId: "not-a-uuid" }), protocol);
+    await assert.rejects(client.issuePrincipal({ ...input, capabilities: [] }), protocol);
+    await assert.rejects(client.issuePrincipal({ ...input, capabilities: ["session:unknown" as Capability] }), protocol);
+    await assert.rejects(client.issuePrincipal({ ...input, expiresAt: "tomorrow" }), protocol);
+    await assert.rejects(client.revokePrincipal("not-a-uuid"), protocol);
+  });
+  assert.equal(requests, 0);
+});
+
+test("a malformed issue response never exposes the returned bearer", async () => {
+  const input: IssuePrincipalRequest = { principalId: PRINCIPAL_ID, capabilities: ["session:read"], expiresAt: "2030-01-01T00:00:00Z" };
+  const answer = { bearer: ISSUED_BEARER, ...input };
+  for (const [status, body] of [
+    [200, answer],
+    [201, { ...answer, principalId: SESSION_ID }],
+    [201, { ...answer, extra: true }],
+  ] as const) {
+    await withServer((_request, response) => writeJson(response, status, body), async (baseUrl) => {
+      const client = new BrowserRuntimeClient({ baseUrl, bearerToken: TOKEN });
+      await assert.rejects(client.issuePrincipal(input), (error: unknown) => {
+        assert.ok(error instanceof RuntimeClientError);
+        assert.equal(error.kind, "protocol");
+        for (const text of [error.message, inspect(error), JSON.stringify(error)]) assert.ok(!text.includes(ISSUED_BEARER));
+        return true;
+      });
+    });
+  }
 });
 
 test("context helpers encode inputs and validate response shapes", async () => {
