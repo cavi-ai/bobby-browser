@@ -2932,6 +2932,7 @@ fn file_snapshot_control(id: &str, role: &str, accessible_name: &str) -> types::
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         }),
         control_kind: types::FormControlKind::File,
         accessible_name: Some(accessible_name.to_owned()),
@@ -4711,8 +4712,8 @@ async fn context_neighbors_is_gated_on_context_read() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert!(
-        names.contains(&"context_ask"),
-        "context_ask must stay visible to page:read: {names:?}"
+        !names.contains(&"context_ask"),
+        "context_ask must stay hidden without context:read: {names:?}"
     );
     assert!(
         !names.contains(&"context_neighbors"),

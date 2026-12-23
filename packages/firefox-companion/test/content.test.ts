@@ -406,7 +406,15 @@ test("observations are bounded", () => {
   const observed = observeDocument(document);
 
   assert.equal(observed.visibleText.length, MAX_VISIBLE_TEXT_LENGTH);
+  assert.equal(observed.visibleTextTruncated, true);
   assert.equal(observed.controls.length, MAX_CONTROL_COUNT);
+});
+
+test("a clipped final visible text node marks the observation truncated", () => {
+  const document = documentFor(`<p>${"é".repeat(MAX_VISIBLE_TEXT_LENGTH / 2 + 1)}</p>`);
+  const observed = observeDocument(document);
+  assert.equal(Buffer.byteLength(observed.visibleText), MAX_VISIBLE_TEXT_LENGTH);
+  assert.equal(observed.visibleTextTruncated, true);
 });
 
 test("sanitized HTML fails closed when unsafe content sits beyond the traversal budget", () => {

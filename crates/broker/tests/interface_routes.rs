@@ -881,3 +881,70 @@ async fn session_capability_route_returns_unknown_without_starting_a_worker() {
     assert!(!report.features.is_empty());
     assert!(!report.features.iter().any(|f| f.available));
 }
+
+#[tokio::test]
+async fn workflow_run_replays_a_keyed_http_request_and_rejects_changed_input() {
+    let (app, token) = authenticated_app(
+        [
+            Capability::BrowserMutate,
+            Capability::IntentExecute,
+            Capability::SessionWrite,
+            Capability::PageWrite,
+        ],
+        InterfaceConfig::default(),
+    )
+    .await;
+    let request = |workflow: &str| {
+        let mut request = authorized(
+            "POST",
+            "/v1/workflows/run",
+            &token,
+            Body::from(
+                serde_json::json!({
+                    "sessionId": "20000000-0000-0000-0000-000000000021",
+                    "pageId": "30000000-0000-0000-0000-000000000031",
+                    "workflow": workflow,
+                    "inputs": {"fields":[]}
+                })
+                .to_string(),
+            ),
+        );
+        request
+            .headers_mut()
+            .insert("idempotency-key", "workflow-retry".parse().unwrap());
+        request
+    };
+    let first = app.clone().oneshot(request("fillForm")).await.unwrap();
+    let replay = app.clone().oneshot(request("fillForm")).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(replay.status(), StatusCode::OK);
+    let first = to_bytes(first.into_body(), 65_536).await.unwrap();
+    let replay = to_bytes(replay.into_body(), 65_536).await.unwrap();
+    assert_eq!(first, replay);
+    let conflict = app.oneshot(request("extractPage")).await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn workflow_run_requires_intent_capability_over_http() {
+    let (app, token) =
+        authenticated_app([Capability::BrowserMutate], InterfaceConfig::default()).await;
+    let response = app
+        .oneshot(authorized(
+            "POST",
+            "/v1/workflows/run",
+            &token,
+            Body::from(
+                serde_json::json!({
+                    "sessionId": types::SessionId::new(),
+                    "pageId": types::PageId::new(),
+                    "workflow": "fillForm",
+                    "inputs": {"fields":[]}
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}

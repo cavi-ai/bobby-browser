@@ -160,6 +160,9 @@ pub struct IntentHints {
     pub frame_path: Vec<TargetSpec>,
     pub shadow_path: Vec<TargetSpec>,
     pub allow_best_match: bool,
+    /// Optional snapshot ref from the latest accessibility snapshot (`e12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -945,6 +948,9 @@ pub struct TargetSpec {
     pub ordinal: Option<usize>,
     #[serde(default)]
     pub allow_best_match: bool,
+    /// Optional snapshot ref from the latest accessibility snapshot (`e12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

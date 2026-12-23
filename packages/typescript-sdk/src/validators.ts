@@ -384,7 +384,7 @@ function isTextMatch(value: unknown): value is TextMatch {
 }
 
 function isTargetSpec(value: unknown, depth = 0): value is TargetSpec {
-  if (!hasExactKeys(value, ["css", "testId", "role", "accessibleName", "label", "text", "attributes", "framePath", "shadowPath", "ordinal", "allowBestMatch"]) || depth >= 64) return false;
+  if (!hasExactKeys(value, ["css", "testId", "role", "accessibleName", "label", "text", "attributes", "framePath", "shadowPath", "ordinal", "allowBestMatch"], ["snapshotRef"]) || depth >= 64) return false;
   return isNullableString(value.css)
     && isNullableString(value.testId)
     && isNullableString(value.role)
@@ -395,7 +395,8 @@ function isTargetSpec(value: unknown, depth = 0): value is TargetSpec {
     && Array.isArray(value.framePath) && value.framePath.every((item) => isTargetSpec(item, depth + 1))
     && Array.isArray(value.shadowPath) && value.shadowPath.every((item) => isTargetSpec(item, depth + 1))
     && (value.ordinal === null || isSafeUnsigned(value.ordinal))
-    && typeof value.allowBestMatch === "boolean";
+    && typeof value.allowBestMatch === "boolean"
+    && (value.snapshotRef === undefined || value.snapshotRef === null || isString(value.snapshotRef));
 }
 
 function isTargetFingerprint(value: unknown): value is TargetFingerprint {
@@ -552,6 +553,7 @@ function isAccessibilityNode(value: unknown, depth = 0): boolean {
     && optional(value, "inputType", isString)
     && (value.name === undefined || isString(value.name))
     && optional(value, "target", isAccessibilityTarget)
+    && optional(value, "snapshotRef", isString)
     && optional(value, "value", isString)
     && optional(value, "description", isString)
     && optional(value, "required", (item): item is boolean => typeof item === "boolean")
@@ -564,7 +566,7 @@ function isAccessibilityNode(value: unknown, depth = 0): boolean {
     && optional(value, "valueMin", isString)
     && optional(value, "valueMax", isString)
     && (value.children === undefined || (Array.isArray(value.children) && value.children.every((child) => isAccessibilityNode(child, depth + 1))))
-    && Object.keys(value).every((key) => ["role", "inputType", "name", "target", "value", "description", "required", "disabled", "readOnly", "invalid", "checked", "autocomplete", "url", "valueMin", "valueMax", "children"].includes(key));
+    && Object.keys(value).every((key) => ["role", "inputType", "name", "target", "snapshotRef", "value", "description", "required", "disabled", "readOnly", "invalid", "checked", "autocomplete", "url", "valueMin", "valueMax", "children"].includes(key));
 }
 
 function isAccessibilityTarget(value: unknown): value is AccessibilityTarget {

@@ -2054,6 +2054,7 @@ fn form_control_target(
             .iter()
             .map(|target| segment(target))
             .collect::<Result<Vec<_>, _>>()?,
+        snapshot_ref: None,
     })
 }
 
@@ -5827,6 +5828,7 @@ async fn execute_vision_action(
                         ordinal: target.ordinal,
                         frame_path: Vec::new(),
                         shadow_path: Vec::new(),
+                        snapshot_ref: None,
                     };
                     browser
                         .control_action(

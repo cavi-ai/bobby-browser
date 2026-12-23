@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed
+
+- `context_ask` requires `page:read` and `context:read` on MCP, HTTP, and ACP.
+
+### Added
+
+- `POST /v1/workflows/run` and matching TypeScript, Python, and Rust SDK helpers run named workflows.
+- Accessibility snapshots emit `snapshotRef` values that `target.snapshotRef` can reuse.
+
+### Fixed
+
+- Firefox inspect reports visible-text truncation and lists filled non-secret fields.
+- Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
+
 ## 0.29.1 - 2026-12-21
 
 ### Changed

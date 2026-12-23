@@ -222,6 +222,7 @@ fn semantic_target_wait_and_screenshot_contracts_are_stable() {
         shadow_path: Vec::new(),
         ordinal: None,
         allow_best_match: false,
+        snapshot_ref: None,
     };
     let wait = PrimitiveCommand::WaitFor(WaitForCommand {
         condition: WaitCondition::Element {
@@ -1583,6 +1584,7 @@ fn control_action_contract_is_closed_reconciliable_and_secret_safe() {
         ordinal: None,
         frame_path: Vec::new(),
         shadow_path: Vec::new(),
+        snapshot_ref: None,
     };
     let command = PrimitiveCommand::ControlAction(ControlActionCommand {
         target: target.clone(),
@@ -1620,6 +1622,7 @@ fn control_action_contract_is_closed_reconciliable_and_secret_safe() {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         },
         action: ControlAction::SetFiles {
             paths: vec!["/private/secret.txt".into()],
@@ -1657,6 +1660,7 @@ fn control_action_validates_bounds_and_evidence_round_trips() {
                 ordinal: None,
                 frame_path: Vec::new(),
                 shadow_path: Vec::new(),
+                snapshot_ref: None,
             },
             state: FormControlState::Checked { checked: true },
             validity: FormControlValidity {

@@ -2204,6 +2204,7 @@ mod tests {
             ordinal: Some(1),
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         };
         let command = types::PrimitiveCommand::ControlAction(types::ControlActionCommand {
             target,

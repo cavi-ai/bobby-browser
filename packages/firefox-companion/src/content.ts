@@ -157,6 +157,8 @@ export type PageObservation = {
   html?: string;
   /** Present and true when the control walk stopped at a bound. */
   controlsTruncated?: boolean;
+  /** Present and true when visible text stopped at a bound. */
+  visibleTextTruncated?: boolean;
 };
 
 /** The attribute a form snapshot stamps on each control it reports. */
@@ -208,13 +210,20 @@ function containsSensitiveMaterial(value: string): boolean {
 function observationString(
   value: string | null | undefined,
   maximum = MAX_CONTROL_FIELD_LENGTH,
+  onTruncate?: () => void,
 ): string | undefined {
-  const normalized = value?.slice(0, maximum * 8).replace(/\s+/g, " ").trim();
+  const inputLimit = maximum * 8;
+  if (value && value.length > inputLimit) onTruncate?.();
+  const normalized = value?.slice(0, inputLimit).replace(/\s+/g, " ").trim();
   if (!normalized) return undefined;
-  if (containsSecretMaterial(normalized) || !isExtensionSafeString(normalized)) {
-    return byteLength(REDACTED) <= maximum ? REDACTED : undefined;
-  }
-  return boundedUtf8(normalized, maximum);
+  const safe = containsSecretMaterial(normalized) || !isExtensionSafeString(normalized)
+    ? REDACTED
+    : normalized;
+  const bounded = safe === REDACTED && byteLength(safe) > maximum
+    ? undefined
+    : boundedUtf8(safe, maximum);
+  if (bounded !== safe) onTruncate?.();
+  return bounded;
 }
 
 function observationUrl(value: string): string {
@@ -272,9 +281,11 @@ function isSensitiveTextContext(element: Element): boolean {
   return nested ? isSensitiveControl(nested) : false;
 }
 
-function visibleText(document: Document, root: Element): string {
+function visibleText(document: Document, root: Element): { text: string; truncated: boolean } {
   let output = "";
   let outputBytes = 0;
+  let truncated = false;
+  const markTruncated = () => { truncated = true; };
   const walker = document.createTreeWalker(root, 4);
   let visited = 0;
   while (visited < MAX_VISIBLE_TEXT_VISITED_NODES) {
@@ -291,18 +302,23 @@ function visibleText(document: Document, root: Element): string {
     }
     const separatorBytes = output ? 1 : 0;
     const remaining = MAX_VISIBLE_TEXT_LENGTH - outputBytes - separatorBytes;
-    if (remaining <= 0) break;
-    const text = isSensitiveTextContext(parent)
-      ? byteLength(REDACTED) <= remaining
-        ? REDACTED
-        : undefined
-      : observationString(node.nodeValue, remaining);
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const sensitive = isSensitiveTextContext(parent);
+    if (sensitive && byteLength(REDACTED) > remaining) {
+      truncated = true;
+      break;
+    }
+    const text = sensitive ? REDACTED : observationString(node.nodeValue, remaining, markTruncated);
     if (text) {
       output += `${output ? " " : ""}${text}`;
       outputBytes += separatorBytes + byteLength(text);
     }
   }
-  return output;
+  if (visited >= MAX_VISIBLE_TEXT_VISITED_NODES) truncated = true;
+  return { text: output, truncated };
 }
 
 function cssString(value: string): string {
@@ -758,12 +774,14 @@ function sanitizedHtml(root: Element): string {
 }
 
 function observeRoot(document: Document, root: Element, includeHtml: boolean): PageObservation {
+  const visible = visibleText(document, root);
   const observation: PageObservation = {
     url: observationUrl(document.URL),
     title: observationString(document.title, MAX_TITLE_LENGTH) ?? "",
-    visibleText: visibleText(document, root),
+    visibleText: visible.text,
     controls: [],
   };
+  if (visible.truncated) observation.visibleTextTruncated = true;
   let serializedBytes = byteLength(JSON.stringify(observation));
   const helperBudget: WorkBudget = { remaining: MAX_CONTROL_HELPER_VISITS };
   const labelsByControlId = new Map<string, Element>();
@@ -917,7 +935,7 @@ export function observeDocument(document: Document): PageObservation {
   const root = document.body ?? document.documentElement;
   return root
     ? observeRoot(document, root, false)
-    : { url: observationUrl(document.URL), title: "", visibleText: "", controls: [] };
+    : { url: observationUrl(document.URL), title: "", visibleText: "", controls: [], visibleTextTruncated: false };
 }
 
 function actionInput(input: unknown): Record<string, unknown> {

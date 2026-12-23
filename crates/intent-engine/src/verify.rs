@@ -588,6 +588,7 @@ mod typed_value_tests {
                     ordinal: None,
                     frame_path: Vec::new(),
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 state: FormControlState::Text {
                     value: "First paragraph.  Second paragraph.".into(),

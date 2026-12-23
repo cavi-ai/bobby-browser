@@ -243,7 +243,11 @@ impl Server {
         }
 
         if let Some(goal) = input.goal.filter(|goal| !goal.is_empty()) {
-            if context.capabilities.contains(types::Capability::PageRead) {
+            if context.capabilities.contains(types::Capability::PageRead)
+                && context
+                    .capabilities
+                    .contains(types::Capability::ContextRead)
+            {
                 let answer = match self
                     .runtime
                     .context_ask(context.clone(), session_id.clone(), page_id.clone(), goal)

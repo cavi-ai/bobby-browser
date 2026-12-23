@@ -315,6 +315,37 @@ impl BrowserRuntimeClient {
         .await
     }
 
+    /// `POST /v1/workflows/run` — run a named workflow.
+    pub async fn workflow_run(
+        &self,
+        session_id: &SessionId,
+        page_id: &PageId,
+        workflow: &str,
+        inputs: serde_json::Value,
+        options: Option<RequestOptions>,
+    ) -> Result<serde_json::Value, ClientError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            session_id: &'a SessionId,
+            page_id: &'a PageId,
+            workflow: &'a str,
+            inputs: serde_json::Value,
+        }
+        self.json(
+            Method::POST,
+            "/v1/workflows/run",
+            Some(Body {
+                session_id,
+                page_id,
+                workflow,
+                inputs,
+            }),
+            options,
+        )
+        .await
+    }
+
     /// `GET /v1/context/ask` — resolve one described control from retained context.
     pub async fn context_ask(
         &self,

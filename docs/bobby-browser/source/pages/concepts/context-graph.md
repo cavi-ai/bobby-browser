@@ -27,7 +27,7 @@ A completed form or extraction records every field it resolved. A failed one cou
 
 | Surface | Call | Needs |
 |---|---|---|
-| MCP | `context_ask` | `page:read` |
+| MCP | `context_ask` | `page:read`, `context:read` |
 | MCP | `context_neighbors` | `context:read` |
 | HTTP | `GET /v1/context/ask`, `/neighbors`, `/site/{key}` | `context:read` |
 | SDKs | `contextAsk`, `contextNeighbors`, `contextSite` | `context:read` |

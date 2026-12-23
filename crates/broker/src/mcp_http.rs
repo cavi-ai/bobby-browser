@@ -36,7 +36,11 @@ pub struct McpServers {
 }
 
 impl McpServers {
-    async fn get_or_create(&self, state: &AppState, handle: CapabilityHandle) -> Arc<Server> {
+    pub(crate) async fn get_or_create(
+        &self,
+        state: &AppState,
+        handle: CapabilityHandle,
+    ) -> Arc<Server> {
         let principal = handle.principal_id().clone();
         if let Some((cached_handle, server)) = self.entries.read().await.get(&principal) {
             if cached_handle.capabilities() == handle.capabilities()

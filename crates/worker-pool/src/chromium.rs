@@ -5484,6 +5484,7 @@ pub(crate) fn refuse_shown_files_on_control(
         ordinal: None,
         frame_path: Vec::new(),
         shadow_path: Vec::new(),
+        snapshot_ref: None,
     };
     let control = crate::decode_form_control(encoded, target)?;
     refuse_shown_files(&control.state, paths)
@@ -6233,6 +6234,7 @@ fn compact_ax_tree_from(
             value_min: property_text(node, "valuemin"),
             value_max: property_text(node, "valuemax"),
             children,
+            snapshot_ref: None,
         })
     }
 

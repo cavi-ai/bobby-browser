@@ -677,6 +677,8 @@ impl RuntimeInterface for AuthenticatedRuntime {
     ) -> InterfaceResult<Option<types::ContextAnswer>> {
         self.authorization
             .authorize(&ctx, InterfaceOperation::ReadPage)?;
+        self.authorization
+            .require_capability(&ctx, Capability::ContextRead)?;
         self.require_owned_session(&ctx, &session)?;
         if let Some(answer) = self.inner.pages.context().ask(&page, &description) {
             self.inner

@@ -10,6 +10,10 @@ fn feature_support_distinguishes_engine_specific_options() {
         firefox.features,
         &[
             EngineFeature::ViewportScreenshot,
+            EngineFeature::FullPageScreenshot,
+            EngineFeature::ClippedScreenshot,
+            EngineFeature::HttpOnlyCookieWrite,
+            EngineFeature::HttpOnlyCookieDelete,
             EngineFeature::NetworkQuiet,
             EngineFeature::JavaScriptEvaluation,
         ]
@@ -20,10 +24,10 @@ fn feature_support_distinguishes_engine_specific_options() {
     assert!(chromium
         .capabilities()
         .contains(&"engine:chromium:captureScreenshot.fullPage".into()));
-    assert!(!firefox
+    assert!(firefox
         .capabilities()
         .iter()
-        .any(|name| name.contains("httpOnly") || name.contains("Emulation")));
+        .any(|name| name.contains("httpOnly")));
 }
 
 #[test]

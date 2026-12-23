@@ -43,6 +43,7 @@ pub(crate) fn protected_router() -> Router<AppState> {
             get(form_snapshot),
         )
         .route("/v1/commands", post(submit_command))
+        .route("/v1/workflows/run", post(workflow_run))
         .route("/v1/context/ask", get(context_ask))
         .route("/v1/context/neighbors", get(context_neighbors))
         .route("/v1/context/site/{key}", get(context_site))
@@ -248,6 +249,59 @@ async fn form_snapshot(
     request
         .runtime
         .form_snapshot(request.context, session, page, query.max_controls)
+        .await
+        .map(Json)
+        .map_err(ProtocolError::from)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunBody {
+    session_id: types::SessionId,
+    page_id: types::PageId,
+    workflow: String,
+    #[serde(default)]
+    inputs: serde_json::Value,
+    #[serde(default)]
+    workflow_id: Option<types::WorkflowId>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn workflow_run(
+    State(state): State<AppState>,
+    Extension(request): Extension<AuthenticatedRequest>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<serde_json::Value>, ProtocolError> {
+    request
+        .runtime
+        .authorize_operation(request.context.clone(), InterfaceOperation::SubmitCommand)
+        .await
+        .map_err(ProtocolError::from)?;
+    let input: WorkflowRunBody = parse_json(body, &request.context.correlation_id)?;
+    let server = state
+        .mcp_servers
+        .get_or_create(&state, request.handle)
+        .await;
+    let mut arguments = serde_json::json!({
+        "sessionId": input.session_id,
+        "pageId": input.page_id,
+        "workflow": input.workflow,
+        "inputs": if input.inputs.is_null() { serde_json::json!({}) } else { input.inputs },
+    });
+    if let Some(workflow_id) = input.workflow_id {
+        arguments["workflowId"] = serde_json::json!(workflow_id);
+    }
+    if let Some(run_id) = input.run_id {
+        arguments["runId"] = serde_json::json!(run_id);
+    }
+    if let Some(from) = input.from {
+        arguments["from"] = serde_json::json!(from);
+    }
+    server
+        .run_http_workflow(request.context, arguments)
         .await
         .map(Json)
         .map_err(ProtocolError::from)
@@ -1143,6 +1197,7 @@ pub(crate) async fn validate_request_boundary(
             (&Method::POST, "/v1/sessions")
                 | (&Method::POST, "/v1/pages")
                 | (&Method::POST, "/v1/commands")
+                | (&Method::POST, "/v1/workflows/run")
                 | (&Method::POST, "/v1/checkpoints")
                 | (&Method::POST, "/v1/principals")
                 | (&Method::POST, "/v1/jobs")

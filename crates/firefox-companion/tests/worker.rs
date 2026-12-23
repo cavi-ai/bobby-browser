@@ -791,6 +791,7 @@ fn observation() -> ExtensionObservation {
         }],
         html: Some("<main>Observed text</main>".into()),
         controls_truncated: false,
+        visible_text_truncated: false,
         redacted_fields: Vec::new(),
     }
 }
@@ -808,11 +809,12 @@ async fn worker(bidi: Arc<FakeBidi>, observer: Arc<FakeObserver>) -> FirefoxComp
 }
 
 #[tokio::test]
-async fn unsupported_firefox_configuration_names_the_operation_before_browser_calls() {
-    let bidi = FakeBidi::new(Vec::new());
+async fn firefox_focus_and_media_emulation_fail_without_changing_the_page() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
-    let before = bidi.calls.lock().await.len();
     let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let before = bidi.calls().await.len();
     let focus = worker_pool::PageConfigurationEngine::set_focus_emulation(
         &worker,
         &page,
@@ -830,15 +832,10 @@ async fn unsupported_firefox_configuration_names_the_operation_before_browser_ca
     )
     .await
     .unwrap_err();
-    for (error, operation) in [(focus, "setFocusEmulation"), (media, "setEmulatedMedia")] {
-        assert_eq!(error.code, ErrorCode::BrowserCommandFailed);
-        assert!(!error.retryable);
-        assert!(
-            error.message.contains(operation) && error.message.contains("Chromium"),
-            "{error:?}"
-        );
-    }
-    assert_eq!(bidi.calls.lock().await.len(), before);
+    assert_eq!(focus.code, ErrorCode::BrowserCommandFailed);
+    assert_eq!(media.code, ErrorCode::BrowserCommandFailed);
+    assert!(!focus.retryable && !media.retryable);
+    assert_eq!(bidi.calls().await.len(), before);
 }
 
 #[tokio::test]
@@ -850,7 +847,12 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
         &worker,
         &PageId::new(),
         &types::CaptureScreenshotCommand {
-            mode: types::ScreenshotMode::FullPage,
+            mode: types::ScreenshotMode::Element {
+                target: Box::new(types::TargetSpec {
+                    css: Some("#go".into()),
+                    ..Default::default()
+                }),
+            },
             max_edge: None,
         },
     )
@@ -867,37 +869,77 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
 }
 
 #[tokio::test]
-async fn firefox_http_only_cookie_deletion_refuses_before_any_cookie_write() {
+async fn firefox_http_only_cookie_deletion_uses_storage_delete() {
     let cookies = json!({"cookies":[
         {"name":"normal","domain":"example.test","path":"/","value":{"type":"string","value":"public"}},
         {"name":"session","domain":"example.test","path":"/","httpOnly":true,"value":{"type":"string","value":"private"}}
     ]});
-    let bidi = FakeBidi::new(vec![Ok(json!({"context":"cookies"})), Ok(cookies)]);
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context":"cookies"})),
+        Ok(cookies.clone()),
+        Ok(json!({})),
+        Ok(json!({"cookies":[cookies["cookies"][0].clone()]})),
+    ]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let page = PageId::new();
     worker.open_page(page.clone()).await.unwrap();
-    let before = bidi.calls.lock().await.len();
-    let error = worker_pool::WebStateEngine::delete_cookies(
+    let evidence = worker_pool::WebStateEngine::delete_cookies(
         &worker,
         &page,
         &types::DeleteCookiesCommand {
             urls: vec![],
-            names: vec!["normal".into(), "session".into()],
+            names: vec!["session".into()],
         },
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert!(error.message.contains("HttpOnly") && error.message.contains("Chromium"));
-    assert!(!error.retryable);
-    let calls = bidi.calls.lock().await;
+    .unwrap();
+    let deletes: Vec<_> = bidi
+        .calls()
+        .await
+        .into_iter()
+        .filter(|call| call.method == "storage.deleteCookies")
+        .collect();
+    assert_eq!(deletes.len(), 1);
     assert_eq!(
-        calls[before..]
-            .iter()
-            .map(|call| call.method.as_str())
-            .collect::<Vec<_>>(),
-        ["storage.getCookies"]
+        deletes[0].params,
+        json!({
+            "filter": {"name":"session", "domain":"example.test", "path":"/"},
+            "partition": {"type":"context", "context":"cookies"},
+        })
     );
+    assert!(
+        matches!(&evidence[..], [Evidence::CookieState { cookies, .. }] if cookies.len() == 1 && cookies[0].name == "normal")
+    );
+}
+
+#[tokio::test]
+async fn firefox_cookie_writes_send_one_bidi_command_per_cookie() {
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context":"cookies"})),
+        Ok(json!({})),
+        Ok(json!({})),
+        Ok(json!({"cookies":[]})),
+    ]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let command = serde_json::from_value(json!({"cookies": [
+        {"name":"theme", "value":"blue", "url":"https://example.test/"},
+        {"name":"session", "value":"example", "url":"https://example.test/", "httpOnly":true}
+    ]}))
+    .unwrap();
+    worker_pool::WebStateEngine::set_cookies(&worker, &page, &command)
+        .await
+        .unwrap();
+    let calls = bidi.calls().await;
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.method == "storage.setCookie")
+        .collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].params["cookie"]["name"], "theme");
+    assert_eq!(writes[1].params["cookie"]["httpOnly"], true);
+    assert_eq!(writes[1].params["partition"]["context"], "cookies");
 }
 
 #[tokio::test]
@@ -3348,6 +3390,7 @@ async fn framed_select_control_action_is_denied_before_dispatch() {
                         ordinal: None,
                     }],
                     shadow_path: Vec::new(),
+                    snapshot_ref: None,
                 },
                 action: ControlAction::SelectOne {
                     value: "United States".into(),
@@ -4436,6 +4479,48 @@ async fn semantic_inspect_text_contains_matches_visible_page_text() {
     assert!(evidence.iter().any(|item| matches!(
         item,
         Evidence::Inspection { text, .. } if text.contains("Saved Ada Lovelace")
+    )));
+}
+
+#[tokio::test]
+async fn whole_page_inspect_lists_filled_fields_and_reports_truncation() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let mut observed = observation();
+    observed.visible_text = "Hello".into();
+    observed.visible_text_truncated = true;
+    observed.controls = vec![ExtensionControl {
+        css_path: "#email".into(),
+        test_id: None,
+        role: Some("textbox".into()),
+        name: Some("Email".into()),
+        label: Some("Email".into()),
+        value: Some("ada@example.test".into()),
+        attributes: BTreeMap::from([("type".into(), "email".into())]),
+        disabled: false,
+    }];
+    let worker = worker(bidi, FakeObserver::new(observed)).await;
+    let page = PageId::new();
+    worker_pool::tabs_or_default(worker.tabs())
+        .open_page(page.clone())
+        .await
+        .unwrap();
+
+    let evidence = worker_pool::observation_or_default(worker.observation())
+        .inspect(
+            &page,
+            &InspectCommand {
+                selector: None,
+                target: None,
+                include_html: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(evidence.iter().any(|item| matches!(
+        item,
+        Evidence::Inspection { text, truncated, .. }
+            if *truncated && text.contains("Form field values:") && text.contains("Email: \"ada@example.test\"")
     )));
 }
 

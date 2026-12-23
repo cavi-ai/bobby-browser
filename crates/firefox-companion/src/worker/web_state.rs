@@ -1,5 +1,5 @@
 //! Cookie reads, writes, and deletion for the Firefox worker.
-use super::{driver_error, js_string, now_unix_seconds, FirefoxCompanionWorker};
+use super::{driver_error, FirefoxCompanionWorker};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use types::{CommandError, ErrorCode, Evidence, PageId};
@@ -11,8 +11,14 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &types::GetCookiesCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        self.context(page_id).await?;
-        let response = self.transport.send("storage.getCookies", json!({})).await?;
+        let context = self.context(page_id).await?;
+        let response = self
+            .transport
+            .send(
+                "storage.getCookies",
+                json!({"partition": {"type": "context", "context": context}}),
+            )
+            .await?;
         let cookies = response
             .get("cookies")
             .and_then(Value::as_array)
@@ -84,28 +90,45 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
                 false,
             ));
         }
-        if command.cookies.iter().any(|cookie| cookie.http_only) {
-            return Err(driver_error(
-                ErrorCode::InvalidRequest,
-                "httpOnly cookies cannot be honored on this Firefox build (storage.setCookies is unsupported); refused rather than downgraded",
-                false,
-            ));
-        }
+        let mut cookies = Vec::new();
         for cookie in &command.cookies {
-            let mut assignment = format!("{}={}", cookie.name, cookie.value);
-            assignment.push_str(&format!("; path={}", cookie.path.as_deref().unwrap_or("/")));
-            if cookie.secure {
-                assignment.push_str("; secure");
-            }
+            let parsed = url::Url::parse(&cookie.url).map_err(|_| {
+                driver_error(
+                    ErrorCode::InvalidRequest,
+                    "cookie url must be an absolute URL",
+                    false,
+                )
+            })?;
+            let domain = parsed.host_str().ok_or_else(|| {
+                driver_error(
+                    ErrorCode::InvalidRequest,
+                    "cookie url must include a host",
+                    false,
+                )
+            })?;
+            let mut record = json!({
+                "name": cookie.name,
+                "value": {"type": "string", "value": cookie.value},
+                "domain": domain,
+                "path": cookie.path.as_deref().unwrap_or("/"),
+                "secure": cookie.secure,
+                "httpOnly": cookie.http_only,
+            });
             if let Some(same_site) = &cookie.same_site {
-                assignment.push_str(&format!("; samesite={same_site}"));
+                record["sameSite"] = json!(same_site);
             }
             if let Some(expires) = cookie.expires_unix {
-                let max_age = (expires - now_unix_seconds()).max(0.0) as u64;
-                assignment.push_str(&format!("; max-age={max_age}"));
+                record["expiry"] = json!(expires as i64);
             }
-            let statement = format!("document.cookie = {}", js_string(&assignment));
-            self.evaluate_page_script(&context, &statement).await?;
+            cookies.push(record);
+        }
+        for cookie in cookies {
+            self.transport
+                .send(
+                    "storage.setCookie",
+                    json!({"cookie": cookie, "partition": {"type": "context", "context": context}}),
+                )
+                .await?;
         }
         worker_pool::WebStateEngine::get_cookies(
             self,
@@ -138,26 +161,19 @@ impl worker_pool::WebStateEngine for FirefoxCompanionWorker {
         let Some(Evidence::CookieState { cookies, .. }) = current.first() else {
             return Ok(current);
         };
-        if cookies.iter().any(|cookie| {
-            cookie.http_only && (command.names.is_empty() || command.names.contains(&cookie.name))
-        }) {
-            return Err(driver_error(ErrorCode::InvalidRequest, "Firefox cannot delete HttpOnly cookies through document.cookie; select Chromium for this operation", false));
-        }
         for cookie in cookies {
             if !command.names.is_empty() && !command.names.contains(&cookie.name) {
                 continue;
             }
-            self.evaluate_page_script(
-                &context,
-                &format!(
-                    "document.cookie = {}",
-                    js_string(&format!(
-                        "{}=; path={}; expires=Thu, 01 Jan 1970 00:00:00 GMT",
-                        cookie.name, cookie.path,
-                    )),
-                ),
-            )
-            .await?;
+            self.transport
+                .send(
+                    "storage.deleteCookies",
+                    json!({
+                        "filter": {"name": cookie.name, "domain": cookie.domain, "path": cookie.path},
+                        "partition": {"type": "context", "context": context},
+                    }),
+                )
+                .await?;
         }
         worker_pool::WebStateEngine::get_cookies(
             self,

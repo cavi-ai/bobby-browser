@@ -5,7 +5,11 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use interface_core::{canonical_sha256, IdempotencyReservation, InterfaceResult, RetainedOutcome};
 use serde_json::Map;
+use types::{
+    InterfaceError, InterfaceErrorCode, InterfaceOperation, RequestContext, WireTimestamp,
+};
 
 use super::workflow_outcome::{Run, Stop};
 use super::*;
@@ -51,13 +55,31 @@ struct FileRun {
     stopped_at: Option<usize>,
 }
 
+#[derive(Clone, serde::Serialize)]
+pub(super) struct HttpWorkflowOutcome(Value);
+
+impl RetainedOutcome for HttpWorkflowOutcome {
+    fn releases_reservation(&self) -> bool {
+        false
+    }
+
+    fn safety_relevant(&self) -> bool {
+        self.uncertain()
+    }
+
+    fn uncertain(&self) -> bool {
+        self.0["status"] == "needsReconciliation"
+    }
+}
+
 pub(super) struct StoredRun {
     run_id: String,
     workflow: String,
     workflow_id: types::WorkflowId,
     session_id: types::SessionId,
     page_id: types::PageId,
-    generation: u64,
+    // HTTP runs are bound to the authenticated server, independent of MCP handshakes.
+    pub(super) generation: Option<u64>,
     details_id: uuid::Uuid,
     replay_blocked: bool,
     // Store the serialized, redacted result once, both for detail reads and
@@ -143,6 +165,104 @@ struct Frame<'a> {
 type Boxed<'a> = Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
 
 impl Server {
+    /// Run the same workflow as the MCP tool with the authenticated HTTP request's
+    /// deadline. Its idempotency key identifies the whole run, not any one step.
+    pub async fn run_http_workflow(
+        &self,
+        mut context: RequestContext,
+        arguments: Value,
+    ) -> InterfaceResult<Value> {
+        let operation = InterfaceOperation::SubmitCommand;
+        self.authorization.authorize(&context, operation)?;
+        for capability in required_capabilities("workflow_run").expect("registered tool") {
+            self.authorization
+                .require_capability(&context, *capability)?;
+        }
+        let correlation_id = context.correlation_id.clone();
+        let request_error = |code, message: &str| InterfaceError {
+            code,
+            layer: types::ErrorLayer::Interface,
+            message: message.to_owned(),
+            correlation_id: correlation_id.clone(),
+            command_id: None,
+            retryable: false,
+            retry_after_ms: None,
+            reconciliation_required: false,
+            required_capability: None,
+        };
+        let permit = if let Some(key) = context.idempotency_key.take() {
+            let digest = canonical_sha256(&arguments).map_err(|_| {
+                request_error(
+                    InterfaceErrorCode::InvalidRequest,
+                    "invalid workflow arguments",
+                )
+            })?;
+            match self
+                .http_workflow_requests
+                .reserve(
+                    context.principal_id.clone(),
+                    key,
+                    operation,
+                    digest,
+                    WireTimestamp::now(),
+                    context.deadline,
+                    correlation_id.clone(),
+                )
+                .await?
+            {
+                IdempotencyReservation::Replay(outcome) => return Ok(outcome.0),
+                IdempotencyReservation::Acquired(permit) => Some(permit),
+            }
+        } else {
+            None
+        };
+        let params = json!({"name": "workflow_run", "arguments": arguments});
+        let response = HTTP_WORKFLOW_CONTEXT
+            .scope(
+                context,
+                self.call_tool(Value::Null, params, self.operational_metrics.as_ref()),
+            )
+            .await;
+        if let Some(mut error) = response
+            .pointer("/error/data/interfaceError")
+            .and_then(|error| serde_json::from_value::<InterfaceError>(error.clone()).ok())
+        {
+            if let Some(permit) = permit {
+                self.http_workflow_requests.abandon(permit).await;
+            }
+            error.correlation_id = correlation_id;
+            return Err(error);
+        }
+        if let Some(error) = response.get("error") {
+            if let Some(permit) = permit {
+                self.http_workflow_requests.abandon(permit).await;
+            }
+            return Err(request_error(
+                InterfaceErrorCode::InvalidRequest,
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workflow run failed"),
+            ));
+        }
+        let result = response
+            .pointer("/result/structuredContent")
+            .cloned()
+            .ok_or_else(|| {
+                request_error(InterfaceErrorCode::Internal, "workflow returned no result")
+            })?;
+        if let Some(permit) = permit {
+            self.http_workflow_requests
+                .finish(
+                    permit,
+                    HttpWorkflowOutcome(result.clone()),
+                    WireTimestamp::now(),
+                )
+                .await?;
+        }
+        Ok(result)
+    }
+
     /// One tool call with the run's scope added where the tool takes it.
     async fn run_tool(&self, frame: &Frame<'_>, tool: &str, arguments: Value) -> Value {
         if frame.calls.fetch_add(1, Ordering::SeqCst) >= workflows::MAX_RUN_CALLS {
@@ -484,7 +604,10 @@ impl Server {
             Ok(input) => input,
             Err(()) => return invalid_params_reason(id, "malformedArguments"),
         };
-        let generation = self.workflow_handles.generation();
+        let generation = HTTP_WORKFLOW_CONTEXT
+            .try_with(|_| ())
+            .is_err()
+            .then(|| self.workflow_handles.generation());
         let calls = AtomicUsize::new(0);
         let builtin = NamedWorkflow::parse(&input.workflow);
         let resume = match (&input.run_id, &input.from) {
@@ -570,7 +693,7 @@ impl Server {
         id: Value,
         input: &WorkflowRunArgs,
         workflow_id: types::WorkflowId,
-        generation: u64,
+        generation: Option<u64>,
         run: FileRun,
     ) -> Value {
         let FileRun {
@@ -627,7 +750,7 @@ impl Server {
         &self,
         input: &WorkflowRunArgs,
         run_id: &str,
-        generation: u64,
+        generation: Option<u64>,
     ) -> Result<Arc<StoredRun>, String> {
         let runs = self.workflow_runs.lock().expect("workflow runs lock");
         let stored = runs
@@ -702,7 +825,10 @@ impl Server {
 
     fn store_run(&self, run: StoredRun) -> bool {
         let mut runs = self.workflow_runs.lock().expect("workflow runs lock");
-        if run.generation != self.workflow_handles.generation() {
+        if run
+            .generation
+            .is_some_and(|generation| generation != self.workflow_handles.generation())
+        {
             return false;
         }
         runs.retain(|stored| stored.run_id != run.run_id);
@@ -727,7 +853,7 @@ impl Server {
         let runs = self.workflow_runs.lock().expect("workflow runs lock");
         runs.iter()
             .rev()
-            .find(|run| run.generation == generation && *run.content == encoded)
+            .find(|run| run.generation == Some(generation) && *run.content == encoded)
             .map(|run| format!("{DETAILS_PREFIX}{}/0", run.details_id))
     }
 
@@ -745,7 +871,9 @@ impl Server {
             .lock()
             .expect("workflow runs lock")
             .iter()
-            .find(|run| run.details_id == id && run.generation == generation)
+            .find(|run| {
+                run.details_id == id && run.generation.is_none_or(|value| value == generation)
+            })
             .cloned()?;
         let text = &run.content;
         if start >= text.len() || !text.is_char_boundary(start) {

@@ -20,7 +20,8 @@ documentedVersion: {{PRODUCT_VERSION}}
 | POST | `/v1/pages` | Open a page | `page:write` |
 | GET | `/v1/sessions/{session}/pages/{page}/forms` | Form snapshot | `page:read` |
 | POST | `/v1/commands` | Submit a command envelope | `browser:mutate`, plus the command's own capability |
-| GET | `/v1/context/ask` | Locate a described control | `context:read` |
+| POST | `/v1/workflows/run` | Run a named workflow | `browser:mutate`, `intent:execute` |
+| GET | `/v1/context/ask` | Locate a described control | `page:read`, `context:read` |
 | GET | `/v1/context/neighbors` | Remembered controls around a target | `context:read` |
 | GET | `/v1/context/site/{key}` | Remembered structure for a site | `context:read` |
 | POST | `/v1/checkpoints` | Save a checkpoint | `recovery:write` |

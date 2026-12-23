@@ -32,6 +32,7 @@ mod command_trace;
 mod impact;
 mod interface;
 mod request_trace;
+mod snapshot_refs;
 pub mod workflow;
 
 pub use impact::{PageImpact, RestartImpact, SessionImpact};
@@ -147,6 +148,7 @@ pub struct RuntimeService {
     started_at: std::time::Instant,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     page_actions: PageActionLocks,
+    snapshot_refs: snapshot_refs::SnapshotRefs,
     serialized_response_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Nodes this runtime can reach. Empty by default, so a `RuntimeService`
     /// built without configuration resolves no node for any session.
@@ -275,6 +277,7 @@ impl RuntimeService {
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             page_actions: PageActionLocks::default(),
+            snapshot_refs: snapshot_refs::SnapshotRefs::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -301,6 +304,7 @@ impl RuntimeService {
             started_at: std::time::Instant::now(),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             page_actions: PageActionLocks::default(),
+            snapshot_refs: snapshot_refs::SnapshotRefs::default(),
             serialized_response_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -942,6 +946,17 @@ impl RuntimeService {
         vision_capability_ok: bool,
         one_shot_session_ok: bool,
     ) -> CommandOutcome {
+        let mut envelope = envelope;
+        if let Err(error) = self
+            .snapshot_refs
+            .resolve_command(envelope.page_id.as_ref(), &mut envelope.command)
+        {
+            return CommandOutcome::Failed {
+                command_id: envelope.command_id,
+                error,
+                evidence: Vec::new(),
+            };
+        }
         // Authoritative deny-by-default gate for `EvaluateJavaScript`.
         // The session must have opted in (`ExecutionPolicy.javascript_evaluation ==
         // true`) or the command is refused here, before reaching `self.pages.execute`
@@ -1082,7 +1097,7 @@ impl RuntimeService {
             && envelope.page_id.is_some()
             && self.recovery.is_some()
             && self.workers.is_some();
-        let outcome = if ladder_ready {
+        let mut outcome = if ladder_ready {
             // Godmode path: the command runs under the ZigZagZig recovery
             // ladder with the session's proven gate. A ladder-construction
             // failure is a plain command failure, never a silent bypass.
@@ -1137,6 +1152,12 @@ impl RuntimeService {
                 }
                 None => {}
             }
+        }
+        if let CommandOutcome::Completed { evidence, .. }
+        | CommandOutcome::NeedsReconciliation { evidence, .. }
+        | CommandOutcome::Restarted { evidence, .. } = &mut outcome
+        {
+            snapshot_refs::remember_snapshot(&self.snapshot_refs, evidence);
         }
         outcome
     }

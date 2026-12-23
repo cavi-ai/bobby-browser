@@ -150,6 +150,9 @@ pub struct ExtensionObservation {
     /// visible controls.
     #[serde(default)]
     pub controls_truncated: bool,
+    /// The page-side visible-text walk stopped at a bound.
+    #[serde(default)]
+    pub visible_text_truncated: bool,
     /// Kinds of page-derived field the companion replaced with `[redacted]`
     /// (never their values). Set by the companion, never read from the page.
     #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
@@ -4970,7 +4973,7 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
                     title: observation.title,
                     text: observation.visible_text,
                     html: observation.html,
-                    truncated: false,
+                    truncated: observation.visible_text_truncated,
                 },
                 self.evidence(InteractionPath::ExtensionApi),
             ]));
@@ -5023,6 +5026,11 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         } else {
             observation.visible_text.clone()
         };
+        let text = if command.selector.is_none() && command.target.is_none() {
+            append_firefox_form_values(text, &observation.controls)
+        } else {
+            text
+        };
         Ok(self.with_redaction_diagnostics(vec![
             Evidence::Inspection {
                 selector: command.selector.clone().or_else(|| {
@@ -5035,7 +5043,7 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
                 title: observation.title,
                 text,
                 html: observation.html,
-                truncated: false,
+                truncated: observation.visible_text_truncated,
             },
             self.evidence(InteractionPath::ExtensionApi),
         ]))
@@ -6204,13 +6212,46 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &CaptureScreenshotCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        if !matches!(command.mode, ScreenshotMode::Viewport) {
-            return Err(driver_error(
-                ErrorCode::InvalidRequest,
-                "Firefox currently supports viewport screenshots only",
-                false,
-            ));
-        }
+        let (origin, clip) = match &command.mode {
+            ScreenshotMode::Viewport => ("viewport", None),
+            ScreenshotMode::FullPage => ("document", None),
+            ScreenshotMode::Clip {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if ![x, y, width, height]
+                    .into_iter()
+                    .all(|value| value.is_finite() && *value >= 0.0)
+                    || *width == 0.0
+                    || *height == 0.0
+                {
+                    return Err(driver_error(
+                        ErrorCode::InvalidRequest,
+                        "clip screenshot bounds must be finite and positive",
+                        false,
+                    ));
+                }
+                (
+                    "viewport",
+                    Some(json!({
+                        "type": "box",
+                        "x": x,
+                        "y": y,
+                        "width": width,
+                        "height": height,
+                    })),
+                )
+            }
+            ScreenshotMode::Element { .. } => {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    "Firefox currently supports viewport, full-page and clip screenshots",
+                    false,
+                ));
+            }
+        };
         let session_id = self.session_id.as_ref().ok_or_else(|| {
             driver_error(
                 ErrorCode::ScreenshotCaptureFailed,
@@ -6246,12 +6287,13 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             });
+        let mut params = json!({"context": context, "origin": origin});
+        if let Some(clip) = clip {
+            params["clip"] = clip;
+        }
         let response = self
             .transport
-            .send(
-                "browsingContext.captureScreenshot",
-                json!({"context": context, "origin": "viewport"}),
-            )
+            .send("browsingContext.captureScreenshot", params)
             .await?;
         let encoded = response
             .get("data")
@@ -6452,30 +6494,6 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
 
 #[async_trait]
 impl worker_pool::PageConfigurationEngine for FirefoxCompanionWorker {
-    async fn set_focus_emulation(
-        &self,
-        _page_id: &PageId,
-        _command: &types::SetFocusEmulationCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        Err(driver_error(
-            ErrorCode::BrowserCommandFailed,
-            "Firefox does not support setFocusEmulation; select Chromium for this operation",
-            false,
-        ))
-    }
-
-    async fn set_emulated_media(
-        &self,
-        _page_id: &PageId,
-        _command: &types::SetEmulatedMediaCommand,
-    ) -> Result<Vec<Evidence>, CommandError> {
-        Err(driver_error(
-            ErrorCode::BrowserCommandFailed,
-            "Firefox does not support setEmulatedMedia; select Chromium for this operation",
-            false,
-        ))
-    }
-
     async fn emulate(
         &self,
         page_id: &PageId,
@@ -6707,6 +6725,7 @@ mod observation_redaction_tests {
             controls,
             html: None,
             controls_truncated: false,
+            visible_text_truncated: false,
             redacted_fields: Vec::new(),
         }
     }
@@ -7215,6 +7234,59 @@ fn validate_observation(observation: &mut ExtensionObservation) -> Result<(), Co
     }
     observation.redacted_fields = kinds.into_iter().collect();
     Ok(())
+}
+
+fn append_firefox_form_values(mut text: String, controls: &[ExtensionControl]) -> String {
+    let mut lines = Vec::new();
+    for control in controls {
+        if lines.len() == 50 {
+            break;
+        }
+        let Some(value) = control
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if value == "[redacted]" {
+            continue;
+        }
+        let kind = control
+            .attributes
+            .get("type")
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(kind.as_str(), "password" | "hidden" | "file") {
+            continue;
+        }
+        let name = control
+            .name
+            .as_deref()
+            .or(control.label.as_deref())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || names_credential_field(name) {
+            continue;
+        }
+        if worker_pool::secret_material::contains_secret_material(value) {
+            continue;
+        }
+        lines.push(format!("{name}: \"{value}\""));
+    }
+    if lines.is_empty() {
+        return text;
+    }
+    if !text.is_empty() {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str("Form field values:");
+    for line in lines {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
 }
 
 /// Page text the companion must not forward: disclosed secret material, or
@@ -8107,36 +8179,6 @@ impl FirefoxCompanionWorker {
         })
     }
 
-    /// Bounded, server-generated statement execution for operations Firefox
-    /// BiDi does not cover on this build (cookie mutation). Statements must be
-    /// built from validated parameters only, never from caller strings.
-    async fn evaluate_page_script(
-        &self,
-        context: &str,
-        expression: &str,
-    ) -> Result<(), CommandError> {
-        let response = self
-            .transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": expression,
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await?;
-        if let Some(exception) = response.get("exceptionDetails") {
-            return Err(driver_error(
-                ErrorCode::BrowserCommandFailed,
-                format!("Firefox cookie statement failed: {exception}"),
-                false,
-            ));
-        }
-        Ok(())
-    }
-
     /// Whether a frame from another origin holds focus or covers a page
     /// control; with `focus`, an unfocused one is focused so a key reaches it.
     async fn frame_overlay_found(&self, context: &str, focus: bool) -> Result<bool, CommandError> {
@@ -8168,6 +8210,7 @@ impl FirefoxCompanionWorker {
 /// JSON string serialization is a complete JS string-literal escape: the
 /// hand-rolled version escaped only `\` and `"`, so a cookie name/value with
 /// `;` or a newline could inject attributes or break the statement.
+#[cfg_attr(not(test), allow(dead_code))]
 fn js_string(value: &str) -> String {
     serde_json::to_string(value).expect("serializing a &str cannot fail")
 }

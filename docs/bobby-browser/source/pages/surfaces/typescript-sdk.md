@@ -51,6 +51,7 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with the 
 | `openPage(input, options?)` | `POST /v1/pages` |
 | `formSnapshot(sessionId, pageId, {maxControls}?)` | `GET /v1/sessions/{session}/pages/{page}/forms` |
 | `submit(envelope, options?)` | `POST /v1/commands` |
+| `workflowRun(input, options?)` | `POST /v1/workflows/run` |
 | `contextAsk`, `contextNeighbors`, `contextSite` | `GET /v1/context/*` |
 | `checkpoint(input, options?)` | `POST /v1/checkpoints` |
 | `recoveryStatus(workflowId)` | `GET /v1/recovery/{id}` |

@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 use interface_core::AuthorityStore;
 use jiff::SignedDuration as Duration;
@@ -302,6 +302,7 @@ fn invalid_email() -> types::FormControl {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         }),
         control_kind: types::FormControlKind::Email,
         accessible_name: Some("Email".into()),
@@ -729,20 +730,44 @@ fn textbox_candidate() -> dom_engine::Candidate {
     }
 }
 
-/// `observationOutcome.commandId`/`attemptId` are minted fresh by every
-/// `AccessibilitySnapshot` submission -- `postState`'s included -- so they
-/// are normalized out before the equality check: the claim under test is
-/// that `postState` carries the same compact *content* a fresh
-/// `workflow_observe` would, not the same command identity.
-fn without_call_identity(mut value: Value) -> Value {
+fn take_snapshot_refs(nodes: &mut [Value], refs: &mut BTreeSet<String>) {
+    for node in nodes {
+        let node = node.as_object_mut().expect("accessibility node object");
+        if let Some(reference) = node.remove("snapshotRef") {
+            assert!(refs.insert(
+                reference
+                    .as_str()
+                    .expect("snapshot reference string")
+                    .into()
+            ));
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            take_snapshot_refs(children, refs);
+        }
+    }
+}
+
+/// Every accessibility capture has its own command and snapshot identities.
+fn observation_content(mut value: Value) -> (Value, BTreeSet<String>) {
+    let mut refs = BTreeSet::new();
     if let Some(object) = value
         .get_mut("observationOutcome")
         .and_then(Value::as_object_mut)
     {
         object.remove("commandId");
         object.remove("attemptId");
+        if let Some(evidence) = object.get_mut("evidence").and_then(Value::as_array_mut) {
+            for item in evidence {
+                if item["kind"] == "accessibilitySnapshot" {
+                    take_snapshot_refs(
+                        item["nodes"].as_array_mut().expect("snapshot nodes"),
+                        &mut refs,
+                    );
+                }
+            }
+        }
     }
-    value
+    (value, refs)
 }
 
 /// Asserts `response`'s `structuredContent.postState` is present and equals
@@ -778,11 +803,16 @@ async fn assert_post_state_matches_fresh_observe(
         json!({"sessionId":session_id,"pageId":page_id,"workflowId":workflow_id}),
     )
     .await;
+    let (post_content, post_refs) = observation_content(post_state);
+    let (observed_content, observed_refs) =
+        observation_content(observed["result"]["structuredContent"].clone());
     assert_eq!(
-        without_call_identity(post_state),
-        without_call_identity(observed["result"]["structuredContent"].clone()),
+        post_content, observed_content,
         "postState must equal a fresh workflow_observe for the same page: {response} vs {observed}"
     );
+    assert!(!post_refs.is_empty());
+    assert_eq!(post_refs.len(), observed_refs.len());
+    assert!(post_refs.is_disjoint(&observed_refs));
 }
 
 #[tokio::test]

@@ -376,7 +376,7 @@ paths:
       tags: [context]
       summary: Ask where a control is
       description: >-
-        Requires `context:read`. Same answer contract as MCP `context_ask`:
+        Requires `page:read` and `context:read`. Same answer contract as MCP `context_ask`:
         a bound target and confidence, or `null` when the context does not
         know. Answers are marked live (generation) or remembered (persisted).
       parameters:
@@ -488,6 +488,50 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /v1/workflows/run:
+    post:
+      operationId: workflowRun
+      tags: [commands]
+      summary: Run a named workflow
+      description: Requires `browser:mutate` and `intent:execute`. Same contract as MCP `workflow_run`.
+      parameters:
+        - $ref: "#/components/parameters/Authorization"
+        - $ref: "#/components/parameters/InterfaceVersion"
+        - $ref: "#/components/parameters/CorrelationId"
+        - $ref: "#/components/parameters/Deadline"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, pageId, workflow]
+              properties:
+                sessionId: { type: string, format: uuid }
+                pageId: { type: string, format: uuid }
+                workflow: { type: string }
+                inputs: { type: object }
+                workflowId: { type: string, format: uuid }
+                runId: { type: string }
+                from: { type: string }
+      responses:
+        "200":
+          description: Workflow result
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/DeadlineExceeded"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/InvalidRequest"
+        "422":
+          $ref: "#/components/responses/InvalidRequest"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   /v1/commands:

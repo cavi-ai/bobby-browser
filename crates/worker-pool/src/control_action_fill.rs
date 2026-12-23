@@ -589,6 +589,7 @@ mod tests {
             ordinal: None,
             frame_path: Vec::new(),
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         }
     }
 

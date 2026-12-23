@@ -193,6 +193,7 @@ mod hop_tests {
                 ordinal: None,
             }],
             shadow_path: Vec::new(),
+            snapshot_ref: None,
         };
         let spec = control_target_spec(&target);
         assert_eq!(spec.accessible_name.as_deref(), Some(""));
