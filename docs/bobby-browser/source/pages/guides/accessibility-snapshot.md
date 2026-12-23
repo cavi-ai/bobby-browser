@@ -35,6 +35,7 @@ Each node is `{role, name, children?}`. Form controls add optional state:
 | `autocomplete` | Autocomplete token |
 | `valueMin`, `valueMax` | Range bounds |
 | `target` | `{role, accessibleName, ordinal?}` for actionable nodes |
+| `snapshotRef` | Short ref such as `e1`. Pass `target: {"snapshotRef":"e1"}` on a later action |
 
 A snapshot can show `"[redacted]"` in place of masked field values or text recognized as credentials. Over MCP, a snapshot that contains this marker also carries `redactionReason`. Redaction depends on what the browser exposes and what the runtime recognizes.
 
@@ -44,7 +45,7 @@ A snapshot nested in a compact MCP result, such as `postState`, keeps the first 
 
 ## Use a target
 
-Pass it unchanged:
+Pass it unchanged, or pass the node's `snapshotRef`:
 
 ```json
 {"name": "type_text", "arguments": {
@@ -53,6 +54,15 @@ Pass it unchanged:
   "value": "555-0100"
 }}
 ```
+
+```json
+{"name": "click", "arguments": {
+  "workflowHandle": "wf_0123456789abcdef0123456789abcdef",
+  "target": {"snapshotRef": "e1"}
+}}
+```
+
+A `snapshotRef` is valid only for the latest snapshot of that page.
 
 Over HTTP, a primitive command still has a `selector` field. Send `selector: ""` next to `target`.
 

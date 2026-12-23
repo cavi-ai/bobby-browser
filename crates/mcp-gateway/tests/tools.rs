@@ -2464,6 +2464,103 @@ async fn page_read_can_observe_an_owned_page_without_browser_mutation() {
 }
 
 #[tokio::test]
+async fn click_by_snapshot_ref_hits_the_same_node_as_the_role_target() {
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-0000000000e1")),
+            [
+                Capability::SessionRead,
+                Capability::SessionWrite,
+                Capability::PageRead,
+                Capability::PageWrite,
+                Capability::BrowserMutate,
+            ],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let live = common::live_server(handle).await;
+    common::initialize(&live.server).await;
+    let mut next_id = 40;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    let snapshot = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"a11y_snapshot","arguments":{"sessionId":session_id,"pageId":page_id}}),
+        ))
+        .await
+        .unwrap();
+    next_id += 1;
+    let nodes = snapshot["result"]["structuredContent"]["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["kind"] == "accessibilitySnapshot")
+        .and_then(|item| item["nodes"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let node = nodes
+        .iter()
+        .find(|node| node["snapshotRef"].is_string() && node["target"].is_object())
+        .unwrap_or_else(|| panic!("snapshot minted no ref: {snapshot}"));
+    let snapshot_ref = node["snapshotRef"].as_str().unwrap().to_owned();
+    let role_target = node["target"].clone();
+
+    let by_role = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session_id,"pageId":page_id,"target":role_target}}),
+        ))
+        .await
+        .unwrap();
+    next_id += 1;
+    assert_eq!(
+        by_role["result"]["structuredContent"]["status"], "completed",
+        "{by_role}"
+    );
+    let role_click = live
+        .probe
+        .last_click_target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("role click reached the worker");
+
+    let by_ref = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session_id,"pageId":page_id,"target":{"snapshotRef":snapshot_ref}}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        by_ref["result"]["structuredContent"]["status"], "completed",
+        "{by_ref}"
+    );
+    let ref_click = live
+        .probe
+        .last_click_target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("snapshot-ref click reached the worker");
+    assert_eq!(ref_click.role, role_click.role);
+    assert_eq!(ref_click.accessible_name, role_click.accessible_name);
+    assert_eq!(ref_click.ordinal, role_click.ordinal);
+    assert_eq!(ref_click.frame_path, role_click.frame_path);
+    assert!(ref_click.snapshot_ref.is_none());
+}
+
+#[tokio::test]
 async fn flat_browser_tools_validate_arguments_and_submit_envelopes() {
     let runtime = Arc::new(authenticated_with_browser_mutate().await);
     let server = Server::new(runtime);

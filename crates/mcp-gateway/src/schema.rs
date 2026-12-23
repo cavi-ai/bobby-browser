@@ -1231,7 +1231,7 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
         "TargetSpec".to_owned(),
         json!({
             "type":"object",
-            "description":"{css:string} or {role:string,accessibleName:string}; copy snapshot targets."
+            "description":"{css}, {role,accessibleName}, or {snapshotRef} from a11y_snapshot."
         }),
     );
     patched.insert(
@@ -1679,7 +1679,8 @@ fn definitions() -> Value {
             "accessibleName":string(0,2048),
             "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
             "framePath":array(any_value(),8),
-            "shadowPath":array(any_value(),8)
+            "shadowPath":array(any_value(),8),
+            "snapshotRef":nullable(string(1, 32))
         }), &["role","accessibleName"]),
         "CredentialFill": crate::argument_contracts::credential_fill_schema(string(
             crate::argument_contracts::CREDENTIAL_NAME_MIN,
@@ -2036,7 +2037,8 @@ fn intent_hints() -> Value {
             "ordinal":nullable(json!({"type":"integer","minimum":0,"maximum":1000000})),
             "framePath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "shadowPath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
-            "allowBestMatch":{"type":"boolean"}
+            "allowBestMatch":{"type":"boolean"},
+            "snapshotRef":nullable(string(1, 32))
         }),
         &[],
     )
@@ -2241,7 +2243,8 @@ fn primitive_commands() -> Vec<Value> {
                             "accessibleName":string(1,2048),
                             "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
                             "framePath":array(any_value(),8),
-                            "shadowPath":array(any_value(),8)
+                            "shadowPath":array(any_value(),8),
+                            "snapshotRef":nullable(string(1, 32))
                         },
                         "required":["role","accessibleName","ordinal","framePath","shadowPath"]
                     },
@@ -2409,7 +2412,8 @@ fn target_spec() -> Value {
             "framePath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "shadowPath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "ordinal":nullable(json!({"type":"integer","minimum":0,"maximum":1000000})),
-            "allowBestMatch":{"type":"boolean"}
+            "allowBestMatch":{"type":"boolean"},
+            "snapshotRef":nullable(string(1, 32))
         }),
         &[],
     )
@@ -3210,7 +3214,8 @@ fn form_control_target() -> Value {
             "accessibleName":string(0, MAX_STRING_BYTES),
             "ordinal":nullable(json!({"type":"integer","minimum":0})),
             "framePath":array(json!({"type":"object"}), 8),
-            "shadowPath":array(json!({"type":"object"}), 8)
+            "shadowPath":array(json!({"type":"object"}), 8),
+            "snapshotRef":nullable(string(1, 32))
         }),
         &["role", "accessibleName"],
     )
@@ -3227,6 +3232,19 @@ mod tests {
         WORKFLOW_START_OPERATION, WORKFLOW_START_REQUIRED_CAPABILITIES,
     };
     use crate::workflow_handles::WORKFLOW_SCOPE_TOOLS;
+
+    #[test]
+    fn click_accepts_a_snapshot_ref_target() {
+        validate_tool_arguments(
+            "click",
+            &json!({
+                "sessionId": "10000000-0000-4000-8000-000000000001",
+                "pageId": "10000000-0000-4000-8000-000000000002",
+                "target": {"snapshotRef": "e1"}
+            }),
+        )
+        .expect("click must accept a snapshot ref from the latest accessibility snapshot");
+    }
 
     #[test]
     fn click_modifier_schema_rejects_duplicates() {
@@ -4909,7 +4927,8 @@ fn accessibility_node() -> Value {
             "url":string(1, 4096),
             "valueMin":string(0, 256),
             "valueMax":string(0, 256),
-            "optionsOmitted":{"type":"integer","minimum":1,"maximum":1048576}
+            "optionsOmitted":{"type":"integer","minimum":1,"maximum":1048576},
+            "snapshotRef":string(1, 32)
         }),
         &[],
     );

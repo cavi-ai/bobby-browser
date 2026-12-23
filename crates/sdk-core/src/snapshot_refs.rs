@@ -326,5 +326,15 @@ mod tests {
         refs.resolve_form_target(&page, &mut target).unwrap();
         assert_eq!(target.accessible_name, "Confirm");
         assert_eq!(target.frame_path, frames);
+
+        let mut click = TargetSpec {
+            snapshot_ref: nodes[0].snapshot_ref.clone(),
+            ..TargetSpec::default()
+        };
+        refs.resolve_target(&page, &mut click).unwrap();
+        assert_eq!(click.role.as_deref(), Some("button"));
+        assert_eq!(click.accessible_name.as_deref(), Some("Confirm"));
+        assert_eq!(click.ordinal, Some(0));
+        assert!(click.snapshot_ref.is_none());
     }
 }
