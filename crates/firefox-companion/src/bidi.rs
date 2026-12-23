@@ -80,8 +80,18 @@ enum WriterCommand {
     },
 }
 
+/// Why the client ended. Only an owner's close rules out a reconnect.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalCause {
+    ClosedByOwner,
+    TransportLost,
+    ProtocolViolated,
+    SessionNotStarted,
+}
+
 #[derive(Clone)]
 struct TerminalFailure {
+    cause: TerminalCause,
     code: ErrorCode,
     message: String,
     retryable: bool,
@@ -304,6 +314,7 @@ impl BidiClient {
         terminate(
             &self.shared,
             TerminalFailure {
+                cause: TerminalCause::ClosedByOwner,
                 code: ErrorCode::BrowserCommandFailed,
                 message: "Firefox BiDi client closed".into(),
                 retryable: false,
@@ -348,8 +359,7 @@ impl BidiClient {
         if self.is_alive() {
             return Ok(());
         }
-        if terminal_error(&self.shared).is_some_and(|error| error.message.contains("client closed"))
-        {
+        if terminal_cause(&self.shared) == Some(TerminalCause::ClosedByOwner) {
             return Err(transport_failure("Firefox BiDi client closed").error());
         }
         let (socket, _) = tokio::time::timeout(self.timeout, connect_async(self.url.as_str()))
@@ -387,6 +397,7 @@ impl BidiClient {
             terminate(
                 &self.shared,
                 TerminalFailure {
+                    cause: TerminalCause::SessionNotStarted,
                     code: error.code,
                     message: error.message.clone(),
                     retryable: error.retryable,
@@ -745,12 +756,25 @@ fn terminal_error(shared: &SharedState) -> Option<CommandError> {
         .map(TerminalFailure::error)
 }
 
+fn terminal_cause(shared: &SharedState) -> Option<TerminalCause> {
+    shared
+        .terminal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|failure| failure.cause)
+}
+
 async fn terminate(shared: &SharedState, failure: TerminalFailure) {
     let effective = {
         let mut terminal = shared
             .terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An owner's close supersedes an earlier cause; otherwise the first cause stays.
+        if failure.cause == TerminalCause::ClosedByOwner {
+            *terminal = None;
+        }
         terminal.get_or_insert(failure).clone()
     };
     shared.closing.store(true, Ordering::Release);
@@ -793,6 +817,7 @@ fn command_deadline(method: &str, phase: &str) -> CommandError {
 
 fn transport_failure(message: impl Into<String>) -> TerminalFailure {
     TerminalFailure {
+        cause: TerminalCause::TransportLost,
         code: ErrorCode::BrowserCommandFailed,
         message: message.into(),
         retryable: true,
@@ -801,6 +826,7 @@ fn transport_failure(message: impl Into<String>) -> TerminalFailure {
 
 fn protocol_failure(message: impl Into<String>) -> TerminalFailure {
     TerminalFailure {
+        cause: TerminalCause::ProtocolViolated,
         code: ErrorCode::BrowserCommandFailed,
         message: message.into(),
         retryable: false,

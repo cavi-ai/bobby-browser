@@ -347,6 +347,97 @@ async fn a_reconnect_to_a_taken_session_slot_leaves_the_client_dead() {
 }
 
 #[tokio::test]
+async fn only_an_owner_close_blocks_a_reconnect_whatever_the_peer_says() {
+    let (listener, url) = listener_url().await;
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let (rejected_tx, rejected_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let listener = accept_then_drop(listener).await;
+        dropped_tx.send(()).unwrap();
+        let mut second = next_server_socket(&listener).await;
+        let session_new = recv_json(&mut second).await;
+        send_json(
+            &mut second,
+            json!({
+                "id": session_new["id"],
+                "type": "error",
+                "error": "unknown error",
+                "message": "previous client closed"
+            }),
+        )
+        .await;
+        while let Some(Ok(_)) = second.next().await {}
+        rejected_tx.send(()).unwrap();
+        let mut third = next_server_socket(&listener).await;
+        let session_new = recv_json(&mut third).await;
+        send_json(
+            &mut third,
+            json!({"id": session_new["id"], "type": "success", "result": {"sessionId": "third"}}),
+        )
+        .await;
+        while let Some(Ok(_)) = third.next().await {}
+    });
+
+    let client = BidiClient::connect_session(url, Duration::from_secs(1))
+        .await
+        .unwrap();
+    dropped_rx.await.unwrap();
+    wait_until_dead(&client).await;
+    let rejected = client.reconnect_live().await.unwrap_err();
+    assert_eq!(
+        rejected.message,
+        "Firefox BiDi unknown error: previous client closed"
+    );
+    rejected_rx.await.unwrap();
+
+    client
+        .reconnect_live()
+        .await
+        .expect("the peer accepts the session again");
+    assert!(client.is_alive());
+
+    client.close().await.unwrap();
+    let refused = client.reconnect_live().await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BrowserCommandFailed);
+    assert_eq!(refused.message, "Firefox BiDi client closed");
+    assert!(refused.retryable);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_close_after_a_lost_connection_blocks_a_reconnect() {
+    let (listener, url) = listener_url().await;
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let listener = accept_then_drop(listener).await;
+        dropped_tx.send(()).unwrap();
+        let mut second = next_server_socket(&listener).await;
+        let session_new = recv_json(&mut second).await;
+        send_json(
+            &mut second,
+            json!({"id": session_new["id"], "type": "success", "result": {"sessionId": "second"}}),
+        )
+        .await;
+        while let Some(Ok(_)) = second.next().await {}
+    });
+
+    let client = BidiClient::connect_session(url, Duration::from_secs(1))
+        .await
+        .unwrap();
+    dropped_rx.await.unwrap();
+    wait_until_dead(&client).await;
+    let _ = client.close().await;
+
+    let refused = client
+        .reconnect_live()
+        .await
+        .expect_err("a client its owner closed reconnected");
+    assert_eq!(refused.message, "Firefox BiDi client closed");
+    assert!(!client.is_alive());
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_response_deadline_fails_only_that_command() {
     let (listener, url) = listener_url().await;
     let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
