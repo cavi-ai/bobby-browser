@@ -1282,26 +1282,29 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
 /// validation schemas. Dispatch enforces the full grammar.
 fn advertised_wait_condition() -> Value {
     let variants = wait_conditions();
-    let mut enums = Map::new();
     let mut requirements = Vec::new();
     for variant in &variants {
-        let kind = variant["properties"]["kind"]["const"].as_str().unwrap();
-        let required: Vec<&str> = variant["required"]
+        let properties = &variant["properties"];
+        let kind = properties["kind"]["const"].as_str().unwrap();
+        let required: Vec<String> = variant["required"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .filter(|key| *key != "kind")
+            .map(|key| {
+                if let Some(values) = properties[key]["enum"].as_array() {
+                    let values: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                    format!("{key}={}", values.join("|"))
+                } else {
+                    key.to_owned()
+                }
+            })
             .collect();
-        for (key, property) in variant["properties"].as_object().unwrap() {
-            if let Some(values) = property.get("enum") {
-                enums.insert(format!("{kind}.{key}"), values.clone());
-            }
-        }
         requirements.push(format!("{kind}:{}", required.join(",")));
     }
     json!({"type":"object",
-        "description":format!("Required per kind: {}. Enum values: {}; matcher={{kind:exact|contains|regex,value:string}}.", requirements.join("; "), Value::Object(enums))})
+        "description":format!("Required per kind: {}; matcher={{kind:exact|contains|regex,value:string}}.", requirements.join("; "))})
 }
 
 /// Compact argument templates for the first-run tools. Kept off the validation
@@ -3579,19 +3582,18 @@ mod tests {
     fn wait_enum_guidance_matches_the_dispatch_contract() {
         let schema = advertised_wait_condition();
         let description = schema["description"].as_str().unwrap();
-        let encoded = description
-            .split_once("Enum values: ")
+        let ready_values = description
+            .split_once("document:ready=")
             .unwrap()
             .1
-            .split_once("; matcher=")
+            .split_once("; ")
             .unwrap()
             .0;
-        let enums: Value = serde_json::from_str(encoded).unwrap();
         assert_eq!(
-            enums["document.ready"],
-            json!(["commit", "domContentLoaded", "interactive", "networkIdle"])
+            ready_values,
+            "commit|domContentLoaded|interactive|networkIdle"
         );
-        for ready in enums["document.ready"].as_array().unwrap() {
+        for ready in ready_values.split('|') {
             let input = json!({
                 "sessionId":"10000000-0000-4000-8000-000000000001",
                 "pageId":"10000000-0000-4000-8000-000000000002",
