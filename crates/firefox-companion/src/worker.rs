@@ -1,5 +1,8 @@
 mod events;
+mod input;
+mod inspect;
 mod locate;
+mod recovery;
 mod wait_observer;
 mod web_state;
 use std::{
@@ -4827,232 +4830,7 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &InspectCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        if !self.current_lease().capabilities.observe {
-            return Err(capability_error("extension observation"));
-        }
-        let context = self.context(page_id).await?;
-        self.transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": "Boolean(globalThis.document)",
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await?;
-        if let Some(selector) = command.selector.as_deref() {
-            let selector_json = serde_json::to_string(selector).map_err(|error| {
-                driver_error(ErrorCode::InvalidRequest, error.to_string(), false)
-            })?;
-            let response = self
-                .transport
-                .send(
-                    "script.evaluate",
-                    json!({
-                        "expression": format!("(()=>{{const node={COMPOSED_QUERY}({selector_json});return node instanceof HTMLScriptElement && node.type==='application/json' ? node.textContent : null;}})()"),
-                        "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                        "awaitPromise": false,
-                        "resultOwnership": "none",
-                    }),
-                )
-                .await?;
-            if let Some(text) = response.pointer("/result/value").and_then(Value::as_str) {
-                if text.len() > MAX_VISIBLE_TEXT_BYTES || unsafe_observation_text(text) {
-                    return Err(driver_error(
-                        ErrorCode::BrowserCommandFailed,
-                        "inert JSON inspection failed its content safety bound",
-                        false,
-                    ));
-                }
-                return Ok(vec![
-                    Evidence::Inspection {
-                        selector: Some(selector.to_owned()),
-                        url: String::new(),
-                        title: String::new(),
-                        text: text.to_owned(),
-                        html: None,
-                        truncated: false,
-                    },
-                    self.evidence(InteractionPath::EngineNative),
-                ]);
-            }
-        }
-        if let Some(target) = command
-            .target
-            .as_ref()
-            .filter(|target| !target.frame_path.is_empty())
-        {
-            if command.include_html {
-                return Err(driver_error(
-                    ErrorCode::PolicyDenied,
-                    "Firefox frame inspection cannot return unsanitized HTML",
-                    false,
-                ));
-            }
-            let (frame_context, selector) = self
-                .resolve_input_target(page_id, &context, "", Some(target))
-                .await?;
-            let selector_json = serde_json::to_string(&selector).map_err(|error| {
-                driver_error(ErrorCode::InvalidRequest, error.to_string(), false)
-            })?;
-            let response = self.transport.send("script.evaluate", json!({
-                "expression": format!("(()=>{{const el={COMPOSED_QUERY}({selector_json});if(!el)return null;if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)return '[redacted]';const value=String(el.innerText||el.textContent||'');const secret=/(?:authorization|authentication|bearer|token|secret|password|passwd|api[-_]?key|credential|card|cvc|cvv|otp|one[-_]?time|expiry|challenge|code)/i;const credentialShape=/(?:\\d[ -]?){{12,19}}|[a-zA-Z0-9_-]{{32,}}/;const sensitive=Array.from(el.attributes).some(attribute=>secret.test(attribute.name)||secret.test(attribute.value)||credentialShape.test(attribute.value))||credentialShape.test(value);return sensitive?'[redacted]':value.slice(0,8192);}})()"),
-                "target": {"context": frame_context, "sandbox": COMPANION_SANDBOX},
-                "awaitPromise": false,
-                "resultOwnership": "none",
-            })).await?;
-            let text = response
-                .pointer("/result/value")
-                .and_then(Value::as_str)
-                .filter(|text| text.len() <= MAX_VISIBLE_TEXT_BYTES)
-                .ok_or_else(|| {
-                    driver_error(
-                        ErrorCode::TargetNotFound,
-                        "Firefox frame inspection target was unavailable",
-                        false,
-                    )
-                })?;
-            // The browser-side probe redacts before serialization. Also
-            // redact at this boundary when the requested field itself is
-            // sensitive, so a malformed or older probe cannot echo it.
-            let text = if is_framed_form_control_selector(&selector)
-                || sensitive_frame_inspection_target(target, &selector)
-                || !safe_frame_candidate_metadata(text)
-            {
-                "[redacted]"
-            } else {
-                text
-            };
-            return Ok(vec![
-                Evidence::Inspection {
-                    selector: Some(selector),
-                    url: String::new(),
-                    title: String::new(),
-                    text: text.to_owned(),
-                    html: None,
-                    truncated: false,
-                },
-                self.evidence(InteractionPath::EngineNative),
-            ]);
-        }
-        if let Some(target) = command
-            .target
-            .as_ref()
-            .filter(|target| is_text_only_inspect_target(target))
-        {
-            let matcher = target.text.as_ref().expect("text-only inspect target");
-            let mut observation = self
-                .observer
-                .observe(
-                    &self.current_lease(),
-                    page_id,
-                    &InspectCommand {
-                        selector: None,
-                        target: None,
-                        include_html: command.include_html,
-                    },
-                )
-                .await?;
-            if !command.include_html {
-                observation.html = None;
-            }
-            self.note_redactions(&observation);
-            if !bounded_text_matches(matcher, &observation.visible_text)? {
-                return Err(driver_error(
-                    ErrorCode::TargetNotFound,
-                    "Firefox semantic target was not found",
-                    false,
-                ));
-            }
-            let (text, truncated) = worker_pool::inspect::finish_text(
-                observation.visible_text,
-                observation.visible_text_truncated,
-            );
-            return Ok(self.with_redaction_diagnostics(vec![
-                Evidence::Inspection {
-                    selector: None,
-                    url: observation.url,
-                    title: observation.title,
-                    text,
-                    html: observation.html,
-                    truncated,
-                },
-                self.evidence(InteractionPath::ExtensionApi),
-            ]));
-        }
-        let semantic_target = command
-            .target
-            .as_ref()
-            .is_some_and(|target| target.css.is_none());
-        let effective;
-        let command = if semantic_target {
-            let context = self.context(page_id).await?;
-            let (_, selector) = self
-                .resolve_input_target(page_id, &context, "", command.target.as_ref())
-                .await?;
-            effective = InspectCommand {
-                selector: Some(selector),
-                target: None,
-                include_html: command.include_html,
-            };
-            &effective
-        } else {
-            command
-        };
-        let mut observation = self
-            .observer
-            .observe(&self.current_lease(), page_id, command)
-            .await?;
-        if !command.include_html {
-            observation.html = None;
-        }
-        self.note_redactions(&observation);
-        let scoped_control_value = (semantic_target || command.selector.is_some())
-            .then(|| {
-                observation
-                    .controls
-                    .first()
-                    .and_then(|control| control.value.clone())
-            })
-            .flatten();
-        let text = if let Some(value) = scoped_control_value {
-            value
-        } else if observation.visible_text.is_empty()
-            && (semantic_target || command.selector.is_some())
-        {
-            observation
-                .controls
-                .first()
-                .and_then(|control| control.name.clone())
-                .unwrap_or_else(|| observation.visible_text.clone())
-        } else {
-            observation.visible_text.clone()
-        };
-        let (text, truncated) =
-            worker_pool::inspect::finish_text(text, observation.visible_text_truncated);
-        let text = if command.selector.is_none() && command.target.is_none() {
-            append_firefox_form_values(text, &observation.controls)
-        } else {
-            text
-        };
-        Ok(self.with_redaction_diagnostics(vec![
-            Evidence::Inspection {
-                selector: command.selector.clone().or_else(|| {
-                    command
-                        .target
-                        .as_ref()
-                        .and_then(|target| target.css.clone())
-                }),
-                url: observation.url,
-                title: observation.title,
-                text,
-                html: observation.html,
-                truncated,
-            },
-            self.evidence(InteractionPath::ExtensionApi),
-        ]))
+        self.inspect_page(page_id, command).await
     }
 
     async fn a11y_snapshot(
@@ -5509,290 +5287,7 @@ impl worker_pool::InputEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &TypeTextCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        if command.value.chars().count() > MAX_TYPE_CODEPOINTS {
-            return Err(driver_error(
-                ErrorCode::InvalidRequest,
-                format!("native keyboard input exceeds {MAX_TYPE_CODEPOINTS} codepoints"),
-                false,
-            ));
-        }
-        let context = self.context(page_id).await?;
-        if let Some(expected) = &command.expected_url {
-            let tree = self
-                .transport
-                .send(
-                    "browsingContext.getTree",
-                    json!({"root": context, "maxDepth": 0}),
-                )
-                .await?;
-            let current = tree
-                .pointer("/contexts/0/url")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if current != expected {
-                return Err(driver_error(
-                    ErrorCode::VerificationFailed,
-                    format!("page URL is {current}, not the expected {expected}"),
-                    false,
-                ));
-            }
-        }
-        let (context, selector) = self
-            .resolve_input_target(
-                page_id,
-                &context,
-                &command.selector,
-                command.target.as_ref(),
-            )
-            .await?;
-        let selector_json = serde_json::to_string(&selector)
-            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
-        let value_json = serde_json::to_string(&command.value)
-            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
-        let private_frame = command
-            .target
-            .as_ref()
-            .is_some_and(|target| !target.frame_path.is_empty());
-        let classify = worker_pool::typed_focus::TYPING_TARGET_SCRIPT;
-        let selection_script = format!(
-            r#"(() => {{
-                {classify}
-                const element = {COMPOSED_QUERY}({selector_json});
-                if (!element) return 'missing-target';
-                const kind = typingTargetKind(element);
-                if (kind === 'uneditable') return kind;
-                if (kind === 'text') return 'not-select';
-                const wanted = {value_json};
-                if (kind === 'checkable') {{
-                    if (wanted !== 'true' && wanted !== 'false') return 'invalid-checked';
-                    const checked = wanted === 'true';
-                    if (element.type === 'radio' && !checked) return 'radio-uncheck';
-                    if (element.checked !== checked) element.click();
-                    return `checked:${{element.checked}}`;
-                }}
-                const norm = s => s.trim().toLowerCase();
-                const byValue = [...element.options].filter(option => option.value === wanted);
-                const options = byValue.length ? byValue : [...element.options].filter(option =>
-                    norm(option.label) === norm(wanted) || norm(option.textContent) === norm(wanted));
-                if (!options.length) return 'missing';
-                if (options.length !== 1) return 'ambiguous';
-                if (options[0].disabled) return 'disabled';
-                element.value = options[0].value;
-                element.dispatchEvent(new Event('input', {{bubbles: true}}));
-                element.dispatchEvent(new Event('change', {{bubbles: true}}));
-                if (element.value !== options[0].value) return 'missing';
-                return {private_frame} ? 'selected:[redacted]' : `selected:${{element.value}}`;
-            }})()"#
-        );
-        let selection = self
-            .transport
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": selection_script,
-                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await?;
-        match selection.pointer("/result/value").and_then(Value::as_str) {
-            Some("missing-target") => {
-                return Err(driver_error(
-                    if command.target.is_some() {
-                        ErrorCode::TargetNotFound
-                    } else {
-                        ErrorCode::NotFound
-                    },
-                    "native input target was not found",
-                    false,
-                ))
-            }
-            Some("uneditable") => {
-                return Err(driver_error(
-                    ErrorCode::InvalidRequest,
-                    worker_pool::typed_focus::NOT_EDITABLE_MESSAGE,
-                    false,
-                ))
-            }
-            Some(value) if value.starts_with("selected:") => {
-                let selected_value = value.trim_start_matches("selected:");
-                let mut evidence = vec![
-                    Evidence::Element {
-                        selector: command.selector.clone(),
-                        text: Some(
-                            if private_frame {
-                                "[redacted]"
-                            } else {
-                                selected_value
-                            }
-                            .into(),
-                        ),
-                    },
-                    Evidence::Configuration {
-                        name: "typedControlKind".into(),
-                        value: "select".into(),
-                    },
-                    self.evidence(InteractionPath::ExtensionApi),
-                ];
-                evidence.extend(
-                    form_control_validity_evidence(&self.transport, &context, &selector_json)
-                        .await?,
-                );
-                return Ok(self.with_redaction_diagnostics(evidence));
-            }
-            Some("missing") | Some("disabled") => {
-                return Err(driver_error(
-                    ErrorCode::TargetNotFound,
-                    "select option value is missing or disabled",
-                    false,
-                ))
-            }
-            Some("ambiguous") => {
-                return Err(driver_error(
-                    ErrorCode::TargetAmbiguous,
-                    "select option value is ambiguous",
-                    false,
-                ))
-            }
-            Some("not-select") => {}
-            Some(value @ ("checked:true" | "checked:false")) => {
-                let mut evidence = vec![
-                    Evidence::Element {
-                        selector: command.selector.clone(),
-                        text: Some(value.trim_start_matches("checked:").into()),
-                    },
-                    Evidence::Configuration {
-                        name: "typedControlKind".into(),
-                        value: "checkable".into(),
-                    },
-                    self.evidence(InteractionPath::ExtensionApi),
-                ];
-                evidence.extend(
-                    form_control_validity_evidence(&self.transport, &context, &selector_json)
-                        .await?,
-                );
-                return Ok(self.with_redaction_diagnostics(evidence));
-            }
-            Some("invalid-checked") | Some("radio-uncheck") => {
-                return Err(driver_error(
-                    ErrorCode::InvalidRequest,
-                    "checkable control requires a valid supported checked state",
-                    false,
-                ))
-            }
-            _ => {
-                return Err(driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox select probe returned an invalid result",
-                    false,
-                ))
-            }
-        }
-        let shared_id = self
-            .resolve_element(&context, &selector, command.target.is_some())
-            .await?;
-        self.behavioral_scroll_into_view_if_needed(&context, &shared_id)
-            .await?;
-        let path =
-            self.with_session_random(|random| self.mouse_simulator.generate_approach_path(random));
-        self.perform_pointer_click(&context, &shared_id, Some(&path), &[])
-            .await?;
-        // A page may swap the field for an editor as it takes focus; keys sent
-        // before focus settles land in the field being removed.
-        let replaced = settle_typing_focus(&self.transport, &context, &selector_json).await?;
-
-        let humanize = self.humanization_enabled.load(Ordering::Relaxed);
-        // A simulated mistake can trigger a page action before the correction
-        // arrives, such as advancing focus to the next code box.
-        let literal_typing = (!humanize).then(|| {
-            TypingSimulator::new(
-                behavioral_engine::TextConfig::default()
-                    .with_correction_probability(0.0)
-                    .with_copy_paste_probability(0.0),
-            )
-        });
-        let simulator = literal_typing.as_ref().unwrap_or(&self.typing_simulator);
-        let typing_actions = self.with_session_random(|random| {
-            let mut actions = Vec::new();
-            if humanize {
-                let config = BehavioralConfig {
-                    session_jitter: self.session_jitter,
-                    ..BehavioralConfig::default()
-                };
-                let pause_ms = session_pause(random, &config).as_millis() as u64;
-                if pause_ms > 0 {
-                    actions.push(behavioral_engine::TypingAction::Pause {
-                        duration_ms: pause_ms,
-                    });
-                }
-            }
-            actions.extend(simulator.generate_with_clear(
-                random,
-                &command.value,
-                command.clear_first,
-            ));
-            actions
-        });
-
-        let bidi_actions = Self::behavioral_typing_to_bidi(&context, &typing_actions);
-
-        self.transport
-            .send("input.performActions", bidi_actions)
-            .await?;
-        let typed = if command
-            .target
-            .as_ref()
-            .is_some_and(|target| !target.frame_path.is_empty())
-        {
-            "[redacted]".to_owned()
-        } else if replaced {
-            read_focused_text(&self.transport, &context).await?
-        } else {
-            // Enter in the text submits the form; once the page navigates
-            // the control is gone and cannot be read back.
-            match read_typed_control_value(&self.transport, &context, &selector_json).await {
-                Ok(value) => value,
-                Err(_) if command.value.contains(['\n', '\r']) => {
-                    command.value.replace(['\n', '\r'], "")
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        let mut evidence = vec![
-            Evidence::Element {
-                selector: command.selector.clone(),
-                text: Some(typed),
-            },
-            Evidence::Configuration {
-                name: "typedControlKind".into(),
-                value: "text".into(),
-            },
-            self.evidence(InteractionPath::EngineNative),
-        ];
-        if replaced {
-            evidence.push(Evidence::Configuration {
-                name: "typedControlReplaced".into(),
-                value: "true".into(),
-            });
-        }
-        // Only record humanization evidence when timing was actually
-        // synthesized; a session that did not opt in drives input directly.
-        if humanize {
-            evidence.push(Evidence::Humanization {
-                engine: "behavioral-engine".to_owned(),
-                actions: u32::try_from(typing_actions.len()).unwrap_or(u32::MAX),
-                synthesized_ms: behavioral_engine::synthesized_total_ms(&typing_actions),
-            });
-        }
-        // A replaced field is gone or inert; the replacement has no validity
-        // state of its own to report.
-        match form_control_validity_evidence(&self.transport, &context, &selector_json).await {
-            Ok(validity) => evidence.extend(validity),
-            Err(_) if replaced || command.value.contains(['\n', '\r']) => {}
-            Err(error) => return Err(error),
-        }
-        Ok(self.with_redaction_diagnostics(evidence))
+        self.type_text_command(page_id, command).await
     }
 }
 
@@ -5977,15 +5472,8 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         require_visible: bool,
         _activated: bool,
     ) -> Result<Option<(FirefoxPreparedControl, FormControl)>, CommandError> {
-        match self.resolve(page_id, target, require_visible).await {
-            Ok(prepared) => Ok(self
-                .describe(&prepared, target)
-                .await
-                .ok()
-                .flatten()
-                .map(|control| (prepared, control))),
-            Err(_) => Ok(None),
-        }
+        self.recover_control(page_id, target, require_visible, _activated)
+            .await
     }
 
     async fn leave(&self, prepared: &FirefoxPreparedControl) -> Result<bool, CommandError> {
@@ -6163,22 +5651,11 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         &self,
         page_id: &PageId,
         prepared: &FirefoxPreparedControl,
-        _target: &FormControlTarget,
+        target: &FormControlTarget,
         name: &str,
     ) -> Result<(), CommandError> {
-        let origin = self.context_origin(&prepared.context).await?;
-        let credential = worker_pool::credentials::select(&self.credentials, name, &origin)?;
-        let secret = worker_pool::credentials::resolve(credential).await?;
-        if self.context_origin(&prepared.context).await? != origin {
-            return Err(driver_error(
-                ErrorCode::PolicyDenied,
-                "the field's page changed origin while its credential was read",
-                false,
-            ));
-        }
-        self.evaluate_control_script(page_id, &prepared.spec, &secret.fill_script())
-            .await?;
-        Ok(())
+        self.fill_control_credential(page_id, prepared, target, name)
+            .await
     }
 
     async fn take_peer_new_password(
@@ -7242,59 +6719,6 @@ fn validate_observation(observation: &mut ExtensionObservation) -> Result<(), Co
     Ok(())
 }
 
-fn append_firefox_form_values(mut text: String, controls: &[ExtensionControl]) -> String {
-    let mut lines = Vec::new();
-    for control in controls {
-        if lines.len() == 50 {
-            break;
-        }
-        let Some(value) = control
-            .value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            continue;
-        };
-        if value == "[redacted]" {
-            continue;
-        }
-        let kind = control
-            .attributes
-            .get("type")
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(kind.as_str(), "password" | "hidden" | "file") {
-            continue;
-        }
-        let name = control
-            .name
-            .as_deref()
-            .or(control.label.as_deref())
-            .unwrap_or("")
-            .trim();
-        if name.is_empty() || names_credential_field(name) {
-            continue;
-        }
-        if worker_pool::secret_material::contains_secret_material(value) {
-            continue;
-        }
-        lines.push(format!("{name}: \"{value}\""));
-    }
-    if lines.is_empty() {
-        return text;
-    }
-    if !text.is_empty() {
-        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
-    }
-    text.push_str(worker_pool::inspect::form_values_heading());
-    for line in lines {
-        text.push('\n');
-        text.push_str(&line);
-    }
-    text
-}
-
 /// Page text the companion must not forward: disclosed secret material, or
 /// markup that was supposed to be sanitized away. A word like "password" is
 /// not a disclosure; a password FIELD's value is withheld at the control
@@ -7305,25 +6729,6 @@ fn unsafe_observation_text(value: &str) -> bool {
         || ["<script", " onclick=", " onload="]
             .iter()
             .any(|marker| lower.contains(marker))
-}
-
-/// Whether a target descriptor names a credential field (as opposed to page
-/// text that merely uses the word).
-fn names_credential_field(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    [
-        "authorization",
-        "bearer ",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "api-key",
-        "api_key",
-        "credential",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
 }
 
 fn safe_frame_candidate_metadata(value: &str) -> bool {
@@ -7358,7 +6763,7 @@ fn safe_frame_candidate_metadata(value: &str) -> bool {
 fn sensitive_frame_inspection_target(target: &TargetSpec, selector: &str) -> bool {
     let sensitive = |value: &str| {
         let lower = value.to_ascii_lowercase();
-        names_credential_field(value)
+        inspect::names_credential_field(value)
             || [
                 "authentication",
                 "card",
