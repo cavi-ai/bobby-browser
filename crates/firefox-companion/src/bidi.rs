@@ -371,17 +371,26 @@ impl BidiClient {
         let (writer, reader) = socket.split();
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         {
+            let mut writer_result = self.shared.writer_result.lock().await;
+            let mut current_commands = self.commands.lock().await;
             let mut terminal = self
                 .shared
                 .terminal
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Close can complete while the handshake is in flight.
+            if terminal
+                .as_ref()
+                .is_some_and(|failure| failure.cause == TerminalCause::ClosedByOwner)
+            {
+                return Err(transport_failure("Firefox BiDi client closed").error());
+            }
+            *writer_result = None;
+            *current_commands = commands;
             *terminal = None;
+            self.shared.closing.store(false, Ordering::Release);
+            let _ = self.shared.close_signal.send(false);
         }
-        self.shared.closing.store(false, Ordering::Release);
-        let _ = self.shared.close_signal.send(false);
-        *self.shared.writer_result.lock().await = None;
-        *self.commands.lock().await = commands;
         tokio::spawn(writer_task(
             writer,
             command_rx,
@@ -775,10 +784,11 @@ async fn terminate(shared: &SharedState, failure: TerminalFailure) {
         if failure.cause == TerminalCause::ClosedByOwner {
             *terminal = None;
         }
-        terminal.get_or_insert(failure).clone()
+        let effective = terminal.get_or_insert(failure).clone();
+        shared.closing.store(true, Ordering::Release);
+        let _ = shared.close_signal.send(true);
+        effective
     };
-    shared.closing.store(true, Ordering::Release);
-    let _ = shared.close_signal.send(true);
 
     let correlations = Arc::clone(&shared.correlations);
     let draining = tokio::spawn(async move {

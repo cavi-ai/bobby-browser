@@ -330,7 +330,10 @@ impl worker_pool::NavigationEngine for FakeWorker {
                 .lock()
                 .await
                 .push("browser:reload_failed".into());
-            return Err(driver_failure());
+            return Err(CommandError {
+                message: format!("navigation aborted for {}", command.url),
+                ..driver_failure()
+            });
         }
         Ok(vec![Evidence::Navigation {
             url: command.url.clone(),
@@ -3342,8 +3345,17 @@ fn wait_for_network_quiet() -> PrimitiveCommand {
 
 async fn assert_failed_reload_reports_state_loss(command: PrimitiveCommand, event: &str) {
     let (runtime, session, page, events) = runtime(DriverMode::DeadWorkerReloadFails, None).await;
+    let url = "https://example.test/?token=reload-secret";
     let loaded = runtime
-        .execute(envelope(session.clone(), page.clone(), navigate()))
+        .execute(envelope(
+            session.clone(),
+            page.clone(),
+            PrimitiveCommand::Navigate(NavigateCommand {
+                url: url.into(),
+                wait_until: WaitUntil::Interactive,
+                timeout_ms: 1_000,
+            }),
+        ))
         .await;
     assert!(
         matches!(loaded, CommandOutcome::Completed { .. }),
@@ -3353,7 +3365,7 @@ async fn assert_failed_reload_reports_state_loss(command: PrimitiveCommand, even
     let outcome = runtime.execute(envelope(session, page, command)).await;
     let CommandOutcome::Failed {
         error, evidence, ..
-    } = outcome
+    } = &outcome
     else {
         panic!("expected Failed, got {outcome:?}");
     };
@@ -3379,10 +3391,12 @@ async fn assert_failed_reload_reports_state_loss(command: PrimitiveCommand, even
         evidence.iter().any(|item| matches!(
             item,
             Evidence::Configuration { name, value }
-                if name == "pageReloadFailed" && value == "injected driver failure"
+                if name == "pageReloadFailed" && value == "BrowserCommandFailed"
         )),
         "{evidence:?}"
     );
+    let durable = serde_json::to_string(&outcome.journal_safe()).unwrap();
+    assert!(!durable.contains("reload-secret"), "{durable}");
 
     let events = events.lock().await;
     assert_eq!(
@@ -3476,7 +3490,8 @@ async fn assert_failed_policy_write_reports_state_loss(command: PrimitiveCommand
             error
                 .message
                 .contains("session policy could not be applied")
-                && error.message.contains(write),
+                && error.message.contains(write)
+                && error.message.contains("use it for the next command"),
             "{write}: {error:?}"
         );
         assert!(

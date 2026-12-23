@@ -438,6 +438,30 @@ async fn an_owner_close_after_a_lost_connection_blocks_a_reconnect() {
 }
 
 #[tokio::test]
+async fn an_owner_close_during_a_reconnect_handshake_keeps_the_client_closed() {
+    let (listener, url) = listener_url().await;
+    let initial = tokio::spawn(accept_then_drop(listener));
+    let timeout = Duration::from_secs(2);
+    let client = BidiClient::connect_session(url, timeout).await.unwrap();
+    let listener = initial.await.unwrap();
+    wait_until_dead(&client).await;
+
+    let reconnecting = client.clone();
+    let reconnect = tokio::spawn(async move { reconnecting.reconnect_live().await });
+    let (stream, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .expect("reconnect reached the listener")
+        .unwrap();
+    // Leave the reconnect paused in the handshake until the owner closes.
+    let _ = client.close().await;
+    let _socket = accept_async(stream).await.unwrap();
+
+    let refused = reconnect.await.unwrap().unwrap_err();
+    assert_eq!(refused.message, "Firefox BiDi client closed");
+    assert!(!client.is_alive());
+}
+
+#[tokio::test]
 async fn a_response_deadline_fails_only_that_command() {
     let (listener, url) = listener_url().await;
     let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();

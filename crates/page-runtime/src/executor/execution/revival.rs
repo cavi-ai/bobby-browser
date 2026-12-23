@@ -61,7 +61,7 @@ impl ExecutionContext<'_> {
         if let Err((write, error)) = policy {
             let reason = format!("{write}: {}", error.message);
             let state = format!(
-                "but its session policy could not be applied ({reason}), so no page was opened -- open a page before re-issuing the command"
+                "but its session policy could not be applied ({reason}), so no page was opened -- open a new page and use it for the next command"
             );
             let detail = Evidence::Configuration {
                 name: "browserRevivalFailed".into(),
@@ -108,7 +108,7 @@ impl ExecutionContext<'_> {
         };
         let detail = reload_error.map(|error| Evidence::Configuration {
             name: "pageReloadFailed".into(),
-            value: error.message,
+            value: format!("{:?}", error.code),
         });
         Err(self.finish(state_loss(failure, state, detail)).await)
     }
