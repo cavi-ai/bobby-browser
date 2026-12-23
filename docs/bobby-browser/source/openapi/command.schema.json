@@ -650,6 +650,13 @@
         "allowBestMatch": {
           "type": "boolean",
           "default": false
+        },
+        "snapshotRef": {
+          "description": "Optional snapshot ref from the latest accessibility snapshot (`e12`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -1548,6 +1555,13 @@
           "items": {
             "$ref": "#/$defs/SemanticTargetSegment"
           }
+        },
+        "snapshotRef": {
+          "description": "Optional snapshot ref from the latest accessibility snapshot (`e12`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -2056,6 +2070,13 @@
         "allowBestMatch": {
           "type": "boolean",
           "default": false
+        },
+        "snapshotRef": {
+          "description": "Optional snapshot ref from the latest accessibility snapshot (`e12`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
