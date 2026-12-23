@@ -1221,7 +1221,8 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
                 "ordinal":nullable(json!({"type":"integer"})),
                 "framePath":{"type":"array","items":{"type":"object"}},
                 "shadowPath":{"type":"array","items":{"type":"object"}},
-                "allowBestMatch":{"type":"boolean"}
+                "allowBestMatch":{"type":"boolean"},
+                "snapshotRef":nullable(string(1, 32))
             }),
             &[],
         ),
@@ -1231,7 +1232,7 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
         "TargetSpec".to_owned(),
         json!({
             "type":"object",
-            "description":"{css:string} or {role:string,accessibleName:string}; copy snapshot targets."
+            "description":"{css}, {role,accessibleName}, or {snapshotRef} from a11y_snapshot."
         }),
     );
     patched.insert(
@@ -1249,7 +1250,7 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
         "ControlTarget".to_owned(),
         json!({
             "type":"object",
-            "description":"Snapshot target, or role+accessibleName."
+            "description":"{snapshotRef} from a11y_snapshot, or role+accessibleName."
         }),
     );
     patched.insert(
@@ -1281,26 +1282,29 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
 /// validation schemas. Dispatch enforces the full grammar.
 fn advertised_wait_condition() -> Value {
     let variants = wait_conditions();
-    let mut enums = Map::new();
     let mut requirements = Vec::new();
     for variant in &variants {
-        let kind = variant["properties"]["kind"]["const"].as_str().unwrap();
-        let required: Vec<&str> = variant["required"]
+        let properties = &variant["properties"];
+        let kind = properties["kind"]["const"].as_str().unwrap();
+        let required: Vec<String> = variant["required"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .filter(|key| *key != "kind")
+            .map(|key| {
+                if let Some(values) = properties[key]["enum"].as_array() {
+                    let values: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                    format!("{key}={}", values.join("|"))
+                } else {
+                    key.to_owned()
+                }
+            })
             .collect();
-        for (key, property) in variant["properties"].as_object().unwrap() {
-            if let Some(values) = property.get("enum") {
-                enums.insert(format!("{kind}.{key}"), values.clone());
-            }
-        }
         requirements.push(format!("{kind}:{}", required.join(",")));
     }
     json!({"type":"object",
-        "description":format!("Required per kind: {}. Enum values: {}; matcher={{kind:exact|contains|regex,value:string}}.", requirements.join("; "), Value::Object(enums))})
+        "description":format!("Required per kind: {}; matcher={{kind:exact|contains|regex,value:string}}.", requirements.join("; "))})
 }
 
 /// Compact argument templates for the first-run tools. Kept off the validation
@@ -1673,13 +1677,14 @@ fn definitions() -> Value {
         // Shared control_action shape: target plus one of seven action kinds.
         // Extracted from the inline schema that alone made control_action the
         // largest entry in tools/list.
-        "ControlTarget": object(json!({
+        "ControlTarget": control_target_input(json!({
             "attributes":{"type":"object","maxProperties":32,"propertyNames":string(1,128),"additionalProperties":string(0,2048)},
             "role":string(1,128),
             "accessibleName":string(0,2048),
             "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
             "framePath":array(any_value(),8),
-            "shadowPath":array(any_value(),8)
+            "shadowPath":array(any_value(),8),
+            "snapshotRef":nullable(string(1, 32))
         }), &["role","accessibleName"]),
         "CredentialFill": crate::argument_contracts::credential_fill_schema(string(
             crate::argument_contracts::CREDENTIAL_NAME_MIN,
@@ -2036,7 +2041,8 @@ fn intent_hints() -> Value {
             "ordinal":nullable(json!({"type":"integer","minimum":0,"maximum":1000000})),
             "framePath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "shadowPath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
-            "allowBestMatch":{"type":"boolean"}
+            "allowBestMatch":{"type":"boolean"},
+            "snapshotRef":nullable(string(1, 32))
         }),
         &[],
     )
@@ -2233,18 +2239,14 @@ fn primitive_commands() -> Vec<Value> {
             "controlAction",
             object(
                 json!({
-                    "target": {
-                        "type":"object",
-                        "additionalProperties":false,
-                        "properties":{
-                            "role":string(1,128),
-                            "accessibleName":string(1,2048),
-                            "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
-                            "framePath":array(any_value(),8),
-                            "shadowPath":array(any_value(),8)
-                        },
-                        "required":["role","accessibleName","ordinal","framePath","shadowPath"]
-                    },
+                    "target": control_target_input(json!({
+                        "role":string(1,128),
+                        "accessibleName":string(1,2048),
+                        "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
+                        "framePath":array(any_value(),8),
+                        "shadowPath":array(any_value(),8),
+                        "snapshotRef":nullable(string(1, 32))
+                    }), &["role","accessibleName","ordinal","framePath","shadowPath"]),
                     "action": {"oneOf":[
                         {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"setText"},"value":string(0,4096),"clearFirst":{"type":"boolean","default":true,"description":"replace the current value; set false to append"}},"required":["kind","value"]},
                         {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"setChecked"},"checked":{"type":"boolean"}},"required":["kind","checked"]},
@@ -2409,7 +2411,8 @@ fn target_spec() -> Value {
             "framePath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "shadowPath":array(json!({"$ref":"#/$defs/TargetSpec"}), 16),
             "ordinal":nullable(json!({"type":"integer","minimum":0,"maximum":1000000})),
-            "allowBestMatch":{"type":"boolean"}
+            "allowBestMatch":{"type":"boolean"},
+            "snapshotRef":nullable(string(1, 32))
         }),
         &[],
     )
@@ -3210,7 +3213,8 @@ fn form_control_target() -> Value {
             "accessibleName":string(0, MAX_STRING_BYTES),
             "ordinal":nullable(json!({"type":"integer","minimum":0})),
             "framePath":array(json!({"type":"object"}), 8),
-            "shadowPath":array(json!({"type":"object"}), 8)
+            "shadowPath":array(json!({"type":"object"}), 8),
+            "snapshotRef":nullable(string(1, 32))
         }),
         &["role", "accessibleName"],
     )
@@ -3227,6 +3231,19 @@ mod tests {
         WORKFLOW_START_OPERATION, WORKFLOW_START_REQUIRED_CAPABILITIES,
     };
     use crate::workflow_handles::WORKFLOW_SCOPE_TOOLS;
+
+    #[test]
+    fn click_accepts_a_snapshot_ref_target() {
+        validate_tool_arguments(
+            "click",
+            &json!({
+                "sessionId": "10000000-0000-4000-8000-000000000001",
+                "pageId": "10000000-0000-4000-8000-000000000002",
+                "target": {"snapshotRef": "e1"}
+            }),
+        )
+        .expect("click must accept a snapshot ref from the latest accessibility snapshot");
+    }
 
     #[test]
     fn click_modifier_schema_rejects_duplicates() {
@@ -3410,6 +3427,34 @@ mod tests {
     }
 
     #[test]
+    fn intent_fill_snapshot_ref_matches_the_advertised_schema() {
+        let mut input = json!({
+            "sessionId":"10000000-0000-4000-8000-000000000001",
+            "pageId":"10000000-0000-4000-8000-000000000002",
+            "workflowId":"10000000-0000-4000-8000-000000000003",
+            "purpose":"set priority",
+            "value":{"kind":"setText","value":"high"},
+            "hints":{"snapshotRef":"e1"}
+        });
+        let advertised = advertised_tool_schema("intent_fill");
+        for (reference, valid) in [
+            (json!("e1"), true),
+            (Value::Null, true),
+            (json!(""), false),
+            (json!("e".repeat(33)), false),
+            (json!(1), false),
+        ] {
+            input["hints"]["snapshotRef"] = reference;
+            assert_eq!(accepts(&advertised, &input), valid, "{input}");
+            assert_eq!(
+                validate_tool_arguments("intent_fill", &input).is_ok(),
+                valid,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn hints_take_any_accessible_name_a_target_can_carry() {
         let limit = definitions()["ControlTarget"]["properties"]["accessibleName"]["maxLength"]
             .as_u64()
@@ -3537,19 +3582,18 @@ mod tests {
     fn wait_enum_guidance_matches_the_dispatch_contract() {
         let schema = advertised_wait_condition();
         let description = schema["description"].as_str().unwrap();
-        let encoded = description
-            .split_once("Enum values: ")
+        let ready_values = description
+            .split_once("document:ready=")
             .unwrap()
             .1
-            .split_once("; matcher=")
+            .split_once("; ")
             .unwrap()
             .0;
-        let enums: Value = serde_json::from_str(encoded).unwrap();
         assert_eq!(
-            enums["document.ready"],
-            json!(["commit", "domContentLoaded", "interactive", "networkIdle"])
+            ready_values,
+            "commit|domContentLoaded|interactive|networkIdle"
         );
-        for ready in enums["document.ready"].as_array().unwrap() {
+        for ready in ready_values.split('|') {
             let input = json!({
                 "sessionId":"10000000-0000-4000-8000-000000000001",
                 "pageId":"10000000-0000-4000-8000-000000000002",
@@ -4266,6 +4310,17 @@ fn form_option() -> Value {
     )
 }
 
+fn control_target_input(properties: Value, semantic_required: &[&str]) -> Value {
+    let mut schema = object(properties, &[]);
+    schema["if"] = json!({
+        "required":["snapshotRef"],
+        "properties":{"snapshotRef":{"type":"string"}},
+        "maxProperties":1
+    });
+    schema["else"] = json!({"required":semantic_required});
+    schema
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
@@ -4909,7 +4964,8 @@ fn accessibility_node() -> Value {
             "url":string(1, 4096),
             "valueMin":string(0, 256),
             "valueMax":string(0, 256),
-            "optionsOmitted":{"type":"integer","minimum":1,"maximum":1048576}
+            "optionsOmitted":{"type":"integer","minimum":1,"maximum":1048576},
+            "snapshotRef":string(1, 32)
         }),
         &[],
     );

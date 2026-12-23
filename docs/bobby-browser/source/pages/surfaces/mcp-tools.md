@@ -49,9 +49,9 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 
 | Tool | Capabilities | Purpose |
 |---|---|---|
-| `a11y_snapshot` | `browser:mutate` | Accessibility tree with a `target` per actionable node |
+| `a11y_snapshot` | `page:read` | Accessibility tree with a `target` and `snapshotRef` per actionable node |
 | `checkpoint_save` | `recovery:write` | Persist a verified workflow checkpoint |
-| `click` | `browser:mutate` | Click a selector or target |
+| `click` | `browser:mutate` | Click a selector, target, or `snapshotRef` |
 | `click_and_wait_for_download` | `browser:mutate`, `file:download` | Click and wait for the download; returns digest-verified artifact evidence |
 | `click_and_wait_for_popup` | `browser:mutate` | Click and register the `window.open` popup in `page_list` |
 | `command_execute` | `browser:mutate` | Submit one command envelope for anything the other tools do not cover |

@@ -78,6 +78,7 @@ pub struct LiveProbe {
     pub current_url: std::sync::Mutex<Option<String>>,
     pub type_text_calls: AtomicUsize,
     pub click_calls: AtomicUsize,
+    pub last_click_target: std::sync::Mutex<Option<types::TargetSpec>>,
     /// The value the last successful `type_text` wrote, so `inspect`'s
     /// verification echo reflects it instead of a fixed string -- needed
     /// once a handle-resolved `type_text` can legitimately land on a second
@@ -456,6 +457,11 @@ impl worker_pool::InputEngine for LiveWorker {
         command: &ClickCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         self.probe.click_calls.fetch_add(1, Ordering::SeqCst);
+        *self
+            .probe
+            .last_click_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = command.target.clone();
         Ok(vec![Evidence::Element {
             selector: command.selector.clone(),
             text: None,

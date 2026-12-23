@@ -410,7 +410,7 @@ async fn control_action_accepts_a_two_field_snapshot_target() {
         "two-field target was rejected at the schema layer: {outcome}"
     );
 
-    // accessibleName is still required.
+    // Semantic targets still require accessibleName.
     let rejected = server
         .handle_message(request(
             4,
@@ -432,6 +432,58 @@ async fn control_action_accepts_a_two_field_snapshot_target() {
         json!("schemaViolation"),
         "target without accessibleName must be rejected: {rejected}"
     );
+}
+
+#[tokio::test]
+async fn control_action_snapshot_ref_reaches_the_runtime_on_both_mcp_routes() {
+    let server = fixture_server(Capability::ALL.to_vec()).await;
+    let created = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_create","arguments":{"profile":"fixture"}}),
+        ))
+        .await
+        .unwrap();
+    let session_id = &created["result"]["structuredContent"]["id"];
+    let page_id = PageId::new();
+    let action = json!({"target":{"snapshotRef":"e1"},"action":{"kind":"activate"}});
+    let calls = [
+        json!({
+            "name":"control_action",
+            "arguments":{
+                "sessionId":session_id,
+                "pageId":page_id,
+                "target":action["target"],
+                "action":action["action"]
+            }
+        }),
+        json!({
+            "name":"command_execute",
+            "arguments":{"envelope":{
+                "schemaVersion":CommandEnvelope::SCHEMA_VERSION,
+                "commandId":CommandId::new(),
+                "workflowId":WorkflowId::new(),
+                "attemptId":AttemptId::new(),
+                "sessionId":session_id,
+                "pageId":page_id,
+                "deadline":types::WireTimestamp::now() + Duration::from_secs(30),
+                "command":{"kind":"primitive","input":{"kind":"controlAction","input":action}}
+            }}
+        }),
+    ];
+    for (index, call) in calls.into_iter().enumerate() {
+        let response = server
+            .handle_message(request(3 + index as u64, "tools/call", call))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"];
+        assert_eq!(outcome["status"], "failed", "{response}");
+        assert_eq!(
+            outcome["error"]["message"], "snapshot ref e1 is not in the latest snapshot",
+            "{response}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2465,6 +2517,103 @@ async fn page_read_can_observe_an_owned_page_without_browser_mutation() {
         other["error"]["data"]["interfaceError"]["code"], "notFound",
         "{other}"
     );
+}
+
+#[tokio::test]
+async fn click_by_snapshot_ref_hits_the_same_node_as_the_role_target() {
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-0000000000e1")),
+            [
+                Capability::SessionRead,
+                Capability::SessionWrite,
+                Capability::PageRead,
+                Capability::PageWrite,
+                Capability::BrowserMutate,
+            ],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let live = common::live_server(handle).await;
+    common::initialize(&live.server).await;
+    let mut next_id = 40;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    let snapshot = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"a11y_snapshot","arguments":{"sessionId":session_id,"pageId":page_id}}),
+        ))
+        .await
+        .unwrap();
+    next_id += 1;
+    let nodes = snapshot["result"]["structuredContent"]["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["kind"] == "accessibilitySnapshot")
+        .and_then(|item| item["nodes"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let node = nodes
+        .iter()
+        .find(|node| node["snapshotRef"].is_string() && node["target"].is_object())
+        .unwrap_or_else(|| panic!("snapshot minted no ref: {snapshot}"));
+    let snapshot_ref = node["snapshotRef"].as_str().unwrap().to_owned();
+    let role_target = node["target"].clone();
+
+    let by_role = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session_id,"pageId":page_id,"target":role_target}}),
+        ))
+        .await
+        .unwrap();
+    next_id += 1;
+    assert_eq!(
+        by_role["result"]["structuredContent"]["status"], "completed",
+        "{by_role}"
+    );
+    let role_click = live
+        .probe
+        .last_click_target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("role click reached the worker");
+
+    let by_ref = live
+        .server
+        .handle_message(request(
+            next_id,
+            "tools/call",
+            json!({"name":"click","arguments":{"sessionId":session_id,"pageId":page_id,"target":{"snapshotRef":snapshot_ref}}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        by_ref["result"]["structuredContent"]["status"], "completed",
+        "{by_ref}"
+    );
+    let ref_click = live
+        .probe
+        .last_click_target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("snapshot-ref click reached the worker");
+    assert_eq!(ref_click.role, role_click.role);
+    assert_eq!(ref_click.accessible_name, role_click.accessible_name);
+    assert_eq!(ref_click.ordinal, role_click.ordinal);
+    assert_eq!(ref_click.frame_path, role_click.frame_path);
+    assert!(ref_click.snapshot_ref.is_none());
 }
 
 #[tokio::test]
