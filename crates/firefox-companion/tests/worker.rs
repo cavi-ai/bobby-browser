@@ -882,6 +882,77 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
 }
 
 #[tokio::test]
+async fn firefox_full_page_screenshot_returns_a_png_artifact() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = ArtifactStore::new(root.path().join("artifacts"), 1024 * 1024, 4096);
+    let session = SessionId::new();
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({"result": {"type": "string", "value": "https://example.test/"}})),
+        Ok(json!({"data": PNG})),
+    ]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation()))
+        .await
+        .with_runtime_storage(session.clone(), artifacts, root.path().join("downloads"));
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+
+    let evidence = worker_pool::CaptureEngine::capture_screenshot(
+        &worker,
+        &page,
+        &types::CaptureScreenshotCommand {
+            mode: types::ScreenshotMode::FullPage,
+            max_edge: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let capture = bidi
+        .calls()
+        .await
+        .into_iter()
+        .find(|call| call.method == "browsingContext.captureScreenshot")
+        .expect("full-page capture must call BiDi");
+    assert_eq!(capture.params["origin"], "document");
+    assert_eq!(capture.params["context"], "context-1");
+    assert!(capture.params.get("clip").is_none());
+
+    match &evidence[0] {
+        Evidence::Screenshot {
+            artifact_id,
+            media_type,
+            width,
+            height,
+            bytes,
+            sha256,
+            origin,
+        } => {
+            assert_eq!(media_type, "image/png");
+            assert_eq!(*width, 1);
+            assert_eq!(*height, 1);
+            assert_eq!(*bytes, 69);
+            assert_eq!(sha256.len(), 64);
+            assert_eq!(origin.session_id.as_ref(), Some(&session));
+            assert_eq!(origin.page_id.as_ref(), Some(&page));
+            assert_eq!(origin.url.as_deref(), Some("https://example.test/"));
+            let stored = root
+                .path()
+                .join("artifacts")
+                .join(session.0.to_string())
+                .join(artifact_id)
+                .join(format!("{artifact_id}.png"));
+            let png = std::fs::read(&stored).unwrap_or_else(|error| {
+                panic!("PNG artifact missing at {}: {error}", stored.display())
+            });
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        }
+        other => panic!("unexpected evidence: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn firefox_http_only_cookie_deletion_uses_storage_delete() {
     let cookies = json!({"cookies":[
         {"name":"normal","domain":"example.test","path":"/","value":{"type":"string","value":"public"}},
