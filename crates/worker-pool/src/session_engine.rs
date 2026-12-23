@@ -35,6 +35,7 @@ pub fn choose_session_engine(
 ) -> Result<ChosenSessionEngine, SessionEngineError> {
     let selection = startable(persisted);
     let preference = match session_engine {
+        Some(SkillBrowserEngine::WebKit) => return Err(no_webkit_worker()),
         Some(engine) => EnginePreference::for_engine(engine),
         None => map_preference(selection.preference.clone())?,
     };
@@ -75,7 +76,8 @@ fn map_preference(config: EnginePreferenceConfig) -> Result<EnginePreference, Se
                 // Firefox-only ProfileId (a UUID) cannot carry an arbitrary
                 // Chromium profile name.
                 BrowserEngine::Chromium => None,
-                _ => profile_id
+                BrowserEngine::WebKit => return Err(no_webkit_worker()),
+                BrowserEngine::Firefox => profile_id
                     .map(|value| {
                         uuid::Uuid::parse_str(&value)
                             .map(ProfileId)
@@ -87,9 +89,23 @@ fn map_preference(config: EnginePreferenceConfig) -> Result<EnginePreference, Se
             };
             Ok(EnginePreference::Exact { engine, profile_id })
         }
+        EnginePreferenceConfig::Prefer { engines }
+            if !engines.is_empty()
+                && engines
+                    .iter()
+                    .all(|engine| *engine == BrowserEngineConfig::WebKit) =>
+        {
+            Err(no_webkit_worker())
+        }
         EnginePreferenceConfig::Prefer { engines } => Ok(EnginePreference::Prefer {
             engines: engines.into_iter().map(browser_engine).collect(),
         }),
+    }
+}
+
+fn no_webkit_worker() -> SessionEngineError {
+    SessionEngineError {
+        message: "webkit has no browser worker; choose chromium or firefox".into(),
     }
 }
 
@@ -238,6 +254,78 @@ mod tests {
             }
         );
         assert_eq!(chosen.selection, persisted);
+    }
+
+    #[test]
+    fn session_webkit_choice_names_the_engines_with_a_worker() {
+        let error = choose_session_engine(
+            BrowserSelectionConfig::default(),
+            Some(SkillBrowserEngine::WebKit),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "webkit has no browser worker; choose chromium or firefox"
+        );
+    }
+
+    #[test]
+    fn persisted_exact_webkit_names_the_engines_with_a_worker() {
+        for profile_id in [None, Some("not-a-uuid".to_string())] {
+            let persisted = BrowserSelectionConfig {
+                preference: EnginePreferenceConfig::Exact {
+                    engine: BrowserEngineConfig::WebKit,
+                    profile_id,
+                },
+                firefox: Vec::new(),
+                chromium: Vec::new(),
+            };
+
+            let error = choose_session_engine(persisted, None).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "webkit has no browser worker; choose chromium or firefox"
+            );
+        }
+    }
+
+    #[test]
+    fn prefer_list_needs_an_engine_with_a_worker() {
+        let prefer = |engines| BrowserSelectionConfig {
+            preference: EnginePreferenceConfig::Prefer { engines },
+            firefox: Vec::new(),
+            chromium: Vec::new(),
+        };
+
+        let error =
+            choose_session_engine(prefer(vec![BrowserEngineConfig::WebKit]), None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "webkit has no browser worker; choose chromium or firefox"
+        );
+
+        let chosen = choose_session_engine(
+            prefer(vec![
+                BrowserEngineConfig::WebKit,
+                BrowserEngineConfig::Chromium,
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen.preference,
+            EnginePreference::Prefer {
+                engines: vec![BrowserEngine::WebKit, BrowserEngine::Chromium],
+            }
+        );
+
+        let chosen = choose_session_engine(prefer(Vec::new()), None).unwrap();
+        assert_eq!(
+            chosen.preference,
+            EnginePreference::Prefer { engines: vec![] }
+        );
     }
 
     #[test]
