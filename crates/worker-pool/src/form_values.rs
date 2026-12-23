@@ -77,7 +77,7 @@ pub(crate) fn with_inspection_form_values(text: String, page_id: &PageId, encode
 
 /// `text` followed by the snapshot's listed field values, or `text` as it
 /// was when no field is listed.
-fn with_form_values(mut text: String, snapshot: &FormSnapshot) -> String {
+pub(crate) fn with_form_values(mut text: String, snapshot: &FormSnapshot) -> String {
     let lines: Vec<String> = snapshot
         .forms
         .iter()

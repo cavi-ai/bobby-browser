@@ -3563,7 +3563,7 @@ async fn a_covered_click_names_the_covering_element() {
     worker.close().await.unwrap();
 }
 
-/// Whole-page text past the page-text bound is cut in the page and flagged.
+/// Whole-page text is cut at the bound while complete form values are kept.
 #[tokio::test]
 #[ignore = "requires installed Chrome or Chromium"]
 async fn page_inspect_cuts_text_past_the_bound_and_flags_it() {
@@ -3595,7 +3595,8 @@ async fn page_inspect_cuts_text_past_the_bound_and_flags_it() {
                 url: concat!(
                     "data:text/html,<main id=feed></main><script>",
                     "document.getElementById('feed').textContent=",
-                    "'Row of listing text. '.repeat(50000);</script>"
+                    "'Row of listing text. '.repeat(50000);</script>",
+                    "<label>Email <input type=email value=ada@example.test></label>"
                 )
                 .into(),
                 wait_until: WaitUntil::DomContentLoaded,
@@ -3615,13 +3616,13 @@ async fn page_inspect_cuts_text_past_the_bound_and_flags_it() {
     else {
         panic!("inspect returned no inspection: {evidence:?}");
     };
-    assert!(text.starts_with("Row of listing text."), "{}", &text[..64]);
+    let (body, fields) = text
+        .split_once("\n\nForm field values:\n")
+        .expect("bounded page text should include its form values");
+    assert!(body.starts_with("Row of listing text."));
+    assert_eq!(fields, "Email: \"ada@example.test\"");
     assert!(*truncated, "text past the bound must be flagged");
-    assert!(
-        text.chars().count() <= worker_pool::MAX_INSPECT_TEXT_CHARS,
-        "returned {} chars",
-        text.chars().count()
-    );
+    assert_eq!(body.chars().count(), worker_pool::MAX_INSPECT_TEXT_CHARS);
 
     let evidence = observation
         .inspect(
