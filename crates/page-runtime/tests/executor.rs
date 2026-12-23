@@ -38,8 +38,8 @@ enum DriverMode {
     StateConflict,
     CommitFail,
     CommitPause,
-    /// First launch's page commands fail with a dead-browser error;
-    /// replacements are healthy. Exercises command-path revival.
+    /// First launch's page commands fail with a dead-browser error, except its
+    /// first navigation; replacements are healthy. Exercises command-path revival.
     DeadWorkerCommands,
     /// First command fails with a dead-browser error, but the worker's
     /// process is still alive, so the reattach path reconnects and the
@@ -67,6 +67,12 @@ enum DriverMode {
     /// CURRENT lease (no reconnect) proves the page itself is gone: this
     /// must fail permanently without ever probing `reconnect_live_process`.
     TransientTargetLossPageClosed,
+    /// First launch behaves like `DeadWorkerCommands`; only the first
+    /// navigation on its replacement, the reload, fails.
+    DeadWorkerReloadFails,
+    /// First launch behaves like `DeadWorkerCommands`; the named
+    /// session-policy write fails on its replacement.
+    DeadWorkerPolicyFails(&'static str),
 }
 
 struct RecordingJournal {
@@ -162,6 +168,8 @@ struct FakeWorker {
     /// distinct from `reattached` because these modes never call
     /// `reconnect_live_process`.
     probed_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Navigations this worker has received.
+    navigations: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -196,6 +204,10 @@ impl BrowserWorker for FakeWorker {
         Ok(())
     }
 
+    fn session_settings(&self) -> Option<&dyn worker_pool::SessionSettings> {
+        Some(self)
+    }
+
     fn tabs(&self) -> Option<&dyn worker_pool::TabsEngine> {
         Some(self)
     }
@@ -218,6 +230,30 @@ impl BrowserWorker for FakeWorker {
 
     fn wait_provider(&self) -> Option<&dyn worker_pool::WaitProvider> {
         Some(self)
+    }
+}
+
+impl FakeWorker {
+    fn policy_write(&self, name: &str) -> Result<(), CommandError> {
+        match self.mode {
+            DriverMode::DeadWorkerPolicyFails(failing) if failing == name => Err(driver_failure()),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl worker_pool::SessionSettings for FakeWorker {
+    async fn set_fingerprint_enabled(&self, _: bool) -> Result<(), CommandError> {
+        self.policy_write("set_fingerprint_enabled")
+    }
+
+    async fn set_humanization_enabled(&self, _: bool) -> Result<(), CommandError> {
+        self.policy_write("set_humanization_enabled")
+    }
+
+    async fn set_extension_windows_enabled(&self, _: bool) -> Result<(), CommandError> {
+        self.policy_write("set_extension_windows_enabled")
     }
 }
 
@@ -261,6 +297,9 @@ impl worker_pool::TabsEngine for FakeWorker {
                 retryable: true,
             });
         }
+        if matches!(self.mode, DriverMode::DeadWorkerPolicyFails(_)) {
+            self.events.lock().await.push("browser:reopen_page".into());
+        }
         *self.known_page.lock().await = Some(page_id);
         Ok(())
     }
@@ -274,6 +313,25 @@ impl worker_pool::NavigationEngine for FakeWorker {
         command: &NavigateCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         self.events.lock().await.push("browser:navigate".into());
+        let navigated_before = self
+            .navigations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            > 0;
+        if matches!(self.mode, DriverMode::DeadWorkerCommands) && navigated_before {
+            return Err(CommandError {
+                code: ErrorCode::BrowserCommandFailed,
+                message: "send failed because receiver is gone".into(),
+                layer: ErrorLayer::Driver,
+                retryable: true,
+            });
+        }
+        if matches!(self.mode, DriverMode::DeadWorkerReloadFails) && !navigated_before {
+            self.events
+                .lock()
+                .await
+                .push("browser:reload_failed".into());
+            return Err(driver_failure());
+        }
         Ok(vec![Evidence::Navigation {
             url: command.url.clone(),
             title: "Fixture".into(),
@@ -1008,6 +1066,7 @@ impl WorkerFactory for DeadThenFailFactory {
                 reattached: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 known_page: Arc::new(Mutex::new(None)),
                 probed_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                navigations: std::sync::atomic::AtomicUsize::new(0),
             }));
         }
         Err(CommandError {
@@ -1027,14 +1086,16 @@ impl WorkerFactory for FakeFactory {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // DeadOnOpen/DeadWorkerCommands: only the first launch is dead;
         // replacements are healthy, so a revived session can open pages again.
-        let mode = if matches!(
-            self.mode,
-            DriverMode::DeadOnOpen | DriverMode::DeadWorkerCommands
-        ) && launch > 0
-        {
-            DriverMode::Succeed
-        } else {
-            self.mode
+        let mode = match self.mode {
+            DriverMode::DeadOnOpen | DriverMode::DeadWorkerCommands if launch > 0 => {
+                DriverMode::Succeed
+            }
+            DriverMode::DeadWorkerReloadFails | DriverMode::DeadWorkerPolicyFails(_)
+                if launch == 0 =>
+            {
+                DriverMode::DeadWorkerCommands
+            }
+            mode => mode,
         };
         Ok(Arc::new(FakeWorker {
             id: WorkerId::new(),
@@ -1044,6 +1105,7 @@ impl WorkerFactory for FakeFactory {
             reattached: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             known_page: Arc::new(Mutex::new(None)),
             probed_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            navigations: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 }
@@ -3253,6 +3315,215 @@ async fn a_dead_browser_revive_reports_state_loss_for_mutating_commands() {
         matches!(outcome, CommandOutcome::Completed { .. }),
         "the revived session must keep serving commands: {outcome:?}"
     );
+}
+
+fn type_hello() -> PrimitiveCommand {
+    PrimitiveCommand::TypeText(TypeTextCommand {
+        selector: "#field".into(),
+        target: None,
+        value: "hello".into(),
+        clear_first: false,
+        expected_url: None,
+    })
+}
+
+fn wait_for_network_quiet() -> PrimitiveCommand {
+    PrimitiveCommand::WaitFor(WaitForCommand {
+        condition: WaitCondition::NetworkQuiet {
+            idle_ms: 100,
+            max_in_flight: 0,
+            ignore_url_substrings: Vec::new(),
+            ignore_resource_types: Vec::new(),
+            ignore_long_lived: false,
+        },
+        timeout_ms: 5_000,
+    })
+}
+
+async fn assert_failed_reload_reports_state_loss(command: PrimitiveCommand, event: &str) {
+    let (runtime, session, page, events) = runtime(DriverMode::DeadWorkerReloadFails, None).await;
+    let loaded = runtime
+        .execute(envelope(session.clone(), page.clone(), navigate()))
+        .await;
+    assert!(
+        matches!(loaded, CommandOutcome::Completed { .. }),
+        "{loaded:?}"
+    );
+
+    let outcome = runtime.execute(envelope(session, page, command)).await;
+    let CommandOutcome::Failed {
+        error, evidence, ..
+    } = outcome
+    else {
+        panic!("expected Failed, got {outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::TargetDetached);
+    assert_eq!(error.layer, ErrorLayer::Driver);
+    assert!(!error.retryable);
+    assert!(
+        error
+            .message
+            .starts_with("the browser transport was lost and could not be reattached"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("could not be reloaded"), "{error:?}");
+    assert!(!error.message.contains("the page reloaded"), "{error:?}");
+    assert!(
+        evidence.iter().any(|item| matches!(
+            item,
+            Evidence::Configuration { name, .. } if name == "browserRevived"
+        )),
+        "{evidence:?}"
+    );
+    assert!(
+        evidence.iter().any(|item| matches!(
+            item,
+            Evidence::Configuration { name, value }
+                if name == "pageReloadFailed" && value == "injected driver failure"
+        )),
+        "{evidence:?}"
+    );
+
+    let events = events.lock().await;
+    assert_eq!(
+        events.iter().filter(|seen| *seen == event).count(),
+        1,
+        "the command must not run on the revived worker: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_reload_during_revive_is_reported_to_a_mutating_command() {
+    assert_failed_reload_reports_state_loss(type_hello(), "browser:type_text").await;
+}
+
+#[tokio::test]
+async fn a_failed_reload_during_revive_stops_the_replay_of_a_read() {
+    assert_failed_reload_reports_state_loss(wait_for_network_quiet(), "browser:wait_for").await;
+}
+
+#[tokio::test]
+async fn a_failed_reload_during_revive_still_replays_a_navigation() {
+    let (runtime, session, page, events) = runtime(DriverMode::DeadWorkerReloadFails, None).await;
+    let loaded = runtime
+        .execute(envelope(session.clone(), page.clone(), navigate()))
+        .await;
+    assert!(
+        matches!(loaded, CommandOutcome::Completed { .. }),
+        "{loaded:?}"
+    );
+
+    let outcome = runtime.execute(envelope(session, page, navigate())).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let events = events.lock().await;
+    let navigations: Vec<_> = events
+        .iter()
+        .map(String::as_str)
+        .filter(|event| event.starts_with("browser:navigate") || *event == "browser:reload_failed")
+        .collect();
+    assert_eq!(
+        navigations,
+        [
+            "browser:navigate",
+            "browser:navigate",
+            "browser:navigate",
+            "browser:reload_failed",
+            "browser:navigate",
+        ],
+        "one load and one lost command, then the failed reload and the replay"
+    );
+}
+
+#[tokio::test]
+async fn a_revive_without_a_last_url_reports_a_blank_page() {
+    let (runtime, session, page, events) = runtime(DriverMode::DeadWorkerCommands, None).await;
+    let outcome = runtime.execute(envelope(session, page, type_hello())).await;
+    let CommandOutcome::Failed { error, .. } = outcome else {
+        panic!("expected Failed, got {outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::TargetDetached);
+    assert!(error.message.contains("blank page"), "{error:?}");
+    assert!(!error.message.contains("reloaded"), "{error:?}");
+    assert!(!events.lock().await.contains(&"browser:navigate".into()));
+}
+
+const POLICY_WRITES: [&str; 3] = [
+    "set_fingerprint_enabled",
+    "set_humanization_enabled",
+    "set_extension_windows_enabled",
+];
+
+async fn assert_failed_policy_write_reports_state_loss(command: PrimitiveCommand, event: &str) {
+    for write in POLICY_WRITES {
+        let (runtime, session, page, events) =
+            runtime(DriverMode::DeadWorkerPolicyFails(write), None).await;
+        let outcome = runtime
+            .execute(envelope(session, page, command.clone()))
+            .await;
+        let CommandOutcome::Failed {
+            error, evidence, ..
+        } = outcome
+        else {
+            panic!("{write}: expected Failed, got {outcome:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TargetDetached, "{write}");
+        assert_eq!(error.layer, ErrorLayer::Driver, "{write}");
+        assert!(!error.retryable, "{write}: {error:?}");
+        assert!(
+            error
+                .message
+                .contains("session policy could not be applied")
+                && error.message.contains(write),
+            "{write}: {error:?}"
+        );
+        assert!(
+            evidence.iter().any(|item| matches!(
+                item,
+                Evidence::Configuration { name, .. } if name == "browserRevived"
+            )),
+            "{write}: {evidence:?}"
+        );
+        assert!(
+            evidence.iter().any(|item| matches!(
+                item,
+                Evidence::Configuration { name, value }
+                    if name == "browserRevivalFailed"
+                        && *value == format!("{write}: injected driver failure")
+            )),
+            "{write}: {evidence:?}"
+        );
+        let events = events.lock().await;
+        assert_eq!(
+            events.iter().filter(|seen| *seen == event).count(),
+            1,
+            "{write}: the command must not run on the revived worker: {events:?}"
+        );
+        assert!(
+            !events.contains(&"browser:reopen_page".into()),
+            "{write}: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_policy_write_during_revive_is_reported_to_a_boundary_click() {
+    let click = PrimitiveCommand::Click(ClickCommand {
+        selector: "#save".into(),
+        target: None,
+        boundary: true,
+        expected_url: None,
+        modifiers: Vec::new(),
+    });
+    assert_failed_policy_write_reports_state_loss(click, "browser:click").await;
+}
+
+#[tokio::test]
+async fn a_failed_policy_write_during_revive_stops_the_replay_of_a_read() {
+    assert_failed_policy_write_reports_state_loss(wait_for_network_quiet(), "browser:wait_for")
+        .await;
 }
 
 /// A closed-session-shaped CDP error does not always mean the browser died:
