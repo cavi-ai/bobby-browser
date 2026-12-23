@@ -17,6 +17,31 @@ pub(crate) struct ToolCall {
     pub(crate) _meta: Option<Value>,
 }
 
+impl ToolCall {
+    /// Expand a validated short control target for the shared command type.
+    /// The runtime resolves the ref before dispatching the control action.
+    pub(crate) fn expand_control_snapshot_ref(&mut self) {
+        let target = match self.name.as_str() {
+            "control_action" => self.arguments.get_mut("target"),
+            "command_execute" => self
+                .arguments
+                .pointer_mut("/envelope/command")
+                .filter(|command| {
+                    command["kind"] == "primitive" && command["input"]["kind"] == "controlAction"
+                })
+                .and_then(|command| command.pointer_mut("/input/input/target")),
+            _ => None,
+        };
+        let Some(target) = target.and_then(Value::as_object_mut) else {
+            return;
+        };
+        if target.len() == 1 && target.get("snapshotRef").is_some_and(Value::is_string) {
+            target.insert("role".to_owned(), Value::String(String::new()));
+            target.insert("accessibleName".to_owned(), Value::String(String::new()));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EmptyArgs {}

@@ -1221,7 +1221,8 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
                 "ordinal":nullable(json!({"type":"integer"})),
                 "framePath":{"type":"array","items":{"type":"object"}},
                 "shadowPath":{"type":"array","items":{"type":"object"}},
-                "allowBestMatch":{"type":"boolean"}
+                "allowBestMatch":{"type":"boolean"},
+                "snapshotRef":nullable(string(1, 32))
             }),
             &[],
         ),
@@ -1249,7 +1250,7 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
         "ControlTarget".to_owned(),
         json!({
             "type":"object",
-            "description":"Snapshot target, or role+accessibleName."
+            "description":"{snapshotRef} from a11y_snapshot, or role+accessibleName."
         }),
     );
     patched.insert(
@@ -1673,7 +1674,7 @@ fn definitions() -> Value {
         // Shared control_action shape: target plus one of seven action kinds.
         // Extracted from the inline schema that alone made control_action the
         // largest entry in tools/list.
-        "ControlTarget": object(json!({
+        "ControlTarget": control_target_input(json!({
             "attributes":{"type":"object","maxProperties":32,"propertyNames":string(1,128),"additionalProperties":string(0,2048)},
             "role":string(1,128),
             "accessibleName":string(0,2048),
@@ -2235,19 +2236,14 @@ fn primitive_commands() -> Vec<Value> {
             "controlAction",
             object(
                 json!({
-                    "target": {
-                        "type":"object",
-                        "additionalProperties":false,
-                        "properties":{
-                            "role":string(1,128),
-                            "accessibleName":string(1,2048),
-                            "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
-                            "framePath":array(any_value(),8),
-                            "shadowPath":array(any_value(),8),
-                            "snapshotRef":nullable(string(1, 32))
-                        },
-                        "required":["role","accessibleName","ordinal","framePath","shadowPath"]
-                    },
+                    "target": control_target_input(json!({
+                        "role":string(1,128),
+                        "accessibleName":string(1,2048),
+                        "ordinal":{"type":["integer","null"],"minimum":0,"maximum":2047},
+                        "framePath":array(any_value(),8),
+                        "shadowPath":array(any_value(),8),
+                        "snapshotRef":nullable(string(1, 32))
+                    }), &["role","accessibleName","ordinal","framePath","shadowPath"]),
                     "action": {"oneOf":[
                         {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"setText"},"value":string(0,4096),"clearFirst":{"type":"boolean","default":true,"description":"replace the current value; set false to append"}},"required":["kind","value"]},
                         {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"setChecked"},"checked":{"type":"boolean"}},"required":["kind","checked"]},
@@ -3428,6 +3424,34 @@ mod tests {
     }
 
     #[test]
+    fn intent_fill_snapshot_ref_matches_the_advertised_schema() {
+        let mut input = json!({
+            "sessionId":"10000000-0000-4000-8000-000000000001",
+            "pageId":"10000000-0000-4000-8000-000000000002",
+            "workflowId":"10000000-0000-4000-8000-000000000003",
+            "purpose":"set priority",
+            "value":{"kind":"setText","value":"high"},
+            "hints":{"snapshotRef":"e1"}
+        });
+        let advertised = advertised_tool_schema("intent_fill");
+        for (reference, valid) in [
+            (json!("e1"), true),
+            (Value::Null, true),
+            (json!(""), false),
+            (json!("e".repeat(33)), false),
+            (json!(1), false),
+        ] {
+            input["hints"]["snapshotRef"] = reference;
+            assert_eq!(accepts(&advertised, &input), valid, "{input}");
+            assert_eq!(
+                validate_tool_arguments("intent_fill", &input).is_ok(),
+                valid,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn hints_take_any_accessible_name_a_target_can_carry() {
         let limit = definitions()["ControlTarget"]["properties"]["accessibleName"]["maxLength"]
             .as_u64()
@@ -4282,6 +4306,17 @@ fn form_option() -> Value {
         }),
         &["value", "label"],
     )
+}
+
+fn control_target_input(properties: Value, semantic_required: &[&str]) -> Value {
+    let mut schema = object(properties, &[]);
+    schema["if"] = json!({
+        "required":["snapshotRef"],
+        "properties":{"snapshotRef":{"type":"string"}},
+        "maxProperties":1
+    });
+    schema["else"] = json!({"required":semantic_required});
+    schema
 }
 
 fn object(properties: Value, required: &[&str]) -> Value {

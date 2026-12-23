@@ -410,7 +410,7 @@ async fn control_action_accepts_a_two_field_snapshot_target() {
         "two-field target was rejected at the schema layer: {outcome}"
     );
 
-    // accessibleName is still required.
+    // Semantic targets still require accessibleName.
     let rejected = server
         .handle_message(request(
             4,
@@ -432,6 +432,58 @@ async fn control_action_accepts_a_two_field_snapshot_target() {
         json!("schemaViolation"),
         "target without accessibleName must be rejected: {rejected}"
     );
+}
+
+#[tokio::test]
+async fn control_action_snapshot_ref_reaches_the_runtime_on_both_mcp_routes() {
+    let server = fixture_server(Capability::ALL.to_vec()).await;
+    let created = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_create","arguments":{"profile":"fixture"}}),
+        ))
+        .await
+        .unwrap();
+    let session_id = &created["result"]["structuredContent"]["id"];
+    let page_id = PageId::new();
+    let action = json!({"target":{"snapshotRef":"e1"},"action":{"kind":"activate"}});
+    let calls = [
+        json!({
+            "name":"control_action",
+            "arguments":{
+                "sessionId":session_id,
+                "pageId":page_id,
+                "target":action["target"],
+                "action":action["action"]
+            }
+        }),
+        json!({
+            "name":"command_execute",
+            "arguments":{"envelope":{
+                "schemaVersion":CommandEnvelope::SCHEMA_VERSION,
+                "commandId":CommandId::new(),
+                "workflowId":WorkflowId::new(),
+                "attemptId":AttemptId::new(),
+                "sessionId":session_id,
+                "pageId":page_id,
+                "deadline":types::WireTimestamp::now() + Duration::from_secs(30),
+                "command":{"kind":"primitive","input":{"kind":"controlAction","input":action}}
+            }}
+        }),
+    ];
+    for (index, call) in calls.into_iter().enumerate() {
+        let response = server
+            .handle_message(request(3 + index as u64, "tools/call", call))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"];
+        assert_eq!(outcome["status"], "failed", "{response}");
+        assert_eq!(
+            outcome["error"]["message"], "snapshot ref e1 is not in the latest snapshot",
+            "{response}"
+        );
+    }
 }
 
 #[tokio::test]

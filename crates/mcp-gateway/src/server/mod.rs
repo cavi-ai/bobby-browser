@@ -1196,6 +1196,7 @@ impl Server {
                 self.workflow_handles.live_binding_count(),
             );
         }
+        call.expand_control_snapshot_ref();
         if let Some(metrics) = metrics {
             metrics.record_workflow_call(workflow_call_class(&call.name));
         }
