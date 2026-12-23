@@ -22,6 +22,7 @@ worker-pool.workspace = true
 types.workspace = true
 
 [dev-dependencies]
+bobby-browser-client.workspace = true
 tempfile.workspace = true
 acp-gateway.workspace = true
 async-trait.workspace = true

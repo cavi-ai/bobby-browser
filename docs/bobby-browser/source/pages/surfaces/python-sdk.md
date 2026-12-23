@@ -58,6 +58,8 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with `max
 | `read_artifact(reference)` | `GET /v1/artifacts/{id}` |
 | `submit_job`, `job_status`, `cancel_job` | `/v1/jobs` |
 | `resolve_job(job_id, input)` | `POST /v1/jobs/{job}/resolution` |
+| `issue_principal(input, options=None)` | `POST /v1/principals`. Returns the scoped principal with its one-time `bearer` |
+| `revoke_principal(principal_id)` | `DELETE /v1/principals/{id}` |
 
 Both runtime info methods request `lostSessions`, the caller's sessions and
 pages from the previous runtime when that information is available.

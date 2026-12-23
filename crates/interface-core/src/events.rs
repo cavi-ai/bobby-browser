@@ -4,10 +4,11 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 use types::{EventCursor, PrincipalId};
+
+pub use types::{Event, EventBatch, EventGap, EventGapReason};
 
 const MAX_EVENT_KIND_BYTES: usize = 128;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
@@ -16,46 +17,6 @@ const MAX_PAYLOAD_DEPTH: usize = 8;
 const MAX_PAYLOAD_ENTRIES: usize = 64;
 const MAX_PAYLOAD_KEY_BYTES: usize = 128;
 const MAX_PAYLOAD_STRING_BYTES: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Event {
-    pub cursor: EventCursor,
-    pub kind: String,
-    pub payload: Value,
-}
-
-impl Event {
-    pub fn new(kind: impl Into<String>, payload: Value) -> Self {
-        Self {
-            cursor: EventCursor::ZERO,
-            kind: kind.into(),
-            payload,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EventBatch {
-    pub events: Vec<Event>,
-    pub latest_available: EventCursor,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EventGapReason {
-    HistoryLost,
-    InvalidLimit,
-    InvalidCursor,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EventGap {
-    pub reason: EventGapReason,
-    pub earliest_available: EventCursor,
-}
 
 #[derive(Clone)]
 pub struct EventStore {

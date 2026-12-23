@@ -9,6 +9,7 @@ import type {
   AccessibilityTarget,
   RecoveryStatus,
   CandidateEvidence,
+  Capability,
   CommandError,
   CommandErrorCode,
   CommandOutcome,
@@ -28,6 +29,8 @@ import type {
   FormSnapshot,
   FormValidationIssue,
   InterfaceEvent,
+  IssuedPrincipal,
+  IssuePrincipalRequest,
   JsonValue,
   JobResolutionRequest,
   JobResolutionReceipt,
@@ -236,6 +239,36 @@ export function isJobResolutionReceipt(value: unknown): value is JobResolutionRe
     && isJobResolutionRequest({ decision: value.decision, evidenceSha256: value.evidenceSha256 })
     && isJobId(value.jobId) && isUuid(value.actor)
     && isIsoTimestamp(value.resolvedAt) && value.provenance === "operatorAttested";
+}
+
+const CAPABILITIES: Record<Capability, true> = {
+  "session:read": true, "session:write": true, "page:read": true, "page:write": true, "context:read": true,
+  "browser:mutate": true, "network:egress": true, "file:upload": true, "file:download": true,
+  "javascript:evaluate": true, "intent:execute": true, "vision:assist": true, "recovery:read": true, "recovery:write": true,
+  "artifact:read": true, "artifact:capture": true, "job:submit": true, "job:read": true, "job:cancel": true,
+  "authority:admin": true, "browser:fingerprint": true, "browser:humanize": true,
+};
+
+/** Type guard for {@link Capability} values. */
+export function isCapability(value: unknown): value is Capability {
+  return isString(value) && Object.hasOwn(CAPABILITIES, value);
+}
+
+function hasPrincipalFields(value: Record<string, unknown>): boolean {
+  return isUuid(value.principalId)
+    && Array.isArray(value.capabilities) && value.capabilities.length > 0
+    && value.capabilities.every(isCapability)
+    && isIsoTimestamp(value.expiresAt);
+}
+
+export function isIssuePrincipalRequest(value: unknown): value is IssuePrincipalRequest {
+  return hasExactKeys(value, ["principalId", "capabilities", "expiresAt"]) && hasPrincipalFields(value);
+}
+
+export function isIssuedPrincipal(value: unknown): value is IssuedPrincipal {
+  return hasExactKeys(value, ["bearer", "principalId", "capabilities", "expiresAt"])
+    && isString(value.bearer) && value.bearer.length > 0
+    && hasPrincipalFields(value);
 }
 
 export function isJobStatusResponse(value: unknown): value is JobStatusResponse {

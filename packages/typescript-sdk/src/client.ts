@@ -1,9 +1,9 @@
 import type { SessionCapabilities } from "./contracts.js";
 import { isSessionCapabilities } from "./validators.js";
-import { INTERFACE_VERSION, type ArtifactReference, type CheckpointRequest, type CommandEnvelope, type CommandOutcome, type ContextAskResponse, type ContextNeighborsResponse, type ContextSiteResponse, type CreateSessionRequest, type EventOptions, type EventGap, type FormSnapshot, type FormSnapshotOptions, type InterfaceError, type InterfaceEvent, type JobResolutionRequest, type JobResolutionReceipt, type JobStatusResponse, type JobSubmitResponse, type OpenPageRequest, type RecoveryDecision, type RecoveryStatus, type RequestOptions, type RuntimeInfo, type SessionState, type SubmitJobRequest, type PageState, type WorkflowCheckpoint } from "./contracts.js";
+import { INTERFACE_VERSION, type ArtifactReference, type CheckpointRequest, type CommandEnvelope, type CommandOutcome, type ContextAskResponse, type ContextNeighborsResponse, type ContextSiteResponse, type CreateSessionRequest, type EventOptions, type EventGap, type FormSnapshot, type FormSnapshotOptions, type InterfaceError, type InterfaceEvent, type IssuedPrincipal, type IssuePrincipalRequest, type JobResolutionRequest, type JobResolutionReceipt, type JobStatusResponse, type JobSubmitResponse, type OpenPageRequest, type RecoveryDecision, type RecoveryStatus, type RequestOptions, type RuntimeInfo, type SessionState, type SubmitJobRequest, type PageState, type WorkflowCheckpoint } from "./contracts.js";
 import { RuntimeClientError, type RuntimeErrorRedactor } from "./errors.js";
 import { isInterfaceError } from "./events.js";
-import { hasExactKeys, isCommandOutcome, isContextAskResponse, isContextNeighborsResponse, isContextSiteResponse, isEventBatch, isEventGap, isFormSnapshot, isJobId, isJobResolutionRequest, isJobResolutionReceipt, isJobStatusResponse, isJobSubmitResponse, isPageState, isRecoveryDecision, isRecoveryStatus, isRuntimeInfo, isSessionState, isSessionStateList, isSubmitJobRequest, isUuid, isWorkflowCheckpoint } from "./validators.js";
+import { hasExactKeys, isCommandOutcome, isContextAskResponse, isContextNeighborsResponse, isContextSiteResponse, isEventBatch, isEventGap, isFormSnapshot, isIssuedPrincipal, isIssuePrincipalRequest, isJobId, isJobResolutionRequest, isJobResolutionReceipt, isJobStatusResponse, isJobSubmitResponse, isPageState, isRecoveryDecision, isRecoveryStatus, isRuntimeInfo, isSessionState, isSessionStateList, isSubmitJobRequest, isUuid, isWorkflowCheckpoint } from "./validators.js";
 
 const JSON_CONTENT_TYPE = /^application\/json(?:\s*;|$)/i;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -187,6 +187,27 @@ export class BrowserRuntimeClient {
   async cancelJob(jobId: string, options?: RequestOptions): Promise<void> {
     if (!isJobId(jobId)) throw this.#protocol("job id must use the runtime job identifier format");
     const scoped = await this.#request("DELETE", `/v1/jobs/${encodeURIComponent(jobId)}`, undefined, options);
+    try {
+      if (scoped.response.status === 204) return;
+      throw this.#responseError(scoped.response.status, await this.#readJson(scoped.response, scoped.scope));
+    } finally { scoped.scope.dispose(); }
+  }
+
+  /** `POST /v1/principals` — issue a scoped principal. Requires authority:admin. */
+  async issuePrincipal(input: IssuePrincipalRequest, options?: RequestOptions): Promise<IssuedPrincipal> {
+    if (!isIssuePrincipalRequest(input)) throw this.#protocol("principal request has an invalid shape");
+    return this.#consumeJson("POST", "/v1/principals", input, options, (response, payload) => {
+      if (!response.ok) throw this.#responseError(response.status, payload);
+      // The body holds the issued bearer, so the error text is fixed.
+      if (response.status !== 201 || !isIssuedPrincipal(payload) || payload.principalId !== input.principalId) throw this.#protocol("issued principal response has an unexpected shape", response.status);
+      return payload;
+    });
+  }
+
+  /** `DELETE /v1/principals/{id}` — revoke a principal. Requires authority:admin. */
+  async revokePrincipal(principalId: string, options?: RequestOptions): Promise<void> {
+    if (!isUuid(principalId)) throw this.#protocol("principal id must be a UUID");
+    const scoped = await this.#request("DELETE", `/v1/principals/${encodeURIComponent(principalId)}`, undefined, options);
     try {
       if (scoped.response.status === 204) return;
       throw this.#responseError(scoped.response.status, await this.#readJson(scoped.response, scoped.scope));

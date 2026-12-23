@@ -105,6 +105,7 @@ role/name pairs.
 | `submit` | Submit a `CommandEnvelope`, primitive or intent |
 | `checkpoint` / `recoveryStatus` / `recover` | Workflow checkpoint and recovery |
 | `events` | Async-iterate retained events from a cursor |
+| `issuePrincipal` / `revokePrincipal` | Issue and revoke scoped principals |
 | `artifact` | Stream a digest-verified artifact |
 
 Every method accepts an `idempotencyKey`, so a retried call replays the

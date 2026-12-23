@@ -33,6 +33,8 @@ Issued capabilities must be a subset of the issuer's, cannot include `authority:
 
 The `201` response repeats these fields and adds `bearer`. A caller without `authority:admin` gets `403`. After revocation (`204`), the token gets `401`. The full request is in [Authentication](../guides/auth.md#issue-a-scoped-token).
 
+Each SDK wraps both routes: `issue_principal` and `revoke_principal` in the Rust and Python clients, `issuePrincipal` and `revokePrincipal` in the TypeScript client. The issued bearer is in the return value only; the clients keep it out of error text.
+
 ## Practice
 
 - Issue the narrowest capabilities each job needs, and keep `authority:admin` off worker hosts.

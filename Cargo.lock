@@ -2340,6 +2340,7 @@ dependencies = [
  "artifact-store",
  "async-trait",
  "axum",
+ "bobby-browser-client",
  "broker",
  "config",
  "hex",

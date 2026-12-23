@@ -161,6 +161,54 @@ impl From<u64> for EventCursor {
     }
 }
 
+/// One runtime event; the store assigns `cursor` on append.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub cursor: EventCursor,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+impl Event {
+    pub fn new(kind: impl Into<String>, payload: serde_json::Value) -> Self {
+        Self {
+            cursor: EventCursor::ZERO,
+            kind: kind.into(),
+            payload,
+        }
+    }
+}
+
+/// Events after a cursor, oldest first, with the latest cursor in the store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EventBatch {
+    pub events: Vec<Event>,
+    pub latest_available: EventCursor,
+}
+
+/// Why an event read could not continue from its cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum EventGapReason {
+    HistoryLost,
+    InvalidLimit,
+    InvalidCursor,
+}
+
+/// A refused event read and the earliest cursor still available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EventGap {
+    pub reason: EventGapReason,
+    pub earliest_available: EventCursor,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

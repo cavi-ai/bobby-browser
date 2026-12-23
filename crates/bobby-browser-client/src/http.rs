@@ -1,7 +1,7 @@
 use jiff::SignedDuration;
 use reqwest::{Client, Method};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use thiserror::Error;
@@ -10,16 +10,23 @@ use uuid::Uuid;
 use crate::{
     CheckpointRequest, CommandEnvelope, CommandOutcome, ContextAskResponse, ContextMissReason,
     ContextNeighborsResponse, ContextNextStep, ContextSiteResponse, CreateSessionRequest,
-    FormSnapshot, JobId, JobResolutionReceipt, JobResolutionRequest, JobStatusResponse,
-    JobSubmitResponse, OpenPageRequest, PageId, PageState, RecoveryDecision, RecoveryStatus,
-    RuntimeInfo, SessionId, SessionState, SubmitJobRequest, WorkflowCheckpoint, WorkflowId,
-    CURRENT_INTERFACE_VERSION, INCLUDE_LOST_SESSIONS_HEADER,
+    EventBatch, EventCursor, EventGap, FormSnapshot, InterfaceError, IssuePrincipalRequest,
+    IssuedPrincipal, JobId, JobResolutionReceipt, JobResolutionRequest, JobStatusResponse,
+    JobSubmitResponse, OpenPageRequest, PageId, PageState, PrincipalId, RecoveryDecision,
+    RecoveryStatus, RuntimeInfo, SessionId, SessionState, SubmitJobRequest, WorkflowCheckpoint,
+    WorkflowId, CURRENT_INTERFACE_VERSION, INCLUDE_LOST_SESSIONS_HEADER,
 };
 
 /// Client hard bounds for [`BrowserRuntimeClient::artifact`], mirroring the
 /// TypeScript SDK defaults.
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SDK_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most events one [`BrowserRuntimeClient::events`] call may request.
+pub const MAX_EVENT_READ_LIMIT: usize = 256;
+
+/// Largest event cursor the SDKs accept.
+const MAX_EVENT_CURSOR: u64 = (1 << 53) - 1;
 
 /// Errors returned by [`BrowserRuntimeClient`].
 ///
@@ -36,6 +43,9 @@ pub enum ClientError {
     /// Response body could not be interpreted, or client preconditions failed.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The event cursor cannot be continued from retained history.
+    #[error("event history has a cursor gap; earliest available cursor is {}", .0.earliest_available.0)]
+    EventGap(EventGap),
 }
 
 impl ClientError {
@@ -47,6 +57,7 @@ impl ClientError {
                 message: message.replace(bearer, ""),
             },
             Self::Protocol(message) => Self::Protocol(message.replace(bearer, "")),
+            Self::EventGap(gap) => Self::EventGap(gap),
         }
     }
 }
@@ -135,6 +146,35 @@ fn recovery_status_code(outcome: &RecoveryDecision) -> reqwest::StatusCode {
         RecoveryDecision::NeedsReconciliation { .. } => reqwest::StatusCode::CONFLICT,
         _ => reqwest::StatusCode::OK,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EventReadResponse {
+    Batch(EventBatch),
+    Gap {
+        #[serde(rename = "error")]
+        _error: InterfaceError,
+        gap: EventGap,
+    },
+}
+
+fn event_read_status_code(response: &EventReadResponse) -> reqwest::StatusCode {
+    match response {
+        EventReadResponse::Batch(_) => reqwest::StatusCode::OK,
+        EventReadResponse::Gap { .. } => reqwest::StatusCode::CONFLICT,
+    }
+}
+
+/// True for 1 to `limit` events with cursors ascending from `after` to at most `latest_available`.
+fn is_event_batch(batch: &EventBatch, after: EventCursor, limit: usize) -> bool {
+    let mut previous = after;
+    (1..=limit).contains(&batch.events.len())
+        && batch.events.iter().all(|event| {
+            let ascends = event.cursor > previous && event.cursor <= batch.latest_available;
+            previous = event.cursor;
+            ascends
+        })
 }
 
 fn request_deadline(timeout: Duration) -> Result<crate::WireTimestamp, ClientError> {
@@ -499,6 +539,55 @@ impl BrowserRuntimeClient {
         .await
     }
 
+    /// `POST /v1/principals` — issue a scoped principal. Needs `authority:admin`.
+    pub async fn issue_principal(
+        &self,
+        input: &IssuePrincipalRequest,
+        options: Option<RequestOptions>,
+    ) -> Result<IssuedPrincipal, ClientError> {
+        if input.capabilities.is_empty() {
+            return Err(ClientError::Protocol(
+                "principal request must name at least one capability".into(),
+            ));
+        }
+        let timeout = options.as_ref().and_then(|options| options.timeout);
+        request_deadline(timeout.unwrap_or(self.default_timeout))?;
+        let answer = self
+            .json_with_status(
+                Method::POST,
+                "/v1/principals",
+                Some(input),
+                options,
+                Some(reqwest::StatusCode::CREATED),
+            )
+            .await;
+        match answer {
+            Ok(IssuedPrincipal {
+                ref principal_id, ..
+            }) if *principal_id == input.principal_id => answer,
+            // A parse error can quote the body, which holds the issued bearer.
+            Ok(_) | Err(ClientError::Protocol(_)) => Err(ClientError::Protocol(
+                "issued principal response has an unexpected shape".into(),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `DELETE /v1/principals/{id}` — revoke a principal. Needs `authority:admin`.
+    pub async fn revoke_principal(
+        &self,
+        principal_id: &PrincipalId,
+        options: Option<RequestOptions>,
+    ) -> Result<(), ClientError> {
+        self.empty_with_status(
+            Method::DELETE,
+            &format!("/v1/principals/{}", principal_id.as_uuid()),
+            options,
+            Some(reqwest::StatusCode::NO_CONTENT),
+        )
+        .await
+    }
+
     async fn empty(
         &self,
         method: Method,
@@ -817,6 +906,38 @@ impl BrowserRuntimeClient {
             Some(recovery_status_code),
         )
         .await
+    }
+
+    /// `GET /v1/events` — the caller's events after `after`, oldest first. Waits for an event
+    /// until the request deadline; a cursor behind retained history returns [`ClientError::EventGap`].
+    pub async fn events(
+        &self,
+        after: EventCursor,
+        limit: usize,
+        options: Option<RequestOptions>,
+    ) -> Result<EventBatch, ClientError> {
+        if !(1..=MAX_EVENT_READ_LIMIT).contains(&limit) || after.0 > MAX_EVENT_CURSOR {
+            return Err(ClientError::Protocol(
+                "event cursor or limit is outside SDK bounds".into(),
+            ));
+        }
+        let response = self
+            .json_mapped(
+                Method::GET,
+                &format!("/v1/events?after={}&limit={limit}", after.0),
+                None::<()>,
+                options,
+                None,
+                Some(event_read_status_code),
+            )
+            .await?;
+        match response {
+            EventReadResponse::Batch(batch) if is_event_batch(&batch, after, limit) => Ok(batch),
+            EventReadResponse::Batch(_) => Err(ClientError::Protocol(
+                "event batch has an unexpected shape".into(),
+            )),
+            EventReadResponse::Gap { gap, .. } => Err(ClientError::EventGap(gap)),
+        }
     }
 
     /// `GET /v1/artifacts/{id}` — fetch an artifact and verify it against its
@@ -1428,6 +1549,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_principal_errors_never_carry_the_returned_bearer() {
+        const BEARER: &str = "issued-secret-bearer-0123456789";
+        let request = crate::IssuePrincipalRequest {
+            principal_id: crate::PrincipalId::from_uuid(Uuid::new_v4()),
+            capabilities: vec![crate::Capability::SessionRead],
+            expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
+        };
+        let malformed = json!({
+            "bearer": BEARER,
+            "principalId": request.principal_id,
+            "capabilities": BEARER,
+            "expiresAt": "2030-01-01T00:00:00Z",
+        });
+        let other_principal = json!({
+            "bearer": BEARER,
+            "principalId": Uuid::new_v4(),
+            "capabilities": ["session:read"],
+            "expiresAt": "2030-01-01T00:00:00Z",
+        });
+        for body in [malformed, other_principal] {
+            let app = Router::new().route(
+                "/v1/principals",
+                axum::routing::post(move || async move { (StatusCode::CREATED, axum::Json(body)) }),
+            );
+            let client = BrowserRuntimeClient::new(spawn(app).await, "test-token").unwrap();
+            let error = client.issue_principal(&request, None).await.unwrap_err();
+            assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+            assert!(!error.to_string().contains("issued-secret-bearer"));
+            assert!(!format!("{error:?}").contains("issued-secret-bearer"));
+        }
+    }
+
+    #[tokio::test]
     async fn checkpoint_posts_the_request_body() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let app = Router::new().route(
@@ -1709,6 +1863,39 @@ mod tests {
             assert!(matches!(
                 bounded_body(response, 4).await,
                 Err(ClientError::Protocol(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn events_rejects_a_batch_outside_the_request() {
+        for (body, after, limit) in [
+            (
+                json!({
+                    "events": [{ "cursor": 1, "kind": "old", "payload": null }],
+                    "latestAvailable": 10,
+                }),
+                EventCursor(10),
+                100,
+            ),
+            (
+                json!({
+                    "events": [
+                        { "cursor": 1, "kind": "first", "payload": null },
+                        { "cursor": 2, "kind": "second", "payload": null },
+                    ],
+                    "latestAvailable": 2,
+                }),
+                EventCursor::ZERO,
+                1,
+            ),
+        ] {
+            let app =
+                Router::new().route("/v1/events", get(move || async move { axum::Json(body) }));
+            let client = BrowserRuntimeClient::new(spawn(app).await, "test-token").unwrap();
+            assert!(matches!(
+                client.events(after, limit, None).await,
+                Err(ClientError::Protocol(message)) if message == "event batch has an unexpected shape"
             ));
         }
     }

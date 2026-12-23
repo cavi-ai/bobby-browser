@@ -23,6 +23,38 @@ impl PrincipalId {
     }
 }
 
+/// Body of `POST /v1/principals`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IssuePrincipalRequest {
+    pub principal_id: PrincipalId,
+    pub capabilities: Vec<Capability>,
+    pub expires_at: crate::WireTimestamp,
+}
+
+/// Scoped principal answered by `POST /v1/principals`; the bearer is returned once.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IssuedPrincipal {
+    pub bearer: String,
+    pub principal_id: PrincipalId,
+    pub capabilities: Vec<Capability>,
+    pub expires_at: crate::WireTimestamp,
+}
+
+impl std::fmt::Debug for IssuedPrincipal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedPrincipal")
+            .field("bearer", &"[redacted]")
+            .field("principal_id", &self.principal_id)
+            .field("capabilities", &self.capabilities)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Capability granted by a token or policy.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
