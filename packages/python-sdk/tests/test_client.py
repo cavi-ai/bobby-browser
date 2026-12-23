@@ -18,6 +18,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable
 from urllib.error import URLError
 
@@ -394,7 +395,7 @@ class ClientUnitTests(unittest.TestCase):
             req.end_headers()
 
         client = BrowserRuntimeClient(self._serve(handler).base_url, "token")
-        issued = client.issue_principal(request, RequestOptions(idempotency_key="issue-1"))
+        issued = client.issue_principal(MappingProxyType(request), RequestOptions(idempotency_key="issue-1"))
         self.assertEqual(issued, answer)
         client.revoke_principal(principal_id)
         self.assertEqual(

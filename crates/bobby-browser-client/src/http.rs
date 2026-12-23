@@ -37,7 +37,7 @@ pub enum ClientError {
     /// Network or HTTP-client failure before a valid response body.
     #[error("transport error: {0}")]
     Transport(String),
-    /// Non-success HTTP status with response body text.
+    /// Non-success HTTP status with a diagnostic message.
     #[error("HTTP {status}: {message}")]
     Http { status: u16, message: String },
     /// Response body could not be interpreted, or client preconditions failed.
@@ -552,7 +552,7 @@ impl BrowserRuntimeClient {
         }
         let timeout = options.as_ref().and_then(|options| options.timeout);
         request_deadline(timeout.unwrap_or(self.default_timeout))?;
-        let answer = self
+        let answer: Result<IssuedPrincipal, _> = self
             .json_with_status(
                 Method::POST,
                 "/v1/principals",
@@ -562,13 +562,21 @@ impl BrowserRuntimeClient {
             )
             .await;
         match answer {
-            Ok(IssuedPrincipal {
-                ref principal_id, ..
-            }) if *principal_id == input.principal_id => answer,
-            // A parse error can quote the body, which holds the issued bearer.
+            Ok(principal)
+                if principal.principal_id == input.principal_id
+                    && !principal.bearer.is_empty()
+                    && !principal.capabilities.is_empty() =>
+            {
+                Ok(principal)
+            }
+            // A malformed issuance response can still contain the bearer.
             Ok(_) | Err(ClientError::Protocol(_)) => Err(ClientError::Protocol(
                 "issued principal response has an unexpected shape".into(),
             )),
+            Err(ClientError::Http { status, .. }) => Err(ClientError::Http {
+                status,
+                message: "principal issuance failed".into(),
+            }),
             Err(error) => Err(error),
         }
     }
@@ -1556,28 +1564,40 @@ mod tests {
             capabilities: vec![crate::Capability::SessionRead],
             expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
         };
-        let malformed = json!({
+        let issued = json!({
             "bearer": BEARER,
             "principalId": request.principal_id,
-            "capabilities": BEARER,
-            "expiresAt": "2030-01-01T00:00:00Z",
-        });
-        let other_principal = json!({
-            "bearer": BEARER,
-            "principalId": Uuid::new_v4(),
             "capabilities": ["session:read"],
             "expiresAt": "2030-01-01T00:00:00Z",
         });
-        for body in [malformed, other_principal] {
+        let mut malformed = issued.clone();
+        malformed["capabilities"] = json!(BEARER);
+        let mut other_principal = issued.clone();
+        other_principal["principalId"] = json!(Uuid::new_v4());
+        let mut empty_bearer = issued.clone();
+        empty_bearer["bearer"] = json!("");
+        let mut empty_capabilities = issued.clone();
+        empty_capabilities["capabilities"] = json!([]);
+        for (status, body) in [
+            (StatusCode::BAD_GATEWAY, issued),
+            (StatusCode::CREATED, malformed),
+            (StatusCode::CREATED, other_principal),
+            (StatusCode::CREATED, empty_bearer),
+            (StatusCode::CREATED, empty_capabilities),
+        ] {
             let app = Router::new().route(
                 "/v1/principals",
-                axum::routing::post(move || async move { (StatusCode::CREATED, axum::Json(body)) }),
+                axum::routing::post(move || async move { (status, axum::Json(body)) }),
             );
             let client = BrowserRuntimeClient::new(spawn(app).await, "test-token").unwrap();
             let error = client.issue_principal(&request, None).await.unwrap_err();
-            assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
-            assert!(!error.to_string().contains("issued-secret-bearer"));
-            assert!(!format!("{error:?}").contains("issued-secret-bearer"));
+            assert!(!error.to_string().contains(BEARER));
+            assert!(!format!("{error:?}").contains(BEARER));
+            if status.is_success() {
+                assert!(matches!(error, ClientError::Protocol(_)));
+            } else {
+                assert!(matches!(error, ClientError::Http { status: 502, .. }));
+            }
         }
     }
 

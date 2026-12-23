@@ -672,7 +672,8 @@ class BrowserRuntimeClient:
         """``POST /v1/principals`` -- issue a scoped principal; requires authority:admin."""
         if not _is_principal(input):
             raise self._protocol("principal request has an invalid shape")
-        status, content_type, _headers, raw = self._request_raw("POST", "/v1/principals", input, options)
+        request = dict(input)
+        status, content_type, _headers, raw = self._request_raw("POST", "/v1/principals", request, options)
         payload = self._decode_json_or_none(raw, content_type)
         if not 200 <= status < 300:
             raise self._response_error(status, payload)
@@ -682,7 +683,7 @@ class BrowserRuntimeClient:
             or not _is_principal(payload, "bearer")
             or not isinstance(payload["bearer"], str)
             or not payload["bearer"]
-            or payload["principalId"] != input["principalId"]
+            or payload["principalId"] != request["principalId"]
         ):
             raise self._protocol("issued principal response has an unexpected shape", status)
         return payload
