@@ -886,8 +886,13 @@ tools most likely to produce it.
     the existing WebDriver session and tabs stay intact.
     Repair: none needed before the next command -- but a relaunch did wipe
     in-page state, so re-observe (`workflow_observe`, `form_snapshot`)
-    before replaying anything that already ran. After a reattach, state is
-    intact: re-issue only the command that failed.
+    before replaying anything that already ran. When the message says the
+    page could not be reloaded (`pageReloadFailed` evidence) or is blank,
+    navigate first; when it says the session policy could not be applied
+    (`browserRevivalFailed` evidence), no page was opened. Call `page_open`
+    with the session ID. To keep an existing workflow, call `page_activate`
+    with its `workflowHandle` and the new `pageId` before retrying.
+    After a reattach, state is intact: re-issue only the command that failed.
   - *Transient target loss* ("transient target loss; the browser and page
     are intact -- re-resolve the target and re-issue the command"): a
     closed-session-shaped error struck a mutating command, but probing the

@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use fingerprinting::{FingerprintApplyError, FingerprintApplyPlan, FingerprintHost};
 use serde_json::{json, Value};
+use types::CommandError;
 
 use crate::bidi::BidiTransport;
 
@@ -12,6 +13,14 @@ pub struct FirefoxBidiHost<'a> {
     pub transport: &'a dyn BidiTransport,
     /// Optional browsing context for per-context overrides.
     pub context: Option<&'a str>,
+}
+
+/// One persona override the browser did not accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedOverride {
+    /// `userAgent`, `locale`, `timezone` or `viewport`.
+    pub name: &'static str,
+    pub error: String,
 }
 
 impl FirefoxBidiHost<'_> {
@@ -58,41 +67,54 @@ impl FirefoxBidiHost<'_> {
         }
     }
 
-    /// UA / locale / timezone / viewport. Best-effort: older Firefox builds may
-    /// lack individual emulation commands (min gecko is still below all of them).
+    /// UA / locale / timezone / viewport. Best-effort: every override is attempted,
+    /// and those the browser refused are logged and returned.
     pub async fn apply_emulation_overrides(
         &self,
         plan: &FingerprintApplyPlan,
-    ) -> Result<(), FingerprintApplyError> {
+    ) -> Vec<RefusedOverride> {
+        let mut refused = Vec::new();
+        let mut record = |name, result: Result<Value, CommandError>| {
+            if let Err(error) = result {
+                refused.push(RefusedOverride {
+                    name,
+                    error: error.message,
+                });
+            }
+        };
+
         let mut ua_params = self.context_params();
         if let Some(obj) = ua_params.as_object_mut() {
             obj.insert("userAgent".into(), json!(plan.user_agent));
         }
-        let _ = self
+        let result = self
             .transport
             .send("emulation.setUserAgentOverride", ua_params)
             .await;
+        record("userAgent", result);
 
         let mut locale_params = self.context_params();
         if let Some(obj) = locale_params.as_object_mut() {
             obj.insert("locale".into(), json!(plan.locale));
         }
-        let _ = self
+        let result = self
             .transport
             .send("emulation.setLocaleOverride", locale_params)
             .await;
+        record("locale", result);
 
         let mut tz_params = self.context_params();
         if let Some(obj) = tz_params.as_object_mut() {
             obj.insert("timezone".into(), json!(plan.timezone_id));
         }
-        let _ = self
+        let result = self
             .transport
             .send("emulation.setTimezoneOverride", tz_params)
             .await;
+        record("timezone", result);
 
         if let Some(context) = self.context {
-            let _ = self
+            let result = self
                 .transport
                 .send(
                     "browsingContext.setViewport",
@@ -106,9 +128,17 @@ impl FirefoxBidiHost<'_> {
                     }),
                 )
                 .await;
+            record("viewport", result);
         }
 
-        Ok(())
+        if !refused.is_empty() {
+            tracing::warn!(
+                context = self.context,
+                refused = ?refused,
+                "Firefox refused fingerprint overrides"
+            );
+        }
+        refused
     }
 }
 
@@ -119,7 +149,7 @@ impl FingerprintHost for FirefoxBidiHost<'_> {
         plan: &FingerprintApplyPlan,
     ) -> Result<(), FingerprintApplyError> {
         let _script_id = self.add_preload_script(plan).await?;
-        self.apply_emulation_overrides(plan).await?;
+        self.apply_emulation_overrides(plan).await;
         Ok(())
     }
 }

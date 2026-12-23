@@ -80,8 +80,18 @@ enum WriterCommand {
     },
 }
 
+/// Why the client ended. Only an owner's close rules out a reconnect.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalCause {
+    ClosedByOwner,
+    TransportLost,
+    ProtocolViolated,
+    SessionNotStarted,
+}
+
 #[derive(Clone)]
 struct TerminalFailure {
+    cause: TerminalCause,
     code: ErrorCode,
     message: String,
     retryable: bool,
@@ -304,6 +314,7 @@ impl BidiClient {
         terminate(
             &self.shared,
             TerminalFailure {
+                cause: TerminalCause::ClosedByOwner,
                 code: ErrorCode::BrowserCommandFailed,
                 message: "Firefox BiDi client closed".into(),
                 retryable: false,
@@ -348,8 +359,7 @@ impl BidiClient {
         if self.is_alive() {
             return Ok(());
         }
-        if terminal_error(&self.shared).is_some_and(|error| error.message.contains("client closed"))
-        {
+        if terminal_cause(&self.shared) == Some(TerminalCause::ClosedByOwner) {
             return Err(transport_failure("Firefox BiDi client closed").error());
         }
         let (socket, _) = tokio::time::timeout(self.timeout, connect_async(self.url.as_str()))
@@ -361,17 +371,26 @@ impl BidiClient {
         let (writer, reader) = socket.split();
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         {
+            let mut writer_result = self.shared.writer_result.lock().await;
+            let mut current_commands = self.commands.lock().await;
             let mut terminal = self
                 .shared
                 .terminal
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Close can complete while the handshake is in flight.
+            if terminal
+                .as_ref()
+                .is_some_and(|failure| failure.cause == TerminalCause::ClosedByOwner)
+            {
+                return Err(transport_failure("Firefox BiDi client closed").error());
+            }
+            *writer_result = None;
+            *current_commands = commands;
             *terminal = None;
+            self.shared.closing.store(false, Ordering::Release);
+            let _ = self.shared.close_signal.send(false);
         }
-        self.shared.closing.store(false, Ordering::Release);
-        let _ = self.shared.close_signal.send(false);
-        *self.shared.writer_result.lock().await = None;
-        *self.commands.lock().await = commands;
         tokio::spawn(writer_task(
             writer,
             command_rx,
@@ -387,6 +406,7 @@ impl BidiClient {
             terminate(
                 &self.shared,
                 TerminalFailure {
+                    cause: TerminalCause::SessionNotStarted,
                     code: error.code,
                     message: error.message.clone(),
                     retryable: error.retryable,
@@ -745,16 +765,30 @@ fn terminal_error(shared: &SharedState) -> Option<CommandError> {
         .map(TerminalFailure::error)
 }
 
+fn terminal_cause(shared: &SharedState) -> Option<TerminalCause> {
+    shared
+        .terminal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|failure| failure.cause)
+}
+
 async fn terminate(shared: &SharedState, failure: TerminalFailure) {
     let effective = {
         let mut terminal = shared
             .terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        terminal.get_or_insert(failure).clone()
+        // An owner's close supersedes an earlier cause; otherwise the first cause stays.
+        if failure.cause == TerminalCause::ClosedByOwner {
+            *terminal = None;
+        }
+        let effective = terminal.get_or_insert(failure).clone();
+        shared.closing.store(true, Ordering::Release);
+        let _ = shared.close_signal.send(true);
+        effective
     };
-    shared.closing.store(true, Ordering::Release);
-    let _ = shared.close_signal.send(true);
 
     let correlations = Arc::clone(&shared.correlations);
     let draining = tokio::spawn(async move {
@@ -793,6 +827,7 @@ fn command_deadline(method: &str, phase: &str) -> CommandError {
 
 fn transport_failure(message: impl Into<String>) -> TerminalFailure {
     TerminalFailure {
+        cause: TerminalCause::TransportLost,
         code: ErrorCode::BrowserCommandFailed,
         message: message.into(),
         retryable: true,
@@ -801,6 +836,7 @@ fn transport_failure(message: impl Into<String>) -> TerminalFailure {
 
 fn protocol_failure(message: impl Into<String>) -> TerminalFailure {
     TerminalFailure {
+        cause: TerminalCause::ProtocolViolated,
         code: ErrorCode::BrowserCommandFailed,
         message: message.into(),
         retryable: false,

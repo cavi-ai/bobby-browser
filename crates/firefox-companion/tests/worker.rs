@@ -15,7 +15,8 @@ use companion_core::AttachmentLease;
 use companion_protocol::{BrowserEngine, BrowserIdentity, CompanionCapabilities, InteractionPath};
 use firefox_companion::{
     BidiEvent, BidiTransport, ExtensionControl, ExtensionObservation, ExtensionObserver,
-    ExtensionPageBinding, FirefoxCompanionWorker, TargetLocation, MAX_TRACKED_PAGES,
+    ExtensionPageBinding, FingerprintApplyPlan, FingerprintConfig, FirefoxBidiHost,
+    FirefoxCompanionWorker, TargetLocation, MAX_TRACKED_PAGES,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify};
@@ -41,6 +42,7 @@ struct FakeBidi {
     preflight: Mutex<VecDeque<Result<Value, CommandError>>>,
     blocked: Mutex<Option<BlockedSend>>,
     subscribe_error: Mutex<Option<CommandError>>,
+    refused: Mutex<Option<(&'static str, CommandError)>>,
     subscribe_response: Mutex<Value>,
     tree: Mutex<Value>,
     titles: Mutex<HashMap<String, String>>,
@@ -72,6 +74,7 @@ impl FakeBidi {
             preflight: Mutex::new(VecDeque::new()),
             blocked: Mutex::new(None),
             subscribe_error: Mutex::new(None),
+            refused: Mutex::new(None),
             subscribe_response: Mutex::new(json!({})),
             tree: Mutex::new(json!({"contexts": []})),
             titles: Mutex::new(HashMap::new()),
@@ -111,6 +114,11 @@ impl FakeBidi {
 
     async fn fail_subscribe(&self, error: CommandError) {
         *self.subscribe_error.lock().await = Some(error);
+    }
+
+    /// Every later send of `method` is recorded and then answered with `error`.
+    async fn refuse(&self, method: &'static str, error: CommandError) {
+        *self.refused.lock().await = Some((method, error));
     }
 
     async fn set_subscribe_response(&self, response: Value) {
@@ -203,6 +211,11 @@ impl BidiTransport for FakeBidi {
         if let Some(blocked) = blocked {
             blocked.started.notify_one();
             blocked.release.notified().await;
+        }
+        if let Some((refused, error)) = self.refused.lock().await.as_ref() {
+            if *refused == method {
+                return Err(error.clone());
+            }
         }
         if method == "session.subscribe" {
             assert!(
@@ -5940,6 +5953,55 @@ async fn fingerprint_toggle_adds_and_removes_preload_script() {
                 && call.params.get("context") == Some(&json!("context-fp-toggle"))
         }),
         "open_page must re-apply viewport with the new browsing context"
+    );
+}
+
+#[tokio::test]
+async fn fingerprint_overrides_return_what_the_browser_refused() {
+    let bidi = FakeBidi::new(vec![]);
+    let host = FirefoxBidiHost {
+        transport: bidi.as_ref(),
+        context: Some("context-1"),
+    };
+    let plan = FingerprintApplyPlan::from_config(&FingerprintConfig {
+        enabled: true,
+        ..FingerprintConfig::default()
+    })
+    .unwrap()
+    .unwrap();
+
+    assert!(host.apply_emulation_overrides(&plan).await.is_empty());
+
+    bidi.refuse(
+        "emulation.setUserAgentOverride",
+        CommandError {
+            code: ErrorCode::BrowserCommandFailed,
+            message: "unknown command: emulation.setUserAgentOverride".into(),
+            layer: ErrorLayer::Driver,
+            retryable: false,
+        },
+    )
+    .await;
+    let calls_before = bidi.calls().await.len();
+    let refused = host.apply_emulation_overrides(&plan).await;
+
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].name, "userAgent");
+    assert!(refused[0]
+        .error
+        .contains("unknown command: emulation.setUserAgentOverride"));
+    let methods = bidi.calls().await[calls_before..]
+        .iter()
+        .map(|call| call.method.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        [
+            "emulation.setUserAgentOverride",
+            "emulation.setLocaleOverride",
+            "emulation.setTimezoneOverride",
+            "browsingContext.setViewport",
+        ]
     );
 }
 

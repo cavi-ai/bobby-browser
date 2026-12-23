@@ -1541,7 +1541,7 @@ impl FirefoxCompanionWorker {
         })?;
         // Session-level UA/locale/tz (no browsing context yet). Viewport/DPR
         // require a context — see apply_fingerprint_emulation_for_context.
-        let _ = host.apply_emulation_overrides(&plan).await;
+        host.apply_emulation_overrides(&plan).await;
         *self
             .fingerprint_preload_script
             .lock()
@@ -1582,7 +1582,7 @@ impl FirefoxCompanionWorker {
             transport: self.transport.as_ref(),
             context: Some(context),
         };
-        let _ = host.apply_emulation_overrides(&plan).await;
+        host.apply_emulation_overrides(&plan).await;
         Ok(())
     }
 

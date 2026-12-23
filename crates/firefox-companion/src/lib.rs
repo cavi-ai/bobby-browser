@@ -9,7 +9,7 @@ mod worker;
 
 pub use bidi::{BidiClient, BidiEvent, BidiTransport, SharedBiDiTransport};
 pub use bidi_endpoint::{bidi_url_from_endpoint_file, read_bidi_url_from_profile_dir};
-pub use fingerprint_host::FirefoxBidiHost;
+pub use fingerprint_host::{FirefoxBidiHost, RefusedOverride};
 pub use worker::{
     AccessibilitySnapshot, CompanionExtensionObserver, ExtensionControl, ExtensionObservation,
     ExtensionObserver, ExtensionPageBinding, FirefoxCompanionFactory, FirefoxCompanionWorker,

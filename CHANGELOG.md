@@ -15,6 +15,9 @@
 
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.
 - Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
+- A command that loses its browser says when the relaunched page could not be reloaded or the session policy could not be applied, and a read is not replayed onto a page that failed to reload.
+- Firefox logs a warning naming the persona overrides the browser refused.
+- Choosing WebKit as a session engine fails with a message naming the engines that have a worker.
 
 ## 0.29.1 - 2026-12-21
 
