@@ -3388,8 +3388,7 @@ impl crate::ObservationEngine for ChromiumWorker {
             .unwrap_or_default();
         // An extension window's field values and markup stay in the browser.
         let extension_page = crate::extension_windows::is_extension_url(&url);
-        let mut truncated = false;
-        let (text, html, resolution) = if command
+        let (text, html, resolution, truncated) = if command
             .target
             .as_ref()
             .is_some_and(is_page_scoped_text_target)
@@ -3404,18 +3403,18 @@ impl crate::ObservationEngine for ChromiumWorker {
                 Some(&browser),
             )
             .await?;
+            let (text, truncated) = crate::inspect::finish_text(text, false);
             let text = if target.frame_path.is_empty() && !extension_page {
-                self.with_form_values(&page, page_id, text).await
+                redact_secret_material(self.with_form_values(&page, page_id, text).await)
             } else {
                 text
             };
-            (text, html, Some(resolution))
+            (text, html, Some(resolution), truncated)
         } else if is_document_body_inspect(command) {
             // `find_element("body")` builds a chromiumoxide Element via
             // DescribeNode depth=100. Deserializing that tree overflows the
             // Linux debug stack on the Northstar cookie/consent page.
-            let (text, cut) = read_bounded_page_body_text(&page).await?;
-            truncated = cut;
+            let (text, truncated) = read_bounded_page_body_text(&page).await?;
             let text = if extension_page {
                 text
             } else {
@@ -3426,7 +3425,7 @@ impl crate::ObservationEngine for ChromiumWorker {
             } else {
                 None
             };
-            (text, html, None)
+            (redact_secret_material(text), html, None, truncated)
         } else {
             let resolved = self
                 .resolve_target(
@@ -3450,10 +3449,10 @@ impl crate::ObservationEngine for ChromiumWorker {
             } else {
                 None
             };
-            (text, html, Some(resolved.evidence))
+            let (text, truncated) = crate::inspect::finish_text(text, false);
+            (text, html, Some(resolved.evidence), truncated)
         };
         let html = html.filter(|_| !extension_page);
-        let (text, truncated) = crate::inspect::finish_text(text, truncated);
         let mut evidence = vec![Evidence::Inspection {
             selector: command.selector.clone(),
             url,

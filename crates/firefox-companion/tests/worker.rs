@@ -4486,7 +4486,7 @@ async fn semantic_inspect_text_contains_matches_visible_page_text() {
 async fn whole_page_inspect_lists_filled_fields_and_reports_truncation() {
     let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let mut observed = observation();
-    observed.visible_text = "Hello".into();
+    observed.visible_text = "Account settings\nPassword:".into();
     observed.visible_text_truncated = true;
     observed.controls = vec![ExtensionControl {
         css_path: "#email".into(),
@@ -4520,7 +4520,7 @@ async fn whole_page_inspect_lists_filled_fields_and_reports_truncation() {
     assert!(evidence.iter().any(|item| matches!(
         item,
         Evidence::Inspection { text, truncated, .. }
-            if *truncated && text.contains("Form field values:") && text.contains("Email: \"ada@example.test\"")
+            if *truncated && text == "Account settings\nPassword:\n\nForm field values:\nEmail: \"ada@example.test\""
     )));
 }
 

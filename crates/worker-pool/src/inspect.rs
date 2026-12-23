@@ -16,8 +16,8 @@ pub fn bound_text(text: &str) -> (String, bool) {
     (bounded, chars.next().is_some())
 }
 
-/// Redact secrets, then bound the result. `truncated` stays true if the
-/// adapter already cut the text or this bound cuts it again.
+/// Redact and bound the observed text before adding separately filtered form
+/// values. `truncated` stays true if the adapter already cut the text.
 pub fn finish_text(text: String, truncated: bool) -> (String, bool) {
     let (bounded, cut) = bound_text(&redact_secret_material(text));
     (bounded, truncated || cut)

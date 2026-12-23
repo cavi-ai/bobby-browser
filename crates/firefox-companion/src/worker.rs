@@ -5030,13 +5030,13 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         } else {
             observation.visible_text.clone()
         };
+        let (text, truncated) =
+            worker_pool::inspect::finish_text(text, observation.visible_text_truncated);
         let text = if command.selector.is_none() && command.target.is_none() {
             append_firefox_form_values(text, &observation.controls)
         } else {
             text
         };
-        let (text, truncated) =
-            worker_pool::inspect::finish_text(text, observation.visible_text_truncated);
         Ok(self.with_redaction_diagnostics(vec![
             Evidence::Inspection {
                 selector: command.selector.clone().or_else(|| {
