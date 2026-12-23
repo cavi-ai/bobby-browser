@@ -1526,7 +1526,10 @@ async fn event_gap(fixture: &BoundaryFixture) -> SecurityResult {
     let events = EventStore::new(2);
     for index in 1..=3 {
         events
-            .append(Event::new(format!("event-{index}"), json!({"index":index})))
+            .append_for(
+                fixture.handle.principal_id().clone(),
+                Event::new(format!("event-{index}"), json!({"index":index})),
+            )
             .await;
     }
     let gap = events.read_after(0.into(), 2).await.unwrap_err();

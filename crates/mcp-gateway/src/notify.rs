@@ -69,12 +69,6 @@ impl NotificationSink {
     /// Opens a subscription positioned at the store's tail: every event appended
     /// for this principal from this moment on, and no history.
     ///
-    /// Must not start at [`EventCursor::ZERO`]. `HistoryLost` is judged against
-    /// the *store-wide* front of retention and the log is shared by every
-    /// principal, so after `max_event_retention` appends (16,384 by default) a
-    /// cursor-`ZERO` subscription gaps on its first read, unrecoverably: MCP
-    /// gives the client no way to name a resume cursor.
-    ///
     /// Seed here, not on the first `recv`, so an event appended in between is
     /// still delivered.
     pub async fn subscribe(&self) -> NotificationStream {

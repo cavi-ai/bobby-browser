@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,12 +70,60 @@ struct EventStoreInner {
 
 struct EventState {
     next_cursor: u64,
-    retained: VecDeque<StoredEvent>,
+    /// Retained events by audience; `None` holds events addressed to no principal.
+    rings: HashMap<Option<PrincipalId>, EventRing>,
+    /// Total events across all rings, never above the store capacity.
+    retained: usize,
+    /// Highest cursor evicted from any ring, used by the unscoped reader.
+    evicted_through: u64,
+    /// Latest eviction per principal, including principals with no retained events.
+    principal_evictions: HashMap<PrincipalId, u64>,
 }
 
-struct StoredEvent {
-    audience: Option<PrincipalId>,
-    event: Event,
+struct EventRing {
+    /// Ascending by cursor.
+    events: VecDeque<Event>,
+}
+
+impl EventRing {
+    fn after(&self, cursor: EventCursor) -> impl Iterator<Item = &Event> {
+        let start = self.events.partition_point(|event| event.cursor <= cursor);
+        self.events.range(start..)
+    }
+}
+
+impl EventState {
+    /// Drops the oldest event of the audience holding the most. Ties go to the
+    /// appending audience, then to the ring with the oldest front event.
+    fn evict_for(&mut self, appending: &Option<PrincipalId>) {
+        let Some(victim) = self
+            .rings
+            .iter()
+            .max_by_key(|(audience, ring)| {
+                (
+                    ring.events.len(),
+                    *audience == appending,
+                    Reverse(ring.events.front().map(|event| event.cursor)),
+                )
+            })
+            .map(|(audience, _)| audience.clone())
+        else {
+            return;
+        };
+        let Some(ring) = self.rings.get_mut(&victim) else {
+            return;
+        };
+        let evicted = ring.events.pop_front().expect("stored rings have events");
+        let cursor = evicted.cursor.0;
+        self.retained -= 1;
+        self.evicted_through = self.evicted_through.max(cursor);
+        if ring.events.is_empty() && victim != *appending {
+            self.rings.remove(&victim);
+        }
+        if let Some(principal) = victim {
+            self.principal_evictions.insert(principal, cursor);
+        }
+    }
 }
 
 impl EventStore {
@@ -82,7 +134,10 @@ impl EventStore {
                 capacity,
                 state: Mutex::new(EventState {
                     next_cursor: 1,
-                    retained: VecDeque::with_capacity(capacity),
+                    rings: HashMap::new(),
+                    retained: 0,
+                    evicted_through: 0,
+                    principal_evictions: HashMap::new(),
                 }),
                 appended: Notify::new(),
             }),
@@ -109,10 +164,18 @@ impl EventStore {
                 .checked_add(1)
                 .expect("event cursor space exhausted");
             event.cursor = cursor;
-            if state.retained.len() == self.inner.capacity {
-                state.retained.pop_front();
+            if state.retained == self.inner.capacity {
+                state.evict_for(&audience);
             }
-            state.retained.push_back(StoredEvent { audience, event });
+            state
+                .rings
+                .entry(audience)
+                .or_insert_with(|| EventRing {
+                    events: VecDeque::new(),
+                })
+                .events
+                .push_back(event);
+            state.retained += 1;
             cursor
         };
 
@@ -121,12 +184,8 @@ impl EventStore {
         cursor
     }
 
-    /// The cursor of the most recently appended event, or [`EventCursor::ZERO`]
-    /// when nothing has been appended yet.
-    ///
-    /// Store-wide, not per principal. Consumers that cannot name a resume cursor
-    /// must start here: `HistoryLost` is tested against the store-wide retention
-    /// front, so a cursor-`ZERO` read gaps forever once any entry is evicted.
+    /// The cursor of the most recently appended event across all audiences, or
+    /// [`EventCursor::ZERO`] when nothing has been appended yet.
     pub async fn latest_cursor(&self) -> EventCursor {
         let state = self.inner.state.lock().await;
         EventCursor(state.next_cursor.saturating_sub(1))
@@ -199,14 +258,21 @@ fn read_decision(
     cursor: EventCursor,
     limit: usize,
 ) -> ReadDecision {
-    let latest = state
-        .retained
-        .back()
-        .map_or(EventCursor::ZERO, |stored| stored.event.cursor);
-    let earliest = state
-        .retained
-        .front()
-        .map_or(EventCursor::ZERO, |stored| stored.event.cursor);
+    let latest = EventCursor(state.next_cursor.saturating_sub(1));
+    let ring = principal.and_then(|principal| state.rings.get(&Some(principal.clone())));
+    let evicted_through = match principal {
+        Some(principal) => state
+            .principal_evictions
+            .get(principal)
+            .copied()
+            .unwrap_or(0),
+        None => state.evicted_through,
+    };
+    let earliest = if latest == EventCursor::ZERO {
+        EventCursor::ZERO
+    } else {
+        EventCursor(evicted_through + 1)
+    };
 
     if cursor > latest {
         return ReadDecision::Return(Err(EventGap {
@@ -214,29 +280,26 @@ fn read_decision(
             earliest_available: earliest,
         }));
     }
-    if earliest.0 > cursor.0.saturating_add(1) {
+    if cursor.0 < evicted_through {
         return ReadDecision::Return(Err(EventGap {
             reason: EventGapReason::HistoryLost,
             earliest_available: earliest,
         }));
     }
 
-    // Appends assign contiguous global cursors. Seek into the logical deque
-    // before audience filtering, including when its backing buffer wraps.
-    let start = cursor
-        .0
-        .saturating_add(1)
-        .saturating_sub(earliest.0)
-        .min(state.retained.len() as u64) as usize;
-    let events = state
-        .retained
-        .range(start..)
-        .filter(|stored| {
-            principal.is_none_or(|principal| stored.audience.as_ref() == Some(principal))
+    let events: Vec<Event> = if principal.is_some() {
+        ring.map_or_else(Vec::new, |ring| {
+            ring.after(cursor).take(limit).cloned().collect()
         })
-        .take(limit)
-        .map(|stored| stored.event.clone())
-        .collect::<Vec<_>>();
+    } else {
+        let mut unread: Vec<&Event> = state
+            .rings
+            .values()
+            .flat_map(|ring| ring.after(cursor))
+            .collect();
+        unread.sort_unstable_by_key(|event| event.cursor);
+        unread.into_iter().take(limit).cloned().collect()
+    };
     if events.is_empty() {
         ReadDecision::Wait
     } else {
@@ -349,16 +412,21 @@ mod tests {
         let latest = u64::MAX - 1;
         let state = EventState {
             next_cursor: u64::MAX,
-            retained: (latest - 3..=latest)
-                .map(|cursor| StoredEvent {
-                    audience: None,
-                    event: Event {
-                        cursor: EventCursor(cursor),
-                        kind: "test".into(),
-                        payload: Value::Null,
-                    },
-                })
-                .collect(),
+            rings: HashMap::from([(
+                None,
+                EventRing {
+                    events: (latest - 3..=latest)
+                        .map(|cursor| Event {
+                            cursor: EventCursor(cursor),
+                            kind: "test".into(),
+                            payload: Value::Null,
+                        })
+                        .collect(),
+                },
+            )]),
+            retained: 4,
+            evicted_through: latest - 4,
+            principal_evictions: HashMap::new(),
         };
         for (cursor, expected) in [
             (latest - 4, vec![latest - 3, latest - 2, latest - 1, latest]),
@@ -416,7 +484,7 @@ mod tests {
                 .append(Event::new(field("kind"), Value::Object(payload)))
                 .await;
             let state = store.inner.state.lock().await;
-            let event = &state.retained.front().unwrap().event;
+            let event = state.rings[&None].events.front().unwrap();
             let (key, value) = event.payload.as_object().unwrap().iter().next().unwrap();
             let Value::String(value) = value else {
                 panic!("expected retained string")

@@ -73,9 +73,13 @@ async fn event_gap_and_query_bounds_survive_the_authenticated_route() {
     let authority = AuthorityStore::in_memory();
     let token = issue(&authority, 1, [Capability::SessionRead]).await;
     let events = EventStore::new(2);
+    let reader = PrincipalId::from_uuid(Uuid::from_u128(1));
     for sequence in 1..=3 {
         events
-            .append(Event::new("sequence", json!({ "sequence": sequence })))
+            .append_for(
+                reader.clone(),
+                Event::new("sequence", json!({ "sequence": sequence })),
+            )
             .await;
     }
     let interface = InterfaceConfig {
