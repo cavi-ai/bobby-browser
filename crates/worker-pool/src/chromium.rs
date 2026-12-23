@@ -3453,11 +3453,12 @@ impl crate::ObservationEngine for ChromiumWorker {
             (text, html, Some(resolved.evidence))
         };
         let html = html.filter(|_| !extension_page);
+        let (text, truncated) = crate::inspect::finish_text(text, truncated);
         let mut evidence = vec![Evidence::Inspection {
             selector: command.selector.clone(),
             url,
             title: page_title_evidence(title),
-            text: redact_secret_material(text),
+            text,
             html: html.map(redact_secret_material),
             truncated,
         }];

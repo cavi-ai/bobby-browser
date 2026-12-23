@@ -4966,14 +4966,18 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
                     false,
                 ));
             }
+            let (text, truncated) = worker_pool::inspect::finish_text(
+                observation.visible_text,
+                observation.visible_text_truncated,
+            );
             return Ok(self.with_redaction_diagnostics(vec![
                 Evidence::Inspection {
                     selector: None,
                     url: observation.url,
                     title: observation.title,
-                    text: observation.visible_text,
+                    text,
                     html: observation.html,
-                    truncated: observation.visible_text_truncated,
+                    truncated,
                 },
                 self.evidence(InteractionPath::ExtensionApi),
             ]));
@@ -5031,6 +5035,8 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
         } else {
             text
         };
+        let (text, truncated) =
+            worker_pool::inspect::finish_text(text, observation.visible_text_truncated);
         Ok(self.with_redaction_diagnostics(vec![
             Evidence::Inspection {
                 selector: command.selector.clone().or_else(|| {
@@ -5043,7 +5049,7 @@ impl worker_pool::ObservationEngine for FirefoxCompanionWorker {
                 title: observation.title,
                 text,
                 html: observation.html,
-                truncated: observation.visible_text_truncated,
+                truncated,
             },
             self.evidence(InteractionPath::ExtensionApi),
         ]))
@@ -7281,7 +7287,7 @@ fn append_firefox_form_values(mut text: String, controls: &[ExtensionControl]) -
     if !text.is_empty() {
         text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
     }
-    text.push_str("Form field values:");
+    text.push_str(worker_pool::inspect::form_values_heading());
     for line in lines {
         text.push('\n');
         text.push_str(&line);
