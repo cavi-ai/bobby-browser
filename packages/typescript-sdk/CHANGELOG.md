@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `issuePrincipal()` and `revokePrincipal()` issue and revoke scoped principals.
+- `pressKey` command and `keyPress` evidence.
 
 ## 0.29.1
 

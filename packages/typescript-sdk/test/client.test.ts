@@ -618,6 +618,17 @@ test("rejects a command outcome whose HTTP status does not match its variant", a
   });
 });
 
+test("a completed pressKey outcome carries keyPress evidence", async () => {
+  const command: CommandEnvelope = { ...envelope(), pageId: PAGE_ID, command: { kind: "primitive", input: { kind: "pressKey", input: { key: "Tab", modifiers: ["shift"] } } } };
+  const outcome = (focused: unknown) => ({ status: "completed", commandId: COMMAND_ID, evidence: [{ kind: "keyPress", key: "Tab", modifiers: ["shift"], focused }] });
+  const answers = [outcome({ tag: "input", role: "textbox", name: "Last name" }), outcome({ role: "textbox" })];
+  await withServer((_request, response) => writeJson(response, 200, answers.shift()), async (baseUrl) => {
+    const client = new BrowserRuntimeClient({ baseUrl, bearerToken: TOKEN });
+    assert.deepEqual(await client.submit(command), outcome({ tag: "input", role: "textbox", name: "Last name" }));
+    await assert.rejects(client.submit(command), (error: unknown) => error instanceof RuntimeClientError && error.kind === "protocol");
+  });
+});
+
 test("enforces the broker status table for every command outcome variant", async () => {
   const cases = [
     [200, { status: "completed", commandId: COMMAND_ID, evidence: [] }],

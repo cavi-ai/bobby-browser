@@ -8,6 +8,7 @@
 
 ### Added
 
+- `pressKey` command and `press_key` MCP tool press a named key or one character, with modifiers, and report the control that holds focus afterwards.
 - The Rust, TypeScript and Python clients issue and revoke scoped principals.
 - The Rust client reads events after a cursor with `events` and returns a cursor gap as `ClientError::EventGap`.
 - `POST /v1/workflows/run` and matching TypeScript, Python, and Rust SDK helpers run named workflows.

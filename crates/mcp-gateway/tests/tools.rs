@@ -845,7 +845,7 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
             .as_array()
             .unwrap()
             .len(),
-        28
+        29
     );
     let runtime_command = &validation_schema["$defs"]["RuntimeCommand"]["oneOf"];
     assert_eq!(
@@ -923,7 +923,7 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
     let evidence_variants = recover_schema["$defs"]["Evidence"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(evidence_variants.len(), 34, "{evidence_variants:?}");
+    assert_eq!(evidence_variants.len(), 35, "{evidence_variants:?}");
     let evidence_kinds = evidence_variants
         .iter()
         .map(|variant| variant["properties"]["kind"]["const"].as_str().unwrap())
@@ -1453,6 +1453,22 @@ impl worker_pool::InputEngine for MinimalWorker {
         _: &types::TypeTextCommand,
     ) -> Result<Vec<Evidence>, types::CommandError> {
         Ok(Vec::new())
+    }
+
+    async fn press_key(
+        &self,
+        _: &types::PageId,
+        command: &types::PressKeyCommand,
+    ) -> Result<Vec<Evidence>, types::CommandError> {
+        Ok(vec![Evidence::KeyPress {
+            key: command.key.clone(),
+            modifiers: command.modifiers.clone(),
+            focused: Some(types::FocusedControl {
+                tag: "input".to_owned(),
+                role: Some("textbox".to_owned()),
+                name: Some("Email".to_owned()),
+            }),
+        }])
     }
 }
 
@@ -2708,6 +2724,132 @@ async fn flat_browser_tools_validate_arguments_and_submit_envelopes() {
         .unwrap();
     assert!(evaluated["error"].is_null(), "{evaluated}");
     assert!(evaluated["result"]["structuredContent"]["commandId"].is_string());
+}
+
+/// A server over a real runtime whose worker reports key presses, with the
+/// journal that records every command the runtime accepts.
+async fn key_press_server(
+    root: &std::path::Path,
+) -> (Server, Arc<AuthenticatedRuntime>, Arc<JsonlJournal>) {
+    let journal = Arc::new(
+        JsonlJournal::open(root.join("journal.jsonl"))
+            .await
+            .unwrap(),
+    );
+    let workers = Arc::new(WorkerPool::new(1, Arc::new(MinimalFactory)));
+    let service = RuntimeService::new(
+        SessionManager::new(workers.clone()),
+        PageRuntime::new(journal.clone(), workers),
+    );
+    let authority = AuthorityStore::with_capacity(1);
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-0000000000f1")),
+            [
+                Capability::SessionWrite,
+                Capability::PageWrite,
+                Capability::BrowserMutate,
+            ],
+            types::WireTimestamp::now() + Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+    let handle = authority.verify(&token.expose_once()).await.unwrap();
+    let runtime = Arc::new(AuthenticatedRuntime::new(service, handle));
+    let server = Server::new(runtime.clone());
+    initialize(&server).await;
+    (server, runtime, journal)
+}
+
+#[tokio::test]
+async fn press_key_submits_the_key_command() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, _runtime, journal) = key_press_server(root.path()).await;
+    let mut next_id = 1;
+    let (session_id, page_id) = common::create_session_and_page(&server, &mut next_id).await;
+
+    let pressed = server
+        .handle_message(request(
+            next_id + 1,
+            "tools/call",
+            json!({
+                "name":"press_key",
+                "arguments":{
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "key":"Tab",
+                    "modifiers":["shift"],
+                    "target":{"role":"textbox","accessibleName":"Password"}
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(pressed["error"].is_null(), "{pressed}");
+    let outcome = &pressed["result"]["structuredContent"];
+    assert_eq!(outcome["status"], "completed", "{pressed}");
+    let evidence = outcome["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["kind"] == "keyPress")
+        .unwrap_or_else(|| panic!("no keyPress evidence: {pressed}"));
+    assert_eq!(evidence["key"], "Tab", "{evidence}");
+    assert_eq!(evidence["modifiers"], json!(["shift"]), "{evidence}");
+    assert_eq!(
+        evidence["focused"],
+        json!({"tag":"input","role":"textbox","name":"Email"}),
+        "{evidence}"
+    );
+
+    let command_id = CommandId(
+        uuid::Uuid::parse_str(outcome["commandId"].as_str().expect("command id")).unwrap(),
+    );
+    let envelope = journal
+        .history(command_id)
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .find_map(|record| record.envelope)
+        .expect("the runtime journaled the command");
+    assert_eq!(envelope.session_id, session_id);
+    assert_eq!(envelope.page_id, Some(page_id));
+    let RuntimeCommand::Primitive(PrimitiveCommand::PressKey(command)) = envelope.command else {
+        panic!("unexpected command: {:?}", envelope.command);
+    };
+    assert_eq!(String::from(command.key), "Tab");
+    assert_eq!(command.modifiers, [types::ClickModifier::Shift]);
+    let target = command.target.expect("target reached the runtime");
+    assert_eq!(target.role.as_deref(), Some("textbox"));
+    assert_eq!(target.accessible_name.as_deref(), Some("Password"));
+}
+
+#[tokio::test]
+async fn press_key_refuses_an_unknown_key() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, runtime, _journal) = key_press_server(root.path()).await;
+    let mut next_id = 1;
+    let (session_id, page_id) = common::create_session_and_page(&server, &mut next_id).await;
+    let dispatches = runtime.submit_dispatch_count();
+
+    let refused = server
+        .handle_message(request(
+            next_id + 1,
+            "tools/call",
+            json!({
+                "name":"press_key",
+                "arguments":{"sessionId":session_id,"pageId":page_id,"key":"Tabb"}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["reason"], "malformedArguments",
+        "{refused}"
+    );
+    assert_eq!(runtime.submit_dispatch_count(), dispatches);
 }
 
 async fn authenticated_with_browser_mutate() -> AuthenticatedRuntime {

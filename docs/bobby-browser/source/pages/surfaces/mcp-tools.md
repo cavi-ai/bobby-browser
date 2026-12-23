@@ -90,6 +90,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `page_list` | `browser:mutate` | List a session's pages |
 | `page_open` | `page:write` (+ `browser:mutate` with `url`) | Open a page, optionally navigating |
 | `pdf` | `browser:mutate` | Print a page to a PDF artifact |
+| `press_key` | `browser:mutate` | Press a named key or one character, with optional modifiers, on a target or the focused control; the result names the focused control |
 | `recovery_status` | `recovery:read` | Read a workflow's checkpoint and receipts |
 | `runtime_info` | `session:read` | Runtime version, active sessions, sessions lost when the previous runtime stopped (`lostSessions`), credential expiry |
 | `screenshot` | `browser:mutate` (+ `file:download` with `saveAs`) | Capture an artifact and optionally write it to the downloads directory |
@@ -155,6 +156,7 @@ On Chromium, `inspect` and `form_snapshot` wait up to 2 seconds while a rendered
 | `click` | `selector` or `target`; `modifiers` from `shift`, `ctrl`, `alt`, `meta`; `expectedUrl` |
 | `click_and_wait_for_popup`, `click_and_wait_for_download` | `selector` or `target`, `timeoutMs`, `autoCheckpoint` |
 | `type_text` | `value` (required), `selector` or `target`, `clearFirst` (default true; false appends), `expectedUrl` |
+| `press_key` | `key` (required): a named key such as `Tab` or `ArrowDown`, or one character; `modifiers` from `shift`, `ctrl`, `alt`, `meta`; `target` (default: the focused control) |
 | `control_action` | `target`, `action`: `setText`, `setChecked`, `selectOne`, `selectMany`, `setFiles`, `clear`, `activate`, `passwordManagerFill` or `credential` (both need `executionPolicy.passwordManager`) |
 | `upload_files` | `paths` (required, up to 16), and `selector`, `target` or a form-snapshot `controlId` |
 | `download_url` | `url`, `maxBytes` (both required), `saveAs`, `expectedContentType` |

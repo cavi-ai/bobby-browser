@@ -2,7 +2,7 @@
 //! keeping the response inside the 131,072-byte budget.
 //!
 //! [`Toolset::Explore`] is the default so the first `tools/list` covers the
-//! standard working loop (<= 32 KiB): observe, navigate, act with the base
+//! standard working loop (<= 34 KiB): observe, navigate, act with the base
 //! control primitives, complete a form, and submit it once with verification.
 //! An agent widens with `toolset_select` (or starts on
 //! `full` via `BOBBY_MCP_TOOLSET` / `[mcp] startup_toolset`), which also emits
@@ -202,6 +202,7 @@ mod tests {
         for tool in [
             "click",
             "type_text",
+            "press_key",
             "control_action",
             "upload_files",
             "form_snapshot",
@@ -259,6 +260,7 @@ mod tests {
         for tool in [
             "click",
             "type_text",
+            "press_key",
             "command_execute",
             "evaluate_javascript",
         ] {

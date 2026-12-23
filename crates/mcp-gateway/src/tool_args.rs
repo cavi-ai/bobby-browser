@@ -535,6 +535,12 @@ page_scoped_args!(TypeTextArgs {
     expected_url: Option<String>,
 });
 
+page_scoped_args!(PressKeyArgs {
+    key: types::Key,
+    modifiers: Option<Vec<types::ClickModifier>>,
+    target: Option<types::TargetSpec>,
+});
+
 page_scoped_args!(InspectArgs {
     selector: Option<String>,
     target: Option<types::TargetSpec>,

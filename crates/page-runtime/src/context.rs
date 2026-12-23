@@ -598,6 +598,7 @@ pub fn command_kind_name(command: &RuntimeCommand) -> &'static str {
             PrimitiveCommand::Navigate(_) => "navigate",
             PrimitiveCommand::Click(_) => "click",
             PrimitiveCommand::TypeText(_) => "type_text",
+            PrimitiveCommand::PressKey(_) => "press_key",
             PrimitiveCommand::Inspect(_) => "inspect",
             PrimitiveCommand::WaitFor(_) => "wait_for",
             PrimitiveCommand::AccessibilitySnapshot(_) => "a11y_snapshot",

@@ -123,6 +123,7 @@ pub(super) fn expected_postcondition(command: &RuntimeCommand) -> &'static str {
         }
         PrimitiveCommand::EvaluateJavaScript(_) => "JavaScript result is observed",
         PrimitiveCommand::ControlAction(_) => "typed control state is observed",
+        PrimitiveCommand::PressKey(_) => "key press evidence is observed",
     }
 }
 

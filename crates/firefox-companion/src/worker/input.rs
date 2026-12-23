@@ -1,5 +1,6 @@
-//! Firefox native text input.
+//! Firefox native text input and key presses.
 use super::*;
+use worker_pool::keys::{key_stroke, modifier_stroke, ordered_modifiers};
 
 impl FirefoxCompanionWorker {
     pub(super) async fn type_text_command(
@@ -292,4 +293,134 @@ impl FirefoxCompanionWorker {
         }
         Ok(self.with_redaction_diagnostics(evidence))
     }
+
+    pub(super) async fn press_key_command(
+        &self,
+        page_id: &PageId,
+        command: &types::PressKeyCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        let mut context = self.context(page_id).await?;
+        if let Some(target) = &command.target {
+            let (target_context, selector) = self
+                .resolve_input_target(page_id, &context, "", Some(target))
+                .await?;
+            context = target_context;
+            self.focus_element(&context, &selector).await?;
+        }
+        self.transport
+            .send("input.performActions", key_press_actions(&context, command))
+            .await?;
+        // The key is already pressed: a page it navigated away has no focused
+        // control to report, and that is not a failed press.
+        let focused = self
+            .focused_control(&context)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(?error, "focused control unreadable after a key press");
+                None
+            });
+        Ok(self.with_redaction_diagnostics(vec![
+            Evidence::KeyPress {
+                key: command.key.clone(),
+                modifiers: command.modifiers.clone(),
+                focused,
+            },
+            self.evidence(InteractionPath::EngineNative),
+        ]))
+    }
+
+    /// Focuses the element by script; an error when it is not the active
+    /// element of its root afterwards.
+    async fn focus_element(&self, context: &str, selector: &str) -> Result<(), CommandError> {
+        let selector = serde_json::to_string(selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return null;el.focus();return el.getRootNode().activeElement===el}})()"),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        if response.pointer("/result/type").and_then(Value::as_str) == Some("null") {
+            return Err(driver_error(
+                ErrorCode::TargetNotFound,
+                "native input target was not found",
+                false,
+            ));
+        }
+        match response.pointer("/result/value").and_then(Value::as_bool) {
+            Some(true) => Ok(()),
+            Some(false) => Err(driver_error(
+                ErrorCode::InvalidRequest,
+                "target cannot take focus",
+                false,
+            )),
+            None => Err(driver_error(
+                ErrorCode::BrowserCommandFailed,
+                "Firefox focus probe returned an invalid result",
+                false,
+            )),
+        }
+    }
+
+    /// The control holding focus in the context's document.
+    async fn focused_control(
+        &self,
+        context: &str,
+    ) -> Result<Option<types::FocusedControl>, CommandError> {
+        let script = dom_engine::focused_control_function();
+        let response = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": format!("({script})(document)"),
+                    "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await?;
+        response
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| {
+                driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
+            })
+    }
+}
+
+/// One key source: the modifiers go down, the key is pressed, and the
+/// modifiers come up in reverse.
+fn key_press_actions(context: &str, command: &types::PressKeyCommand) -> Value {
+    let held = ordered_modifiers(&command.modifiers);
+    let key = key_stroke(&command.key, &held).webdriver;
+    let down = |value: String| json!({"type": "keyDown", "value": value});
+    let up = |value: String| json!({"type": "keyUp", "value": value});
+    let mut actions = held
+        .iter()
+        .map(|modifier| down(modifier_stroke(*modifier).webdriver))
+        .collect::<Vec<_>>();
+    actions.push(down(key.clone()));
+    actions.push(up(key));
+    actions.extend(
+        held.iter()
+            .rev()
+            .map(|modifier| up(modifier_stroke(*modifier).webdriver)),
+    );
+    json!({
+        "context": context,
+        "actions": [{
+            "type": "key",
+            "id": "automation-runtime-press-key",
+            "actions": actions,
+        }]
+    })
 }

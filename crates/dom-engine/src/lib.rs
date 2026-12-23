@@ -22,6 +22,18 @@ pub fn candidate_gather_function() -> &'static str {
     })
 }
 
+/// A page function from a document to JSON text `{tag, role, name}` for the
+/// control holding focus, or null when no control does.
+pub fn focused_control_function() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        format!(
+            "function focusedControl(doc){{const gather=({});let el=doc.activeElement;while(el?.shadowRoot?.activeElement)el=el.shadowRoot.activeElement;if(!el||el===doc.body||el===doc.documentElement)return null;const control=gather(el.getRootNode(),{{element:el,redact:true}}).candidates[0];return JSON.stringify({{tag:control.tag,role:control.role||null,name:control.name||null}});}}",
+            candidate_gather_function()
+        )
+    })
+}
+
 /// Associated label text without the labelled control's own value or options.
 pub fn control_label_function() -> &'static str {
     include_str!("control_label.js")

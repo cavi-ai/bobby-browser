@@ -890,6 +890,38 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "keyPress"
+            },
+            "key": {
+              "$ref": "#/$defs/Key"
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ClickModifier"
+              }
+            },
+            "focused": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FocusedControl"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "structuredExtraction"
             },
             "pageId": {
@@ -2525,6 +2557,43 @@
       "additionalProperties": false,
       "required": [
         "controlKind"
+      ]
+    },
+    "Key": {
+      "description": "One key: a name from [`Key::NAMED`], or exactly one character that is neither\na control character nor private-use (U+E000 to U+F8FF).",
+      "type": "string"
+    },
+    "ClickModifier": {
+      "type": "string",
+      "enum": [
+        "shift",
+        "ctrl",
+        "alt",
+        "meta"
+      ]
+    },
+    "FocusedControl": {
+      "description": "The control holding focus, named the way target resolution names it.",
+      "type": "object",
+      "properties": {
+        "tag": {
+          "type": "string"
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tag"
       ]
     },
     "ChallengeDetection": {

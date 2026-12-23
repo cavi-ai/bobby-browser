@@ -222,6 +222,25 @@ impl Server {
                 self.submit_envelope(context, envelope, handle, call.name.as_str())
                     .await
             }
+            "press_key" => {
+                let input: PressKeyArgs = match bounded_parse(call.arguments) {
+                    Ok(input) => input,
+                    Err(()) => return invalid_params_reason(id, "malformedArguments"),
+                };
+                let (context, envelope) = primitive_envelope(
+                    context,
+                    input.session_id,
+                    Some(input.page_id),
+                    input.workflow_id,
+                    types::PrimitiveCommand::PressKey(types::PressKeyCommand {
+                        key: input.key,
+                        modifiers: input.modifiers.unwrap_or_default(),
+                        target: input.target,
+                    }),
+                );
+                self.submit_envelope(context, envelope, handle, call.name.as_str())
+                    .await
+            }
             "inspect" => {
                 let input: InspectArgs = match bounded_parse(call.arguments) {
                     Ok(input) => input,

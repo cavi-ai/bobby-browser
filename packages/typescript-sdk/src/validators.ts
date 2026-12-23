@@ -10,6 +10,7 @@ import type {
   RecoveryStatus,
   CandidateEvidence,
   Capability,
+  ClickModifier,
   CommandError,
   CommandErrorCode,
   CommandOutcome,
@@ -22,6 +23,7 @@ import type {
   EventGap,
   Evidence,
   ExecutionRecord,
+  FocusedControl,
   FormControl,
   FormControlTarget,
   FormControlValidity,
@@ -135,6 +137,12 @@ function isTargetSegment(value: unknown): boolean {
 }
 function isFormControlTarget(value: unknown): value is FormControlTarget {
   return hasExactKeys(value, ["role", "accessibleName"], ["attributes", "ordinal", "framePath", "shadowPath"]) && (value.attributes === undefined || (isRecord(value.attributes) && Object.keys(value.attributes).length <= 32 && Object.entries(value.attributes).every(([name, entry]) => boundedText(name, 128) && boundedText(entry, 2048, true)))) && boundedText(value.role, 128) && boundedText(value.accessibleName, 2048, isRecord(value.attributes) && value.attributes.type === "file") && (value.ordinal === undefined || value.ordinal === null || isSafeUnsigned(value.ordinal, 2047)) && (value.framePath === undefined || (Array.isArray(value.framePath) && value.framePath.length <= 8 && value.framePath.every(isTargetSegment))) && (value.shadowPath === undefined || (Array.isArray(value.shadowPath) && value.shadowPath.length <= 8 && value.shadowPath.every(isTargetSegment)));
+}
+function isClickModifiers(value: unknown): value is ClickModifier[] {
+  return Array.isArray(value) && value.every((modifier) => oneOf(modifier, ["shift", "ctrl", "alt", "meta"] as const));
+}
+function isFocusedControl(value: unknown): value is FocusedControl {
+  return hasExactKeys(value, ["tag"], ["role", "name"]) && isString(value.tag) && optional(value, "role", isString) && optional(value, "name", isString);
 }
 function isControlActionEvidence(value: unknown): boolean {
   if (!hasExactKeys(value, ["operation", "target", "state", "validity", "nodeReplaced"], ["revealedControls"]) || !oneOf(value.operation, OPERATIONS) || !isFormControlTarget(value.target) || typeof value.nodeReplaced !== "boolean" || !isRecord(value.state) || !isFormControlValidity(value.validity)) return false;
@@ -530,6 +538,7 @@ export function isEvidence(value: unknown): value is Evidence {
     case "codeEntry": return hasExactKeys(value, ["kind", "fields"], ["codeLength", "destinationHint"]) && Array.isArray(value.fields) && value.fields.length <= 8 && value.fields.every(isFormControlTarget) && optional(value, "codeLength", (length): length is number => Number.isInteger(length) && (length as number) > 0) && optional(value, "destinationHint", (hint): hint is string => boundedText(hint, 2048));
     case "formValidation": return hasExactKeys(value, ["kind", "issues"]) && Array.isArray(value.issues) && value.issues.length <= 512 && value.issues.every(isFormValidationIssue);
     case "controlAction": return hasExactKeys(value, ["kind", "action"]) && isControlActionEvidence(value.action);
+    case "keyPress": return hasExactKeys(value, ["kind", "key"], ["modifiers", "focused"]) && isString(value.key) && optional(value, "modifiers", isClickModifiers) && optional(value, "focused", isFocusedControl);
     case "structuredExtraction": return hasExactKeys(value, ["kind", "pageId", "value", "truncated"], ["pageDerived"]) && (value.pageDerived === undefined || value.pageDerived === true) && isUuid(value.pageId) && isJsonValue(value.value) && typeof value.truncated === "boolean";
     case "challengeDetection": {
       if (!hasExactKeys(value, ["kind", "confidence", "detection"], ["priorKind"]) || typeof value.confidence !== "number" || !Number.isFinite(value.confidence) || !optional(value, "priorKind", isString)) return false;

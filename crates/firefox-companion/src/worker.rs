@@ -5289,6 +5289,14 @@ impl worker_pool::InputEngine for FirefoxCompanionWorker {
     ) -> Result<Vec<Evidence>, CommandError> {
         self.type_text_command(page_id, command).await
     }
+
+    async fn press_key(
+        &self,
+        page_id: &PageId,
+        command: &types::PressKeyCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        self.press_key_command(page_id, command).await
+    }
 }
 
 pub struct FirefoxPreparedControl {

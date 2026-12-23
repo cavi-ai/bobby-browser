@@ -16,6 +16,7 @@ mod form_snapshot;
 mod form_values;
 mod har;
 pub mod inspect;
+pub mod keys;
 pub mod navigation_settle;
 mod network_quiet;
 mod obstruction;

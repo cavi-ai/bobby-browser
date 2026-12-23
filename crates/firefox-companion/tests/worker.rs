@@ -5918,6 +5918,125 @@ async fn type_text_with_mismatched_expected_url_fails_before_any_native_input() 
 }
 
 #[tokio::test]
+async fn press_key_sends_the_chord_and_reports_the_focused_control() {
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({})),
+        Ok(json!({"result": {
+            "type": "string",
+            "value": r#"{"tag":"input","role":"textbox","name":"Last name"}"#
+        }})),
+    ]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page = PageId::new();
+    worker_pool::tabs_or_default(worker.tabs())
+        .open_page(page.clone())
+        .await
+        .unwrap();
+
+    let evidence = worker_pool::input_or_default(worker.input())
+        .press_key(
+            &page,
+            &types::PressKeyCommand {
+                key: types::Key::parse("Tab").unwrap(),
+                modifiers: vec![ClickModifier::Shift],
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let calls = bidi.calls().await;
+    let inputs = calls
+        .iter()
+        .filter(|call| call.method == "input.performActions")
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].params["context"], "context-1");
+    let sources = inputs[0].params["actions"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["type"], "key");
+    assert_eq!(
+        sources[0]["actions"],
+        json!([
+            {"type": "keyDown", "value": "\u{e008}"},
+            {"type": "keyDown", "value": "\u{e004}"},
+            {"type": "keyUp", "value": "\u{e004}"},
+            {"type": "keyUp", "value": "\u{e008}"},
+        ])
+    );
+    assert!(evidence.iter().any(|item| matches!(
+        item,
+        Evidence::KeyPress { key, modifiers, focused: Some(focused) }
+            if key.as_str() == "Tab"
+                && modifiers == &[ClickModifier::Shift]
+                && *focused == types::FocusedControl {
+                    tag: "input".into(),
+                    role: Some("textbox".into()),
+                    name: Some("Last name".into()),
+                }
+    )));
+    assert_engine_native(&evidence);
+}
+
+#[tokio::test]
+async fn press_key_focuses_its_target_before_the_key() {
+    for takes_focus in [true, false] {
+        let bidi = FakeBidi::new(vec![
+            Ok(json!({"context": "context-1"})),
+            Ok(json!({"result": {"type": "boolean", "value": takes_focus}})),
+            Ok(json!({})),
+            Ok(json!({"result": {"type": "null"}})),
+        ]);
+        let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+        let page = PageId::new();
+        worker_pool::tabs_or_default(worker.tabs())
+            .open_page(page.clone())
+            .await
+            .unwrap();
+
+        let result = worker_pool::input_or_default(worker.input())
+            .press_key(
+                &page,
+                &types::PressKeyCommand {
+                    key: types::Key::parse("ArrowDown").unwrap(),
+                    modifiers: Vec::new(),
+                    target: Some(TargetSpec {
+                        role: Some("button".into()),
+                        accessible_name: Some("Confirm".into()),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await;
+
+        let calls = bidi.calls().await;
+        let key_call = calls
+            .iter()
+            .position(|call| call.method == "input.performActions");
+        if takes_focus {
+            result.unwrap();
+            let focus_call = calls
+                .iter()
+                .position(|call| {
+                    call.params["expression"].as_str().is_some_and(|script| {
+                        script.contains("#confirm") && script.contains(".focus()")
+                    })
+                })
+                .expect("the target must be focused by script");
+            let key_call = key_call.expect("the key must be sent");
+            assert!(focus_call < key_call);
+            assert_eq!(calls[key_call].params["actions"][0]["type"], "key");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+            assert_eq!(error.message, "target cannot take focus");
+            assert_eq!(key_call, None);
+        }
+    }
+}
+
+#[tokio::test]
 async fn handle_dialog_waits_for_and_accepts_a_user_prompt() {
     let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let worker = Arc::new(worker(bidi.clone(), FakeObserver::new(observation())).await);

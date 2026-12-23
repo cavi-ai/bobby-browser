@@ -444,6 +444,22 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "pressKey"
+            },
+            "input": {
+              "$ref": "#/$defs/PressKeyCommand"
+            }
+          },
+          "required": [
+            "kind",
+            "input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "setFocusEmulation"
             },
             "input": {
@@ -1750,6 +1766,39 @@
           ]
         }
       ]
+    },
+    "PressKeyCommand": {
+      "description": "Presses one key, alone or with held modifiers, on the target.\nWith no target the key goes to the control that holds focus.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "modifiers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClickModifier"
+          }
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key"
+      ]
+    },
+    "Key": {
+      "description": "One key: a name from [`Key::NAMED`], or exactly one character that is neither\na control character nor private-use (U+E000 to U+F8FF).",
+      "type": "string"
     },
     "SetFocusEmulationCommand": {
       "type": "object",

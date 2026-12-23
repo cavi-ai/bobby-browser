@@ -35,7 +35,10 @@ use dom_engine::{
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use types::{CommandError, ErrorCode, ErrorLayer, Evidence, PageId, TargetFingerprint, TargetSpec};
+use types::{
+    CommandError, ErrorCode, ErrorLayer, Evidence, FocusedControl, PageId, TargetFingerprint,
+    TargetSpec,
+};
 
 static TARGET_SCOPE: AtomicU64 = AtomicU64::new(1);
 pub(crate) const MAX_TARGET_PATH_DEPTH: usize = 8;
@@ -500,6 +503,43 @@ impl ResolvedTarget {
             .await
             .map_err(cdp_error)?;
         Ok(())
+    }
+
+    /// Focuses the element. False when it is not the active element of its root
+    /// afterwards.
+    pub(crate) async fn focus(&self, page: &Page) -> Result<bool, CommandError> {
+        self.eval(
+            page,
+            "el.focus(); return el.getRootNode().activeElement === el",
+        )
+        .await
+    }
+
+    /// The control holding focus in the target's document.
+    pub(crate) async fn focused_control(
+        &self,
+        page: &Page,
+    ) -> Result<Option<FocusedControl>, CommandError> {
+        let script = dom_engine::focused_control_function();
+        let text = if let Some(element) = &self.native {
+            let value = element
+                .call_js_fn_by_value(
+                    format!("function() {{ return ({script})(this.ownerDocument); }}"),
+                    false,
+                )
+                .await
+                .map_err(cdp_error)?;
+            serde_json::from_value(value)
+                .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))?
+        } else {
+            let expression = scoped_expression(
+                &self.locator.scope,
+                &self.locator.shadow_hosts,
+                &format!("return ({script})(root.ownerDocument||root);"),
+            )?;
+            eval_scoped(self.execution_page(page), &self.locator.scope, expression).await?
+        };
+        decode_focused_control(text)
     }
 
     /// Presses Escape on another focused, expanded control outside a dialog.
@@ -1163,6 +1203,20 @@ pub async fn resolve_target(
     browser: Option<&BrowserHandle>,
 ) -> Result<ResolvedTarget, CommandError> {
     resolve_target_with_visibility(page_id, page, selector, target, true, browser).await
+}
+
+/// The control holding focus in the page's top document.
+pub(crate) async fn page_focused_control(
+    page: &Page,
+) -> Result<Option<FocusedControl>, CommandError> {
+    let script = dom_engine::focused_control_function();
+    decode_focused_control(evaluate_in_context(page, None, format!("({script})(document)")).await?)
+}
+
+fn decode_focused_control(text: Option<String>) -> Result<Option<FocusedControl>, CommandError> {
+    text.map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))
 }
 
 /// The select-all shortcut, Cmd+A on macOS and Ctrl+A elsewhere. The editing

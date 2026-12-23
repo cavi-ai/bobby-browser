@@ -5,8 +5,8 @@ use types::{
     AccessibilityNode, AccessibilitySnapshotCommand, AccessibilityTarget, CaptureScreenshotCommand,
     ClickAndWaitForDownloadCommand, ClickAndWaitForPopupCommand, ClickCommand, CommandError,
     ControlActionCommand, ErrorCode, ErrorLayer, Evidence, InspectCommand, IntentCommand,
-    IntentHints, PrimitiveCommand, RuntimeCommand, ScreenshotMode, TargetSpec, TypeTextCommand,
-    UploadAndConfirmCommand, UploadFilesCommand, WaitCondition, WaitForCommand,
+    IntentHints, PressKeyCommand, PrimitiveCommand, RuntimeCommand, ScreenshotMode, TargetSpec,
+    TypeTextCommand, UploadAndConfirmCommand, UploadFilesCommand, WaitCondition, WaitForCommand,
 };
 
 #[derive(Clone, Default)]
@@ -58,6 +58,7 @@ impl SnapshotRefs {
             })
             | PrimitiveCommand::Click(ClickCommand { target, .. })
             | PrimitiveCommand::TypeText(TypeTextCommand { target, .. })
+            | PrimitiveCommand::PressKey(PressKeyCommand { target, .. })
             | PrimitiveCommand::UploadFiles(UploadFilesCommand { target, .. })
             | PrimitiveCommand::ClickAndWaitForPopup(ClickAndWaitForPopupCommand {
                 target, ..
