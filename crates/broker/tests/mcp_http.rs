@@ -521,10 +521,8 @@ async fn the_mcp_get_stream_pushes_the_principals_runtime_events() {
     assert_eq!(frame["params"]["payload"]["commandId"], "c-1", "{frame}");
 }
 
-/// A subscription must start at the store's tail. The retained log is shared by
-/// every principal and `HistoryLost` is judged against its store-wide front, so a
-/// cursor-0 subscription gaps on its first read once `max_event_retention` appends
-/// have been served, unrecoverably: MCP has no resume cursor.
+/// A stream starts at the store's tail, so another principal's traffic wrapping
+/// retention before it opens does not gap it.
 #[tokio::test]
 async fn an_mcp_stream_opened_after_retention_wrapped_still_receives_new_events() {
     let events = interface_core::EventStore::new(2);

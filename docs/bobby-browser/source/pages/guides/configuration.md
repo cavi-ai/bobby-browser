@@ -159,7 +159,7 @@ Limits on outbound requests the runtime makes, such as downloads. These are not 
 |---|---|---|
 | `max_request_bytes` | `1048576` | Largest request body |
 | `max_event_batch` | `256` | Events per batch read |
-| `max_event_retention` | `16384` | Events kept per principal |
+| `max_event_retention` | `16384` | Events kept across all principals. A full store drops the oldest event of the principal holding the most |
 | `max_connections` | `64` | Concurrent connections, including attached MCP and ACP gateways |
 | `token_records_path` | `./data/storage/authorities.json` | Issued principal records |
 | `max_principals` | `16` | Enrolled principals |

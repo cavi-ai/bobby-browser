@@ -634,8 +634,12 @@ async fn events_read_preserves_exact_event_gap_metadata() {
         handle.clone(),
     ));
     let events = EventStore::new(1);
-    events.append(Event::new("one", json!({}))).await;
-    events.append(Event::new("two", json!({}))).await;
+    events
+        .append_for(handle.principal_id().clone(), Event::new("one", json!({})))
+        .await;
+    events
+        .append_for(handle.principal_id().clone(), Event::new("two", json!({})))
+        .await;
     let server = Server::production(runtime, events, ArtifactResources::default());
     initialize(&server).await;
 
@@ -4506,12 +4510,8 @@ async fn the_stdio_transport_writes_notifications_as_unsolicited_frames() {
     assert_eq!(notification["params"]["payload"]["commandId"], "c-2");
 }
 
-/// A subscription must start at the store's tail, not at cursor 0. The retained
-/// log is shared by every principal and `EventStore::read_after_for` reports
-/// `HistoryLost` against the store-wide front of the deque, so after
-/// `max_event_retention` appends a cursor-0 subscription gaps on its first read
-/// and never delivers a runtime event again. MCP has no resume cursor, so a
-/// reconnect hits the same case.
+/// A subscription starts at the store's tail, so another principal's traffic
+/// wrapping retention before it opens does not gap it.
 #[tokio::test]
 async fn a_subscription_opened_after_retention_wrapped_still_receives_new_events() {
     let events = EventStore::new(2);

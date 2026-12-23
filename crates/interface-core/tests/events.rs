@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use interface_core::{
-    Event, EventGapReason, EventStore, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_PAYLOAD_NODES,
+    Event, EventBatch, EventGap, EventGapReason, EventStore, MAX_EVENT_PAYLOAD_BYTES,
+    MAX_EVENT_PAYLOAD_NODES,
 };
 use serde_json::json;
 use tokio::time::timeout;
@@ -294,4 +295,140 @@ async fn cursor_reads_preserve_order_limits_and_audiences_after_queue_wrap() {
         assert_eq!(gap.reason, reason);
         assert_eq!(gap.earliest_available, EventCursor(4));
     }
+}
+
+fn cursors(batch: EventBatch) -> Vec<u64> {
+    batch.events.iter().map(|event| event.cursor.0).collect()
+}
+
+fn history_lost(earliest_available: u64) -> EventGap {
+    EventGap {
+        reason: EventGapReason::HistoryLost,
+        earliest_available: EventCursor(earliest_available),
+    }
+}
+
+#[tokio::test]
+async fn a_burst_for_one_principal_leaves_anothers_events_readable() {
+    let store = EventStore::new(4);
+    let quiet = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000001"));
+    let noisy = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000002"));
+    store.append_for(quiet.clone(), event(1)).await;
+    for sequence in 2..=7 {
+        store.append_for(noisy.clone(), event(sequence)).await;
+    }
+
+    let batch = store
+        .read_after_for(&quiet, EventCursor::ZERO, 4)
+        .await
+        .unwrap();
+    assert_eq!(batch.latest_available, EventCursor(7));
+    assert_eq!(cursors(batch), vec![1]);
+
+    let gap = store
+        .read_after_for(&noisy, EventCursor::ZERO, 4)
+        .await
+        .unwrap_err();
+    assert_eq!(gap, history_lost(5));
+    let batch = store
+        .read_after_for(&noisy, EventCursor(4), 4)
+        .await
+        .unwrap();
+    assert_eq!(cursors(batch), vec![5, 6, 7]);
+
+    let gap = store.read_after(EventCursor::ZERO, 4).await.unwrap_err();
+    assert_eq!(gap, history_lost(5));
+    let batch = store.read_after(EventCursor(4), 4).await.unwrap();
+    assert_eq!(cursors(batch), vec![5, 6, 7]);
+}
+
+#[tokio::test]
+async fn a_principal_keeps_its_share_when_another_fills_the_store() {
+    let store = EventStore::new(4);
+    let first = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000001"));
+    let second = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000002"));
+    for sequence in 1..=4 {
+        store.append_for(first.clone(), event(sequence)).await;
+    }
+    for sequence in 5..=8 {
+        store.append_for(second.clone(), event(sequence)).await;
+    }
+
+    for (principal, evicted_through, expected) in
+        [(&first, 2, vec![3, 4]), (&second, 6, vec![7, 8])]
+    {
+        let batch = store
+            .read_after_for(principal, EventCursor(evicted_through), 4)
+            .await
+            .unwrap();
+        assert_eq!(cursors(batch), expected);
+        let gap = store
+            .read_after_for(principal, EventCursor::ZERO, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(gap, history_lost(evicted_through + 1));
+    }
+}
+
+#[tokio::test]
+async fn a_principal_reader_waits_through_another_principals_evictions() {
+    let store = EventStore::new(2);
+    let owner = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000001"));
+    let other = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000002"));
+    for sequence in 1..=3 {
+        store.append_for(other.clone(), event(sequence)).await;
+    }
+
+    let waiter = tokio::spawn({
+        let store = store.clone();
+        let owner = owner.clone();
+        async move { store.read_after_for(&owner, EventCursor::ZERO, 4).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "another principal's evictions ended the read"
+    );
+
+    store.append_for(owner, event(4)).await;
+    let batch = timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("the principal's event must wake its reader")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursors(batch), vec![4]);
+}
+
+#[tokio::test]
+async fn a_principal_whose_events_were_all_evicted_is_told_history_was_lost() {
+    let store = EventStore::new(2);
+    let a = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000001"));
+    let b = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000002"));
+    let c = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000003"));
+    store.append_for(a.clone(), event(1)).await;
+    store.append_for(b.clone(), event(2)).await;
+    store.append_for(c, event(3)).await;
+
+    let gap = timeout(
+        Duration::from_millis(100),
+        store.read_after_for(&a, EventCursor::ZERO, 4),
+    )
+    .await
+    .expect("lost history must not wait")
+    .unwrap_err();
+    assert_eq!(gap, history_lost(2));
+    let batch = store
+        .read_after_for(&b, EventCursor::ZERO, 4)
+        .await
+        .unwrap();
+    assert_eq!(cursors(batch), vec![2]);
+
+    store.append_for(a.clone(), event(4)).await;
+    let gap = store
+        .read_after_for(&a, EventCursor::ZERO, 4)
+        .await
+        .unwrap_err();
+    assert_eq!(gap, history_lost(3));
+    let batch = store.read_after_for(&a, EventCursor(2), 4).await.unwrap();
+    assert_eq!(cursors(batch), vec![4]);
 }

@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Event retention is shared fairly between principals: a full store drops the oldest event of the principal holding the most, and a reader gets `historyLost` only when its own events were dropped.
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.
 - Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
 - A command that loses its browser says when the relaunched page could not be reloaded or the session policy could not be applied, and a read is not replayed onto a page that failed to reload.
