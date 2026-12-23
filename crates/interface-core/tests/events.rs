@@ -375,26 +375,22 @@ async fn a_principal_reader_waits_through_another_principals_evictions() {
     let store = EventStore::new(2);
     let owner = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000001"));
     let other = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000002"));
-    for sequence in 1..=3 {
-        store.append_for(other.clone(), event(sequence)).await;
-    }
+    let second = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000003"));
+    let third = PrincipalId::from_uuid(uuid!("10000000-0000-0000-0000-000000000004"));
+    store.append_for(other, event(1)).await;
+    store.append_for(second, event(2)).await;
+    store.append_for(third, event(3)).await;
 
-    let waiter = tokio::spawn({
-        let store = store.clone();
-        let owner = owner.clone();
-        async move { store.read_after_for(&owner, EventCursor::ZERO, 4).await }
-    });
-    tokio::task::yield_now().await;
+    let mut read = std::pin::pin!(store.read_after_for(&owner, EventCursor::ZERO, 4));
     assert!(
-        !waiter.is_finished(),
+        futures::poll!(&mut read).is_pending(),
         "another principal's evictions ended the read"
     );
 
-    store.append_for(owner, event(4)).await;
-    let batch = timeout(Duration::from_secs(1), waiter)
+    store.append_for(owner.clone(), event(4)).await;
+    let batch = timeout(Duration::from_secs(1), read)
         .await
         .expect("the principal's event must wake its reader")
-        .unwrap()
         .unwrap();
     assert_eq!(cursors(batch), vec![4]);
 }
@@ -428,7 +424,9 @@ async fn a_principal_whose_events_were_all_evicted_is_told_history_was_lost() {
         .read_after_for(&a, EventCursor::ZERO, 4)
         .await
         .unwrap_err();
-    assert_eq!(gap, history_lost(3));
-    let batch = store.read_after_for(&a, EventCursor(2), 4).await.unwrap();
+    assert_eq!(gap, history_lost(2));
+    let batch = store.read_after_for(&a, EventCursor(1), 4).await.unwrap();
     assert_eq!(cursors(batch), vec![4]);
+    let gap = store.read_after(EventCursor::ZERO, 4).await.unwrap_err();
+    assert_eq!(gap, history_lost(3));
 }

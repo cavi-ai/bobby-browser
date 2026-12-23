@@ -74,15 +74,15 @@ struct EventState {
     rings: HashMap<Option<PrincipalId>, EventRing>,
     /// Total events across all rings, never above the store capacity.
     retained: usize,
-    /// Highest cursor evicted from any ring that has since been removed.
-    floor: u64,
+    /// Highest cursor evicted from any ring, used by the unscoped reader.
+    evicted_through: u64,
+    /// Latest eviction per principal, including principals with no retained events.
+    principal_evictions: HashMap<PrincipalId, u64>,
 }
 
 struct EventRing {
     /// Ascending by cursor.
     events: VecDeque<Event>,
-    /// History at or below this cursor may be missing for the ring's audience.
-    evicted_through: u64,
 }
 
 impl EventRing {
@@ -113,13 +113,15 @@ impl EventState {
         let Some(ring) = self.rings.get_mut(&victim) else {
             return;
         };
-        if let Some(evicted) = ring.events.pop_front() {
-            ring.evicted_through = evicted.cursor.0;
-            self.retained -= 1;
-        }
+        let evicted = ring.events.pop_front().expect("stored rings have events");
+        let cursor = evicted.cursor.0;
+        self.retained -= 1;
+        self.evicted_through = self.evicted_through.max(cursor);
         if ring.events.is_empty() && victim != *appending {
-            self.floor = self.floor.max(ring.evicted_through);
             self.rings.remove(&victim);
+        }
+        if let Some(principal) = victim {
+            self.principal_evictions.insert(principal, cursor);
         }
     }
 }
@@ -134,7 +136,8 @@ impl EventStore {
                     next_cursor: 1,
                     rings: HashMap::new(),
                     retained: 0,
-                    floor: 0,
+                    evicted_through: 0,
+                    principal_evictions: HashMap::new(),
                 }),
                 appended: Notify::new(),
             }),
@@ -164,13 +167,11 @@ impl EventStore {
             if state.retained == self.inner.capacity {
                 state.evict_for(&audience);
             }
-            let floor = state.floor;
             state
                 .rings
                 .entry(audience)
                 .or_insert_with(|| EventRing {
                     events: VecDeque::new(),
-                    evicted_through: floor,
                 })
                 .events
                 .push_back(event);
@@ -259,14 +260,13 @@ fn read_decision(
 ) -> ReadDecision {
     let latest = EventCursor(state.next_cursor.saturating_sub(1));
     let ring = principal.and_then(|principal| state.rings.get(&Some(principal.clone())));
-    let evicted_through = if principal.is_some() {
-        ring.map_or(state.floor, |ring| ring.evicted_through)
-    } else {
-        state
-            .rings
-            .values()
-            .map(|ring| ring.evicted_through)
-            .fold(state.floor, u64::max)
+    let evicted_through = match principal {
+        Some(principal) => state
+            .principal_evictions
+            .get(principal)
+            .copied()
+            .unwrap_or(0),
+        None => state.evicted_through,
     };
     let earliest = if latest == EventCursor::ZERO {
         EventCursor::ZERO
@@ -422,11 +422,11 @@ mod tests {
                             payload: Value::Null,
                         })
                         .collect(),
-                    evicted_through: latest - 4,
                 },
             )]),
             retained: 4,
-            floor: 0,
+            evicted_through: latest - 4,
+            principal_evictions: HashMap::new(),
         };
         for (cursor, expected) in [
             (latest - 4, vec![latest - 3, latest - 2, latest - 1, latest]),
