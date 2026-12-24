@@ -324,7 +324,7 @@ tools! {
     recovery_status { order: 40, title: "Recovery status", description: "Read a workflow's checkpoint and recovery receipts without attempting recovery, by workflowId or workflowHandle, or pass sessionId to list that session's recoverable workflows newest-first. Pass exactly one. Requires recovery:read.",
         capabilities: &[types::Capability::RecoveryRead], operation: Some(types::InterfaceOperation::ReadCheckpoint), schema: recovery_status_schema, args: RecoveryStatusArgs,
         phases: VERIFY, scope: Workflow, group: Workflow, hints: (true, false, false, false) }
-    runtime_info { order: 41, title: "Runtime info", description: "Runtime state. Requires session:read.",
+    runtime_info { order: 41, title: "Runtime info", description: "Runtime version, sessions, and capabilities. Requires session:read.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::RuntimeInfo), schema: runtime_info_schema, args: RuntimeInfoArgs,
         phases: ALWAYS, group: Lifecycle, hints: (true, false, false, false) }
     screenshot { order: 42, title: "Screenshot", description: "Capture viewport, full page or element. Requires browser:mutate. saveAs needs file:download. On failure check the target or destination.",

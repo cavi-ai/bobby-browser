@@ -798,8 +798,29 @@ fn build_advertised_tool_schema(name: &str) -> Value {
         schema["examples"] = json!([example]);
     }
     compact_advertised_schema(&mut schema);
+    if name == "session_capabilities" {
+        restore_advertised_session_id(&mut schema);
+    }
     describe_parameters(name, &mut schema);
     schema
+}
+
+/// Compaction collapses UUID ids to a bare string. `session_capabilities` is
+/// the read-only tool whose synthesized call is otherwise rejected.
+fn restore_advertised_session_id(schema: &mut Value) {
+    let Some(property) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.get_mut("sessionId"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if property.get("type") == Some(&json!("string")) && property.get("format").is_none() {
+        property.insert("format".to_owned(), json!("uuid"));
+        property.insert("minLength".to_owned(), json!(36));
+        property.insert("maxLength".to_owned(), json!(36));
+    }
 }
 
 /// Adds parameter guidance that carries more information than the field name
@@ -3231,6 +3252,14 @@ mod tests {
         WORKFLOW_START_OPERATION, WORKFLOW_START_REQUIRED_CAPABILITIES,
     };
     use crate::workflow_handles::WORKFLOW_SCOPE_TOOLS;
+
+    #[test]
+    fn advertised_session_capabilities_session_id_is_a_uuid() {
+        let schema = advertised_tool_schema("session_capabilities");
+        assert_eq!(schema["properties"]["sessionId"]["format"], "uuid");
+        assert_eq!(schema["properties"]["sessionId"]["minLength"], 36);
+        assert_eq!(schema["properties"]["sessionId"]["maxLength"], 36);
+    }
 
     #[test]
     fn click_accepts_a_snapshot_ref_target() {
