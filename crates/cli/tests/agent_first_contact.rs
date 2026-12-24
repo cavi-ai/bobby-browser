@@ -62,14 +62,23 @@ impl Scope {
             .env_remove("AUTOMATION_RUNTIME_BOOTSTRAP_CAPABILITIES")
             .env_remove("AUTOMATION_RUNTIME_BOOTSTRAP_EXPIRES_AT")
             .env_remove("AUTOMATION_RUNTIME_BOOTSTRAP_PRESET")
+            .env_remove("BOBBY_MCP_EVAL_FIXTURE")
             .env_remove("BOBBY_MCP_TOOLSET");
         command
     }
 
     /// One agent host session started from `cwd`.
     fn agent(&self, cwd: &Path) -> Agent {
+        self.agent_with_fixture(cwd, false)
+    }
+
+    fn agent_with_fixture(&self, cwd: &Path, fixture: bool) -> Agent {
+        let mut command = self.command(&bobby());
+        if fixture {
+            command.env("BOBBY_MCP_EVAL_FIXTURE", "1");
+        }
         Agent::spawn(
-            self.command(&bobby())
+            command
                 .arg("mcp-stdio")
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
@@ -159,8 +168,7 @@ impl Agent {
         }
     }
 
-    /// initialize, tools/list, and one tool call; every answer a result.
-    fn first_contact(mut self) {
+    fn initialize(&mut self) {
         let initialized = self.request(
             1,
             "initialize",
@@ -169,6 +177,11 @@ impl Agent {
         );
         assert!(initialized.get("result").is_some(), "{initialized}");
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    }
+
+    /// initialize, tools/list, and one tool call; every answer a result.
+    fn first_contact(mut self) {
+        self.initialize();
         let tools = self.request(2, "tools/list", json!({}));
         assert!(
             tools["result"]["tools"]
@@ -185,6 +198,10 @@ impl Agent {
             info.get("error").is_none() && info["result"]["isError"] != true,
             "{info}"
         );
+        self.finish();
+    }
+
+    fn finish(mut self) {
         drop(self.stdin);
         let status = wait(&mut self.child);
         let stderr = self.stderr.try_iter().collect::<Vec<_>>();
@@ -205,6 +222,71 @@ fn wait(child: &mut Child) -> std::process::ExitStatus {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn eval_fixture_is_local_to_the_requesting_agent_in_either_startup_order() {
+    for fixture_first in [false, true] {
+        let scope = Scope::new();
+        let mut first = scope.agent_with_fixture(scope.path(), fixture_first);
+        first.initialize();
+        let owner = scope.owner().unwrap();
+        let mut second = scope.agent_with_fixture(scope.path(), !fixture_first);
+        second.initialize();
+        assert_eq!(scope.owner().unwrap()["owner_id"], owner["owner_id"]);
+        let (mut eval, mut ordinary) = if fixture_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let observe = json!({"name":"workflow_observe","arguments":{}});
+        let actual = eval.request(2, "tools/call", observe.clone());
+        assert_eq!(
+            actual["result"]["structuredContent"]["source"], "live",
+            "{actual}"
+        );
+        let missing = ordinary.request(2, "tools/call", observe);
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+        ordinary.finish();
+        eval.finish();
+    }
+}
+
+#[test]
+fn eval_fixture_reinitializes_with_a_fresh_handle_and_one_session() {
+    let scope = Scope::new();
+    let mut agent = scope.agent_with_fixture(scope.path(), true);
+    let observe = json!({"name":"workflow_observe","arguments":{}});
+    agent.initialize();
+    let first = agent.request(2, "tools/call", observe.clone());
+    let old = first["result"]["structuredContent"]["workflowHandle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    agent.initialize();
+    let next = agent.request(3, "tools/call", observe);
+    let current = &next["result"]["structuredContent"];
+    assert_eq!(current["status"], "completed", "{next}");
+    assert_ne!(current["workflowHandle"].as_str().unwrap(), old);
+    let stale = agent.request(
+        4,
+        "tools/call",
+        json!({"name":"workflow_observe","arguments":{"workflowHandle":old}}),
+    );
+    assert_eq!(
+        stale["error"]["data"]["reason"], "unknownWorkflowHandle",
+        "{stale}"
+    );
+    let listed = agent.request(
+        5,
+        "tools/call",
+        json!({"name":"session_list","arguments":{}}),
+    );
+    let sessions = listed["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], current["sessionId"]);
+    agent.finish();
 }
 
 #[test]

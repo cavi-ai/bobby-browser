@@ -132,6 +132,7 @@ async fn run() -> anyhow::Result<()> {
         EventStore::new(config.interface.max_event_retention),
         resources,
     )
+    .with_eval_fixture(gateway_transport::mcp_eval_fixture_requested())
     .with_success_screenshots(config.mcp.success_screenshots)
     .with_workflow_dirs(config.mcp.workflow_search_dirs());
     if let Some(configured) = config.mcp.startup_toolset.as_deref() {

@@ -5,6 +5,13 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MCP_EVAL_FIXTURE_HEADER: &str = "x-bobby-mcp-eval-fixture";
+
+/// Only the stdio adapter knows which client requested a fixture. A shared
+/// owner may have inherited its environment from a different client.
+pub fn mcp_eval_fixture_requested() -> bool {
+    std::env::var("BOBBY_MCP_EVAL_FIXTURE").as_deref() == Ok("1")
+}
 
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<Option<String>> {
     let mut bytes = Vec::new();
@@ -133,6 +140,11 @@ pub async fn connect_within<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         HeaderValue::from_str(&format!("Bearer {bearer}"))?,
     );
     if protocol == "mcp" {
+        if mcp_eval_fixture_requested() {
+            request
+                .headers_mut()
+                .insert(MCP_EVAL_FIXTURE_HEADER, HeaderValue::from_static("1"));
+        }
         if let Ok(value) = std::env::var("BOBBY_MCP_TOOLSET") {
             let value = value.trim();
             if matches!(value, "full" | "explore" | "act" | "intent" | "verify") {

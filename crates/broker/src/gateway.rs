@@ -115,6 +115,9 @@ pub(crate) async fn connect(
         .and_then(mcp_gateway::toolset::Toolset::parse)
         .or(state.mcp_startup_toolset)
         .unwrap_or_default();
+    let eval_fixture = headers
+        .get(gateway_transport::MCP_EVAL_FIXTURE_HEADER)
+        .is_some_and(|value| value == "1");
     let connection_permit = match state.in_flight_requests.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -142,7 +145,10 @@ pub(crate) async fn connect(
                     let (reader, writer) = tokio::io::split(server_io);
                     let serving = async {
                         if protocol == "mcp" {
-                            let server = state.mcp_server(handle).with_connection_toolset(toolset);
+                            let server = state
+                                .mcp_server(handle)
+                                .with_connection_toolset(toolset)
+                                .with_eval_fixture(eval_fixture);
                             server
                                 .serve(reader, writer)
                                 .await

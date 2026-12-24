@@ -21,6 +21,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       BOBBY_CHROME_NO_SANDBOX: "1"
+      BOBBY_MCP_EVAL_FIXTURE: "1"
     steps:
       - uses: actions/checkout@v7
 

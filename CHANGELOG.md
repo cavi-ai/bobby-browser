@@ -4,11 +4,13 @@
 
 ### Changed
 
+- Advertised workflow scope uses `dependentSchemas` and `dependentRequired` so a handle and explicit IDs stay mutually exclusive and the readiness battery can synthesize the read-only tools.
 - Advertised `workflowHandle` is an inline 35-character string, so `tools/list` no longer repeats a one-use `$defs/H` entry on every scoped tool.
 - `context_ask` requires `page:read` and `context:read` on MCP, HTTP, and ACP.
 
 ### Added
 
+- `BOBBY_MCP_EVAL_FIXTURE=1` opens one retained workflow at MCP initialize so a read-only battery can call session and page reads against a live session.
 - `pressKey` command and `press_key` MCP tool press a named key or one character, with modifiers, and report the control that holds focus afterwards.
 - The Rust, TypeScript and Python clients issue and revoke scoped principals.
 - The Rust client reads events after a cursor with `events` and returns a cursor gap as `ClientError::EventGap`.

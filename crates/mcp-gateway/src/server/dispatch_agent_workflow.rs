@@ -561,6 +561,40 @@ impl Server {
         response
     }
 
+    /// Only replace the fixture we opened. Other sessions belong to the caller.
+    pub(super) async fn seed_eval_fixture(&self, fixture: &mut Option<types::SessionId>) {
+        if !self.eval_fixture {
+            return;
+        }
+        if let Some(previous) = fixture {
+            if !connection_sessions::delete_session_quietly(
+                &self.runtime,
+                &self.handle,
+                previous.clone(),
+            )
+            .await
+            {
+                return;
+            }
+            self.sessions.forget(previous);
+            *fixture = None;
+        }
+        let response = self
+            .call_tool(
+                json!("eval-fixture"),
+                json!({"name":"workflow_start","arguments":{}}),
+                None,
+            )
+            .await;
+        let outcome = &response["result"]["structuredContent"];
+        if outcome["status"] == "completed" {
+            *fixture = serde_json::from_value(outcome["sessionId"].clone()).ok();
+        }
+        if fixture.is_none() {
+            tracing::warn!("mcp eval fixture workflow_start failed");
+        }
+    }
+
     async fn dispatch_workflow_start(
         &self,
         id: Value,
