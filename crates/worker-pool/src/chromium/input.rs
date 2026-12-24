@@ -1,5 +1,6 @@
 use super::*;
-use crate::targeting::TypingTarget;
+use crate::keys::{key_stroke, modifier_mask, modifier_stroke, ordered_modifiers, KeyStroke};
+use crate::targeting::{page_focused_control, TypingTarget};
 
 #[async_trait]
 impl crate::InputEngine for ChromiumWorker {
@@ -210,10 +211,7 @@ impl crate::InputEngine for ChromiumWorker {
                     text,
                 },
                 resolved.evidence,
-                Evidence::Configuration {
-                    name: "dialogOpened".into(),
-                    value: format!("{}: {}", dialog.0, dialog.1),
-                },
+                dialog_opened_evidence(&dialog),
             ]);
         }
     }
@@ -387,6 +385,86 @@ impl crate::InputEngine for ChromiumWorker {
         Ok(evidence)
     }
 
+    async fn press_key(
+        &self,
+        page_id: &PageId,
+        command: &types::PressKeyCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        let page = self.page_handle(page_id).await?;
+        if is_extension_page(&page).await {
+            return Err(extension_page_refusal(&page, "press keys in").await);
+        }
+        let held = ordered_modifiers(&command.modifiers);
+        let prepare = async {
+            let resolved = match &command.target {
+                Some(target) => {
+                    let resolved = self
+                        .resolve_target(page_id, &page, "", Some(target))
+                        .await?;
+                    if !resolved.focus(&page).await? {
+                        return Err(driver_error(
+                            ErrorCode::InvalidRequest,
+                            "target cannot take focus",
+                        ));
+                    }
+                    Some(resolved)
+                }
+                None => None,
+            };
+            let front = self.bring_page_to_front(&page).await;
+            let session = resolved
+                .as_ref()
+                .map_or(&page, |target| target.execution_page(&page));
+            for (index, modifier) in held.iter().enumerate() {
+                use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType;
+                let mask = modifier_mask(&held[..=index]);
+                let stroke = modifier_stroke(*modifier);
+                dispatch_stroke(session, DispatchKeyEventType::RawKeyDown, &stroke, mask).await?;
+            }
+            Ok((resolved, front))
+        };
+        // A dialog already open, or raised by focus or a modifier, prevents
+        // the requested key from being dispatched. Leave it for handleDialog.
+        let (resolved, _front) = tokio::select! {
+            biased;
+            _ = self.wait_for_pending_dialog(page_id) => return Err(key_blocked_by_dialog()),
+            ready = prepare => ready?,
+        };
+        if self.pending_dialogs.lock().await.contains_key(page_id) {
+            return Err(key_blocked_by_dialog());
+        }
+        let session = resolved
+            .as_ref()
+            .map_or(&page, |resolved| resolved.execution_page(&page));
+        let press = async {
+            dispatch_key(session, &command.key, &held).await?;
+            // The key is already pressed: a page it navigated away has no
+            // focused control to report, and that is not a failed press.
+            let focused = match self.browser_handle().await {
+                Ok(browser) => page_focused_control(&page, &browser).await,
+                Err(error) => Err(error),
+            };
+            Ok::<_, CommandError>(focused.unwrap_or_else(|error| {
+                tracing::debug!(?error, "focused control unreadable after a key press");
+                None
+            }))
+        };
+        // An open dialog blocks the renderer, so neither the key dispatch nor
+        // the focus read would answer.
+        let (focused, dialog) = tokio::select! {
+            focused = press => (focused?, None),
+            dialog = self.wait_for_pending_dialog(page_id) => (None, Some(dialog)),
+        };
+        let mut evidence = vec![Evidence::KeyPress {
+            key: command.key.clone(),
+            modifiers: command.modifiers.clone(),
+            focused,
+        }];
+        evidence.extend(resolved.map(|resolved| resolved.evidence));
+        evidence.extend(dialog.as_ref().map(dialog_opened_evidence));
+        Ok(evidence)
+    }
+
     async fn upload_files(
         &self,
         page_id: &PageId,
@@ -457,4 +535,70 @@ impl crate::InputEngine for ChromiumWorker {
         }
         crate::control_action_fill::run(self, page_id, command).await
     }
+}
+
+/// The type and message of a dialog that opened during an input dispatch.
+fn dialog_opened_evidence((kind, message): &(String, String)) -> Evidence {
+    Evidence::Configuration {
+        name: "dialogOpened".into(),
+        value: format!("{kind}: {message}"),
+    }
+}
+
+fn key_blocked_by_dialog() -> CommandError {
+    driver_error(
+        ErrorCode::VerificationFailed,
+        "a dialog blocked the key before dispatch; handle the dialog first",
+    )
+}
+
+/// Presses the main key, then releases it and the held modifiers in reverse.
+async fn dispatch_key(
+    page: &Page,
+    key: &types::Key,
+    held: &[types::ClickModifier],
+) -> Result<(), CommandError> {
+    use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType;
+
+    let mask = modifier_mask(held);
+    let stroke = key_stroke(key, held);
+    let press = if stroke.text.is_some() {
+        DispatchKeyEventType::KeyDown
+    } else {
+        DispatchKeyEventType::RawKeyDown
+    };
+    dispatch_stroke(page, press, &stroke, mask).await?;
+    dispatch_stroke(page, DispatchKeyEventType::KeyUp, &stroke, mask).await?;
+    for (index, modifier) in held.iter().enumerate().rev() {
+        let mask = modifier_mask(&held[..index]);
+        let stroke = modifier_stroke(*modifier);
+        dispatch_stroke(page, DispatchKeyEventType::KeyUp, &stroke, mask).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_stroke(
+    page: &Page,
+    event_type: chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType,
+    stroke: &KeyStroke,
+    mask: i64,
+) -> Result<(), CommandError> {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchKeyEventParams, DispatchKeyEventType,
+    };
+    let types_text = matches!(event_type, DispatchKeyEventType::KeyDown);
+    let mut params = DispatchKeyEventParams::builder()
+        .r#type(event_type)
+        .key(&stroke.key)
+        .code(&stroke.code)
+        .windows_virtual_key_code(stroke.key_code)
+        .modifiers(mask);
+    if let Some(text) = stroke.text.as_ref().filter(|_| types_text) {
+        params = params.text(text).unmodified_text(text);
+    }
+    let params = params
+        .build()
+        .map_err(|error| driver_error(ErrorCode::BrowserCommandFailed, error))?;
+    page.execute(params).await.map_err(command_failed)?;
+    Ok(())
 }

@@ -240,6 +240,14 @@ pub trait InputEngine: Send + Sync {
         Err(unsupported_error())
     }
 
+    async fn press_key(
+        &self,
+        _page_id: &PageId,
+        _command: &types::PressKeyCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        Err(unsupported_error())
+    }
+
     /// Verify a typed value inside a private frame without returning its
     /// contents to the runtime. Workers without this capability use Inspect.
     async fn verify_framed_typed_value(

@@ -1773,7 +1773,7 @@ impl ChromiumWorker {
         target: Point,
         modifiers: &[types::ClickModifier],
     ) -> Result<(), (ClickDispatchPhase, CommandError)> {
-        let modifier_bits = chromium_modifier_bits(modifiers);
+        let modifier_bits = crate::keys::modifier_mask(modifiers);
         page.move_mouse(target).await.map_err(|error| {
             (
                 ClickDispatchPhase::BeforePress,
@@ -2365,10 +2365,10 @@ impl ChromiumWorker {
         }
     }
 
-    /// Poll `pending_dialogs` for a dialog recorded on this page. Only used
-    /// to race against an in-flight click (see `click`); never resolves on
-    /// its own if no dialog opens, so callers must bound it with a select
-    /// against something else that can complete.
+    /// Poll `pending_dialogs` for a dialog recorded on this page. Races an
+    /// in-flight click or key press; never resolves on its own if no dialog
+    /// opens, so callers must bound it with a select against something else
+    /// that can complete.
     async fn wait_for_pending_dialog(&self, page_id: &PageId) -> (String, String) {
         loop {
             if let Some(event) = self.pending_dialogs.lock().await.get(page_id) {
@@ -6289,17 +6289,6 @@ fn compact_ax_tree_from(
     let truncated = budget == 0 && (forced_root.is_some() || raw.len() > max_nodes);
     super::annotate_accessibility_targets(&mut roots_built, &target_totals, preceding);
     (roots_built, truncated)
-}
-
-fn chromium_modifier_bits(modifiers: &[types::ClickModifier]) -> i64 {
-    modifiers.iter().fold(0, |bits, modifier| {
-        bits | match modifier {
-            types::ClickModifier::Alt => 1,
-            types::ClickModifier::Ctrl => 2,
-            types::ClickModifier::Meta => 4,
-            types::ClickModifier::Shift => 8,
-        }
-    })
 }
 
 #[cfg(test)]

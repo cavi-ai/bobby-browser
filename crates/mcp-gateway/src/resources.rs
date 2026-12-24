@@ -1216,6 +1216,9 @@ use a primitive such as `click`, `type_text`, or `control_action` with a
 `framePath` on its target. Each hop needs an exact CSS or test-id selector,
 for example `{"css":"iframe#document-preview"}`.
 
+Use `press_key` for Tab, arrows, Escape, Enter and shortcuts; its result names the
+control that holds focus.
+
 For `intent_follow` on managed Chromium, if the intended link has a known
 destination, keep `role`, `accessibleName` and any frame path. Use only
 an HTTP or HTTPS URL without embedded credentials or private tokens.

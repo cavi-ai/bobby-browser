@@ -95,6 +95,8 @@ export type ExecutionPath = "directHttp" | "browser" | "browserFallback";
 export type ExecutionReason = "eligibleStaticDocument" | "eligibleExplicitDownload" | "ineligibleCommand" | "semanticTargetRequired" | "javascriptRequired" | "unsupportedContentType" | "stateConflict" | "policyRequired" | "pageMutated";
 export interface TargetSpec { css?: string | null; testId?: string | null; role?: string | null; accessibleName?: string | null; label?: string | null; text?: TextMatch | null; attributes?: Record<string, string>; framePath?: TargetSpec[]; shadowPath?: TargetSpec[]; ordinal?: number | null; allowBestMatch?: boolean; snapshotRef?: string | null; }
 export type TextMatch = { kind: "exact" | "contains" | "regex"; value: string };
+/** The control holding focus, named the way target resolution names it. */
+export interface FocusedControl { tag: string; role?: string; name?: string; }
 export interface TargetFingerprint { pageId: Id; frame: string | null; role: string | null; name: string | null; stableAttributes: Record<string, string>; }
 export interface CandidateEvidence { role: string | null; name: string | null; ordinal?: number; score: number; reasons: string[]; }
 export interface PageEvidence { pageId: Id; url: string; title: string; }
@@ -171,6 +173,7 @@ export type Evidence =
   | { kind: "formValidation"; issues: FormValidationIssue[] }
   | { kind: "codeEntry"; fields: FormControlTarget[]; codeLength?: number; destinationHint?: string }
   | { kind: "controlAction"; action: ControlActionEvidence }
+  | { kind: "keyPress"; key: string; modifiers?: ClickModifier[]; focused?: FocusedControl; pageDerived?: true }
   | { kind: "structuredExtraction"; pageId: Id; value: JsonValue; truncated: boolean; pageDerived?: true }
   | { kind: "challengeDetection"; confidence: number; detection: ChallengeDetection | null; priorKind?: string }
   | { kind: "outcomeReading"; outcome: PageOutcome; message?: string; confidence: number; pageDerived?: true }
@@ -200,6 +203,8 @@ export interface InspectCommand { selector?: string | null; target?: TargetSpec 
 export type ClickModifier = "shift" | "ctrl" | "alt" | "meta";
 export interface ClickCommand { selector: string; target?: TargetSpec | null; boundary: boolean; expectedUrl?: string | null; modifiers?: ClickModifier[]; }
 export interface TypeTextCommand { selector: string; target?: TargetSpec | null; value: string; clearFirst: boolean; expectedUrl?: string | null; }
+/** Presses one key on `target`, or on the control that holds focus when it is absent. */
+export interface PressKeyCommand { key: string; modifiers?: ClickModifier[]; target?: TargetSpec; }
 export interface UploadFilesCommand { selector: string; target?: TargetSpec | null; paths: string[]; }
 export interface UploadAndConfirmCommand { upload: UploadFilesCommand; expectedState: WaitForCommand; }
 export interface OpenPageCommand { url?: string | null; }
@@ -318,7 +323,8 @@ export type PrimitiveCommand =
   | { kind: "setFocusEmulation"; input: SetFocusEmulationCommand }
   | { kind: "setEmulatedMedia"; input: SetEmulatedMediaCommand }
   | { kind: "evaluateJavaScript"; input: EvaluateJavaScriptCommand }
-  | { kind: "controlAction"; input: ControlActionCommand };
+  | { kind: "controlAction"; input: ControlActionCommand }
+  | { kind: "pressKey"; input: PressKeyCommand };
 
 export interface IntentHints {
   role?: string | null;

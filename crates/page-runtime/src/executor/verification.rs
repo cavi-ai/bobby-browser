@@ -49,6 +49,7 @@ fn verifier_for(command: &PrimitiveCommand) -> &dyn CommandVerifier {
         | PrimitiveCommand::ListPages(_)
         | PrimitiveCommand::DownloadUrl(_)
         | PrimitiveCommand::CaptureScreenshot(_)
+        | PrimitiveCommand::PressKey(_)
         | PrimitiveCommand::SetFocusEmulation(_)
         | PrimitiveCommand::SetEmulatedMedia(_)
         | PrimitiveCommand::EvaluateJavaScript(_) => &state::State,

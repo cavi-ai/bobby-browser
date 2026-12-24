@@ -51,6 +51,7 @@ Retention moved past your cursor. Re-read durable state and resume from the earl
 - Prefer `role` plus exact `nearText` when you know the label, and keep `purpose` as the task description.
 - A fill without postcondition evidence fails. Do not treat a click as success. Locate again and retry with a new attempt ID or idempotency key.
 - `setChecked` is for checkboxes and radios. A radio cannot be unchecked.
+- If typed text does not move focus or trigger a shortcut, use `press_key`. `type_text` types characters; a line break in it presses Enter.
 - File fields need `file:upload`.
 - `intent_complete_form` stops at the first failed field. Fix that field and resend the form. Duplicate or empty field names are rejected.
 - If evidence shows `formControlValid: "false"`, read `formControlValidationMessage` and correct the value.

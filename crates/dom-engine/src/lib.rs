@@ -22,6 +22,26 @@ pub fn candidate_gather_function() -> &'static str {
     })
 }
 
+/// Returns focused control JSON, null, or the active frame's native reference
+/// so the adapter can continue in the child document, even across origins.
+pub fn focused_control_function() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        format!(
+            r#"function focusedControl(doc, frameRef) {{
+                let el = doc.activeElement;
+                while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+                if (!el || el === doc.body || el === doc.documentElement) return null;
+                if (el.localName === 'iframe' || el.localName === 'frame') return frameRef(el);
+                const gather = ({});
+                const control = gather(el.getRootNode(), {{element: el, redact: true}}).candidates[0];
+                return JSON.stringify({{tag: control.tag, role: control.role || null, name: control.name || null}});
+            }}"#,
+            candidate_gather_function()
+        )
+    })
+}
+
 /// Associated label text without the labelled control's own value or options.
 pub fn control_label_function() -> &'static str {
     include_str!("control_label.js")

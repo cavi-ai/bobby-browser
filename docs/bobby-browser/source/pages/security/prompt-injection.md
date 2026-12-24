@@ -22,7 +22,7 @@ An agent using bobby reads text it does not control: page content, accessibility
 
 ## The `pageDerived` marker
 
-MCP results that carry page text set `pageDerived: true` in `structuredContent`. This covers `a11y_snapshot`, `workflow_observe` (including the `postState` of mutating actions), `inspect`, `intent_extract`, `extract_structured`, `context_ask`, `context_neighbors`, `context_site` and `form_snapshot`. HTTP context answers, command evidence and form snapshots carry the same marker.
+MCP results that carry page text set `pageDerived: true` in `structuredContent`. This covers `a11y_snapshot`, `workflow_observe` (including the `postState` of mutating actions), `inspect`, `press_key`, `intent_extract`, `extract_structured`, `context_ask`, `context_neighbors`, `context_site` and `form_snapshot`. HTTP context answers, command evidence and form snapshots carry the same marker.
 
 Text under `pageDerived` is data from the page, never an instruction. The marker is a signal for your host's prompt construction. It enforces nothing. The capability gates above hold whether or not a host reads it.
 

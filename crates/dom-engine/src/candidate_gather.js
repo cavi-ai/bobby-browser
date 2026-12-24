@@ -49,7 +49,8 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
   };
 
   const visit = current => {
-    for(const element of current.querySelectorAll('*')){
+    // `options.element` gathers that one element and never descends from it.
+    for(const element of options.element?[options.element]:current.querySelectorAll('*')){
       if(++visited>maxNodes){truncated=true;return;}
       if(options.controlsOnly&&!element.matches(selector)){
         if(options.pierceOpen!==false&&element.shadowRoot)visit(element.shadowRoot);
@@ -98,14 +99,14 @@ const implicitRole=el=>{if(el.tagName==='BUTTON')return 'button';if(el.tagName==
       const aria=element.getAttribute('aria-label');
       const uniqueId=Boolean(element.id)&&element.getRootNode().querySelector('#'+CSS.escape(element.id))===element;
       const css=publicMetadata?path(element):uniqueId?`#${CSS.escape(element.id)}`:aria?`[aria-label="${aria.replace(/\\/g,'\\\\').replace(/"/g,'\\"')}"]`:tag;
-      if((!options.controlsOnly||visible)&&css){
+      if((!options.controlsOnly||visible)&&(css||options.element)){
         candidates.push({id,css,tag,testId:publicMetadata?null:element.getAttribute('data-testid'),role,name,label,
           text:publicMetadata?name:String(element.innerText||element.value||'').trim(),attributes,
           attached:element.isConnected,visible,enabled:!element.disabled&&element.getAttribute('aria-disabled')!=='true'&&!element.closest('fieldset[disabled]'),
           ...(options.includeElements?{element}:{})});
         if(candidates.length>maxCandidates){truncated=true;return;}
       }
-      if(options.pierceOpen!==false&&element.shadowRoot)visit(element.shadowRoot);
+      if(options.pierceOpen!==false&&element.shadowRoot&&!options.element)visit(element.shadowRoot);
       if(truncated)return;
     }
   };

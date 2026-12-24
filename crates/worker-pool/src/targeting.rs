@@ -35,7 +35,10 @@ use dom_engine::{
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use types::{CommandError, ErrorCode, ErrorLayer, Evidence, PageId, TargetFingerprint, TargetSpec};
+use types::{
+    CommandError, ErrorCode, ErrorLayer, Evidence, FocusedControl, PageId, TargetFingerprint,
+    TargetSpec,
+};
 
 static TARGET_SCOPE: AtomicU64 = AtomicU64::new(1);
 pub(crate) const MAX_TARGET_PATH_DEPTH: usize = 8;
@@ -500,6 +503,16 @@ impl ResolvedTarget {
             .await
             .map_err(cdp_error)?;
         Ok(())
+    }
+
+    /// Focuses the element. False when it is not the active element of its root
+    /// afterwards.
+    pub(crate) async fn focus(&self, page: &Page) -> Result<bool, CommandError> {
+        self.eval(
+            page,
+            "el.focus(); return el.getRootNode().activeElement === el",
+        )
+        .await
     }
 
     /// Presses Escape on another focused, expanded control outside a dialog.
@@ -1163,6 +1176,54 @@ pub async fn resolve_target(
     browser: Option<&BrowserHandle>,
 ) -> Result<ResolvedTarget, CommandError> {
     resolve_target_with_visibility(page_id, page, selector, target, true, browser).await
+}
+
+/// Follow focus from the top after dispatch. Tab can leave the target frame.
+pub(crate) async fn page_focused_control(
+    page: &Page,
+    browser: &BrowserHandle,
+) -> Result<Option<FocusedControl>, CommandError> {
+    let script = dom_engine::focused_control_function();
+    let mut session = page.clone();
+    let mut context_id = None;
+    for _ in 0..=MAX_TARGET_PATH_DEPTH {
+        let mut params = EvaluateParams::new(format!("({script})(document, frame => frame)"));
+        params.context_id = context_id;
+        params.return_by_value = Some(false);
+        let result = session.evaluate(params).await.map_err(cdp_error)?;
+        let Some(id) = result.object().object_id.clone() else {
+            return result
+                .value()
+                .and_then(serde_json::Value::as_str)
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error));
+        };
+        let owner = session
+            .execute(
+                DescribeNodeParams::builder()
+                    .object_id(id.clone())
+                    .depth(0)
+                    .build(),
+            )
+            .await;
+        let _ = session.execute(ReleaseObjectParams::new(id)).await;
+        let Some(frame) = owner.map_err(cdp_error)?.result.node.frame_id else {
+            return Ok(None);
+        };
+        let Some((frame, child)) = frame_session(&session, Some(browser), frame).await? else {
+            return Ok(None);
+        };
+        session = child;
+        context_id = session
+            .frame_execution_context(frame)
+            .await
+            .map_err(cdp_error)?;
+        if context_id.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// The select-all shortcut, Cmd+A on macOS and Ctrl+A elsewhere. The editing

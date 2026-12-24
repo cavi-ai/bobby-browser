@@ -303,6 +303,7 @@ fn primitive_action_target(command: &PrimitiveCommand) -> Option<TargetSpec> {
         PrimitiveCommand::ControlAction(command) => {
             return Some(dom_engine::control_target_spec(&command.target))
         }
+        PrimitiveCommand::PressKey(command) => return command.target.clone(),
         _ => return None,
     };
     target.clone().or_else(|| {
@@ -1919,6 +1920,11 @@ async fn dispatch_primitive(
         PrimitiveCommand::ControlAction(command) => {
             worker_pool::input_or_default(lease.worker().input())
                 .control_action(page_id.expect("validated page id"), command)
+                .await?
+        }
+        PrimitiveCommand::PressKey(command) => {
+            worker_pool::input_or_default(lease.worker().input())
+                .press_key(page_id.expect("validated page id"), command)
                 .await?
         }
         PrimitiveCommand::UploadFiles(command) => {

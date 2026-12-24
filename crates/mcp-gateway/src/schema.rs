@@ -613,6 +613,28 @@ pub(crate) fn toolset_select_schema() -> (Value, Vec<&'static str>) {
     )
 }
 
+pub(crate) fn press_key_schema() -> (Value, Vec<&'static str>) {
+    (
+        json!({
+            "workflowId": id(),
+            "sessionId": id(),
+            "pageId": id(),
+            "key": string(1, 16),
+            "modifiers": {
+                "type": "array",
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {
+                    "type": "string",
+                    "enum": ["shift", "ctrl", "alt", "meta"]
+                }
+            },
+            "target": nullable(json!({"$ref":"#/$defs/TargetSpec"}))
+        }),
+        vec!["sessionId", "pageId", "key"],
+    )
+}
+
 pub(crate) fn type_text_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
@@ -848,6 +870,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("intent_extract" | "extract_structured", "purpose") => "What to extract, in plain words.",
         ("extract_structured", "schema") => "JSON Schema the extracted value must match.",
         ("type_text", "value") => "Text.",
+        ("press_key", "key") => "Named key or one character.",
         ("control_action", "action") => "Native control action, including its kind and value fields.",
         ("intent_follow", "purpose") => "Control label; hints.accessibleName is exact.",
         ("intent_follow", "targetWaitMs") => "Non-boundary target wait. Zero scans once. Omit for late controls.",
@@ -2357,6 +2380,20 @@ fn primitive_commands() -> Vec<Value> {
             ),
         ),
         tagged_input(
+            "pressKey",
+            object(
+                json!({
+                    "key":string(1, 16),
+                    "modifiers":{
+                        "type":"array", "maxItems":4, "uniqueItems":true,
+                        "items":{"type":"string","enum":["shift","ctrl","alt","meta"]}
+                    },
+                    "target":nullable(json!({"$ref":"#/$defs/TargetSpec"}))
+                }),
+                &["key"],
+            ),
+        ),
+        tagged_input(
             "captureScreenshot",
             object(
                 json!({"mode":{"$ref":"#/$defs/ScreenshotMode"},"maxEdge":{"type":"integer","minimum":1}}),
@@ -2649,6 +2686,26 @@ fn evidence_variants() -> Vec<Value> {
             &["fields"],
         ),
         tagged_fields("controlAction", json!({"action":any_value()}), &["action"]),
+        tagged_fields(
+            "keyPress",
+            json!({
+                "key":string(1, 16),
+                "pageDerived":{"type":"boolean","const":true},
+                "modifiers":{
+                    "type":"array", "maxItems":4,
+                    "items":{"type":"string","enum":["shift","ctrl","alt","meta"]}
+                },
+                "focused":object(
+                    json!({
+                        "tag":string(1, MAX_STRING_BYTES),
+                        "role":string(1, MAX_STRING_BYTES),
+                        "name":string(1, MAX_STRING_BYTES)
+                    }),
+                    &["tag"]
+                )
+            }),
+            &["key"],
+        ),
         tagged_fields(
             "emulation",
             json!({

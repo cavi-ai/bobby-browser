@@ -612,6 +612,13 @@ pub enum Evidence {
     ControlAction {
         action: ControlActionEvidence,
     },
+    KeyPress {
+        key: crate::Key,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<crate::ClickModifier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused: Option<FocusedControl>,
+    },
     StructuredExtraction {
         page_id: PageId,
         value: serde_json::Value,
@@ -724,6 +731,7 @@ impl Evidence {
                 | Self::AccessibilitySnapshot { .. }
                 | Self::FormSnapshot { .. }
                 | Self::CodeEntry { .. }
+                | Self::KeyPress { .. }
                 | Self::StructuredExtraction { .. }
                 | Self::OutcomeReading { .. }
         )
@@ -804,6 +812,7 @@ pub fn annotate_page_derived_evidence(outcome: &mut serde_json::Value) {
                 "inspection"
                     | "accessibilitySnapshot"
                     | "formSnapshot"
+                    | "keyPress"
                     | "structuredExtraction"
                     | "outcomeReading"
             )
@@ -932,6 +941,18 @@ pub struct CandidateEvidence {
     pub ordinal: Option<usize>,
     pub score: i32,
     pub reasons: Vec<String>,
+}
+
+/// The control holding focus, named the way target resolution names it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedControl {
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

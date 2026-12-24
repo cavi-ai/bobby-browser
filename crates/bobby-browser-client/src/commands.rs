@@ -414,6 +414,7 @@ pub enum PrimitiveCommand {
     WaitFor(WaitForCommand),
     CaptureScreenshot(CaptureScreenshotCommand),
     ControlAction(ControlActionCommand),
+    PressKey(PressKeyCommand),
     SetFocusEmulation(SetFocusEmulationCommand),
     SetEmulatedMedia(SetEmulatedMediaCommand),
     EvaluateJavaScript(EvaluateJavaScriptCommand),
@@ -495,6 +496,7 @@ impl PrimitiveCommand {
             | Self::ClosePage(_)
             | Self::EvaluateJavaScript(_) => CommandClass::Reconciliable,
             Self::ControlAction(_) => CommandClass::Reconciliable,
+            Self::PressKey(_) => CommandClass::Reconciliable,
             Self::ClickAndWaitForPopup(_)
             | Self::ClickAndWaitForDownload(_)
             | Self::UploadAndConfirm(_) => CommandClass::Boundary,
@@ -702,6 +704,97 @@ pub struct TypeTextCommand {
     /// (same role as [`ClickCommand::expected_url`]).
     #[serde(default)]
     pub expected_url: Option<String>,
+}
+
+/// One key: a name from [`Key::NAMED`], or exactly one character that is neither
+/// a control character nor private-use (U+E000 to U+F8FF).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "String"))]
+#[serde(try_from = "String", into = "String")]
+pub struct Key(String);
+
+impl Key {
+    pub const NAMED: [&'static str; 27] = [
+        "Enter",
+        "Tab",
+        "Escape",
+        "Backspace",
+        "Delete",
+        "Space",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Insert",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+    ];
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let mut characters = value.chars();
+        let one_character = matches!(
+            (characters.next(), characters.next()),
+            (Some(character), None)
+                if !character.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&character)
+        );
+        if one_character || Self::NAMED.contains(&value) {
+            return Ok(Self(value.to_owned()));
+        }
+        Err(format!(
+            "key must be one printable character or one of {}",
+            Self::NAMED.join(", ")
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_named(&self) -> bool {
+        Self::NAMED.contains(&self.as_str())
+    }
+}
+
+impl TryFrom<String> for Key {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Key> for String {
+    fn from(key: Key) -> Self {
+        key.0
+    }
+}
+
+/// Presses one key, alone or with held modifiers, on the target.
+/// With no target the key goes to the control that holds focus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PressKeyCommand {
+    pub key: Key,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<ClickModifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1254,4 +1347,33 @@ pub struct NavigationRequest {
 pub struct ExtractRequest {
     pub page_id: PageId,
     pub fields: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Key, PrimitiveCommand};
+
+    #[test]
+    fn press_key_accepts_named_keys_and_single_characters_only() {
+        for key in ["Tab", "F12", "a", "é", " "] {
+            assert_eq!(Key::parse(key).unwrap().as_str(), key);
+        }
+        for key in ["", "Tabb", "ab", "\n", "\u{7}", "\u{e004}"] {
+            assert!(Key::parse(key).is_err(), "{key:?} is not one key");
+        }
+
+        let command = |key: &str| {
+            serde_json::from_value::<PrimitiveCommand>(serde_json::json!({
+                "kind": "pressKey",
+                "input": {"key": key}
+            }))
+        };
+        let PrimitiveCommand::PressKey(input) = command("Tab").unwrap() else {
+            panic!("pressKey must parse as a key press");
+        };
+        assert_eq!(input.key.as_str(), "Tab");
+        assert!(input.modifiers.is_empty());
+        assert!(input.target.is_none());
+        assert!(command("Tabb").is_err());
+    }
 }

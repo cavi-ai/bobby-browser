@@ -242,7 +242,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_dismiss_obstruction_schema, args: IntentDismissObstructionArgs,
         phases: EXPLORE | INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DismissObstruction", "Reconciliable"), hints: (false, false, false, false) }
-    intent_enter_code { order: 54, title: "Enter one-time code", description: "Enter a one-time code on a code step (one field or split boxes) and submit it (Boundary). Requires browser:mutate and intent:execute. Use after a submit returns verificationCodeRequired, with a code from your own mail or SMS tool. Never echoed. On failure with verificationFailed the code was wrong or expired; get a fresh one.",
+    intent_enter_code { order: 55, title: "Enter one-time code", description: "Enter a one-time code on a code step (one field or split boxes) and submit it (Boundary). Requires browser:mutate and intent:execute. Use after a submit returns verificationCodeRequired, with a code from your own mail or SMS tool. Never echoed. On failure with verificationFailed the code was wrong or expired; get a fresh one.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -321,6 +321,9 @@ tools! {
     pdf { order: 39, title: "Print to PDF", description: "Print a page to a PDF artifact with optional layout and scale. Requires browser:mutate. Produces a PDF artifact with its size and checksum. On failure with invalidRequest, scale is out of range -- pass a value between 0.1 and 2.0.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: pdf_schema, args: PdfArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
+    press_key { order: 49, title: "Press key", description: "Press Tab, Enter, Escape, Backspace, Delete, Space, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Insert, F1-F12 or one character, with modifiers, on a target or the focused control. Returns the focused control. On failure refresh a11y_snapshot. Requires browser:mutate.",
+        capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: press_key_schema, args: PressKeyArgs,
+        phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, false) }
     recovery_status { order: 40, title: "Recovery status", description: "Read a workflow's checkpoint and recovery receipts without attempting recovery, by workflowId or workflowHandle, or pass sessionId to list that session's recoverable workflows newest-first. Pass exactly one. Requires recovery:read.",
         capabilities: &[types::Capability::RecoveryRead], operation: Some(types::InterfaceOperation::ReadCheckpoint), schema: recovery_status_schema, args: RecoveryStatusArgs,
         phases: VERIFY, scope: Workflow, group: Workflow, hints: (true, false, false, false) }
@@ -348,28 +351,28 @@ tools! {
     type_text { order: 48, title: "Type text", description: "Type by selector/target; clearFirst replaces text. On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: type_text_schema, args: TypeTextArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
-    upload_files { order: 49, title: "Upload files", description: "Set a file input by selector/target/form_snapshot controlId. On failure: needsReconciliation requires recovery_status; policyDenied requires a configured upload root. Requires browser:mutate and file:upload.",
+    upload_files { order: 50, title: "Upload files", description: "Set a file input by selector/target/form_snapshot controlId. On failure: needsReconciliation requires recovery_status; policyDenied requires a configured upload root. Requires browser:mutate and file:upload.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::FileUpload,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: upload_files_schema, args: UploadFilesArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
-    wait_for { order: 50, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
+    wait_for { order: 51, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 52, title: "Observe retained workflow", description: "Reuse relevant postState first. A goal checks memory then falls back live. includeForms adds form_snapshot. Requires page:read.",
+    workflow_observe { order: 53, title: "Observe retained workflow", description: "Reuse relevant postState first. A goal checks memory then falls back live. includeForms adds form_snapshot. Requires page:read.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
-    workflow_recover { order: 53, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
+    workflow_recover { order: 54, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
         capabilities: &[types::Capability::RecoveryWrite], operation: Some(types::InterfaceOperation::RecoverWorkflow), schema: workflow_recover_schema, args: WorkflowRecoverArgs,
         phases: VERIFY, group: Workflow, hints: (false, false, false, false) }
-    workflow_run { order: 55, title: "Run a named workflow", description: "Run fillForm, extractPage, collectLinks or a file from bobby://workflows. Requires browser:mutate and intent:execute. On failure check stoppedAt and error.repair. For needsReconciliation stop and check recovery_status. Files only, reuse runId and from on this connection with an unchanged prefix. Never replay a stopped loop.",
+    workflow_run { order: 56, title: "Run a named workflow", description: "Run fillForm, extractPage, collectLinks or a file from bobby://workflows. Requires browser:mutate and intent:execute. On failure check stoppedAt and error.repair. For needsReconciliation stop and check recovery_status. Files only, reuse runId and from on this connection with an unchanged prefix. Never replay a stopped loop.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_run_schema, args: WorkflowRunArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (false, true, false, true) }
-    workflow_start { order: 51, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
+    workflow_start { order: 52, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }
 }

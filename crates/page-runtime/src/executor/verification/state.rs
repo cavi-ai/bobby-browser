@@ -156,6 +156,16 @@ impl CommandVerifier for State {
                     ))
                 }
             }
+            PrimitiveCommand::PressKey(command) => {
+                if evidence.iter().any(|item| {
+                    matches!(item, Evidence::KeyPress { key, modifiers, .. }
+                        if key == &command.key && modifiers == &command.modifiers)
+                }) {
+                    Ok(evidence)
+                } else {
+                    Err(verification_error("key press returned no matching evidence"))
+                }
+            }
             PrimitiveCommand::SetFocusEmulation(command) => {
                 if evidence.iter().any(|item| matches!(item, Evidence::Configuration { name, value } if name == "focusEmulation" && value == &command.enabled.to_string())) {
                     Ok(evidence)
