@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `runtime_info` describes the runtime state it returns. `session_capabilities` advertises `sessionId` as a UUID.
 - Event retention is shared fairly between principals: a full store drops the oldest event of the principal holding the most, and a reader gets `historyLost` only when its own events were dropped.
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.
 - Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
