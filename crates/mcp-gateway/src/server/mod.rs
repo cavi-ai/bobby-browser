@@ -538,6 +538,8 @@ impl Server {
                 return id.map(|id| error(id, INVALID_REQUEST, "Invalid Request", None));
             }
             *lifecycle = Lifecycle::Ready;
+            drop(lifecycle);
+            self.seed_eval_fixture().await;
             return None;
         }
         if *lifecycle != Lifecycle::Ready {

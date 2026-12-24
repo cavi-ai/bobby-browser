@@ -146,8 +146,8 @@ fn assert_advertised_scope(tool: &Value, business: Value, requires_workflow: boo
         )
     });
     assert!(
-        !validator.is_valid(&business),
-        "{} accepts missing scope",
+        validator.is_valid(&business),
+        "{} rejects a scope-less call that a single live handle can default",
         tool["name"]
     );
     for key in ["sessionId", "pageId", "workflowId"] {

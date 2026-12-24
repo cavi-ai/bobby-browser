@@ -1204,9 +1204,13 @@ pub(crate) fn apply_runtime_tool_limits(
 /// Adds the handle alternative only to the advertised schema. The dispatcher
 /// continues to validate normalized explicit ids against `tool_schema`.
 ///
-/// Conditional scope checks keep business properties at the root. A root
-/// oneOf hides those properties in schema renderers that select a union
-/// before rendering sibling object fields.
+/// Scope checks keep business properties at the root. A root oneOf hides
+/// those properties in schema renderers that select a union before rendering
+/// sibling object fields. `dependentSchemas` keeps the same XOR without
+/// `if`/`then`/`else`, which the readiness battery cannot synthesize.
+/// A call that names no scope stays valid here so a single live handle can
+/// default it; dispatch still rejects a scope-less call when that default
+/// does not apply.
 fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
     let Some(scope) = workflow_scope_for_tool(name) else {
         return;
@@ -1224,18 +1228,25 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
         .expect("tool schemas have required arrays");
     required.retain(|field| field != "sessionId" && field != "pageId");
 
-    let explicit_required = match scope {
-        WorkflowScope::SessionPage => Some(json!(["sessionId", "pageId"])),
-        WorkflowScope::SessionPageWorkflow => Some(json!(["sessionId", "pageId", "workflowId"])),
-        // The tool's own dispatch requires exactly one of its explicit ids.
-        WorkflowScope::Workflow => None,
-    };
-    schema["if"] = json!({"required":["workflowHandle"]});
-    schema["then"] = json!({"properties":{
+    schema["dependentSchemas"] = json!({"workflowHandle":{"properties":{
         "sessionId":false,"pageId":false,"workflowId":false
-    }});
-    if let Some(explicit_required) = explicit_required {
-        schema["else"] = json!({"required":explicit_required});
+    }}});
+    match scope {
+        WorkflowScope::SessionPage => {
+            schema["dependentRequired"] = json!({
+                "sessionId":["pageId"],
+                "pageId":["sessionId"]
+            });
+        }
+        WorkflowScope::SessionPageWorkflow => {
+            schema["dependentRequired"] = json!({
+                "sessionId":["pageId","workflowId"],
+                "pageId":["sessionId","workflowId"],
+                "workflowId":["sessionId","pageId"]
+            });
+        }
+        // The tool's own dispatch requires exactly one of its explicit ids.
+        WorkflowScope::Workflow => {}
     }
 }
 
@@ -1405,8 +1416,8 @@ pub(crate) fn tool_example_arguments(name: &str) -> Option<Value> {
 }
 
 /// The first value `schema` admits, preferring declared values and the first
-/// union variant. Object examples carry only required properties, plus any a
-/// leading `if` requires, so a workflow-scoped tool takes `workflowHandle`.
+/// union variant. Object examples carry only required properties. When a
+/// handle property is present, a workflow-scoped tool takes `workflowHandle`.
 fn example_value(root: &Value, schema: &Value, name: &str, depth: usize) -> Option<Value> {
     if depth > 16 {
         return None;
@@ -3506,9 +3517,8 @@ mod tests {
     fn advertised_challenge_intents_accept_a_workflow_handle() {
         for name in ["intent_detect_challenge", "intent_solve_challenge"] {
             let schema = advertised_tool_schema(name);
-            assert_eq!(schema["if"]["required"], json!(["workflowHandle"]));
             assert_eq!(
-                schema["then"]["properties"]["sessionId"],
+                schema["dependentSchemas"]["workflowHandle"]["properties"]["sessionId"],
                 Value::Bool(false)
             );
         }
@@ -4227,9 +4237,10 @@ mod tests {
             .iter()
             .filter(|name| {
                 let schema = advertised_tool_schema(name);
-                schema["if"]["required"] == json!(["workflowHandle"])
-                    && schema["then"]["properties"]["sessionId"] == Value::Bool(false)
-                    && schema["then"]["properties"]["pageId"] == Value::Bool(false)
+                schema["dependentSchemas"]["workflowHandle"]["properties"]["sessionId"]
+                    == Value::Bool(false)
+                    && schema["dependentSchemas"]["workflowHandle"]["properties"]["pageId"]
+                        == Value::Bool(false)
             })
             .copied()
             .collect::<BTreeSet<_>>();
@@ -4260,12 +4271,12 @@ mod tests {
                     .contains(&json!(business_property)),
                 "{name} keeps {business_property} required at the parent"
             );
-            for branch in [&schema["then"], &schema["else"]] {
-                assert!(
-                    branch["properties"].get(business_property).is_none(),
-                    "{name} branch restates {business_property}, duplicating the parent schema"
-                );
-            }
+            assert!(
+                schema["dependentSchemas"]["workflowHandle"]["properties"]
+                    .get(business_property)
+                    .is_none(),
+                "{name} branch restates {business_property}, duplicating the parent schema"
+            );
         }
     }
 
@@ -4789,6 +4800,39 @@ fn validate_at(
         };
         if let Some(branch) = branch {
             validate_at(root, branch, value, depth, pointer)?;
+        }
+    }
+    if let (Some(dependents), Some(values)) = (
+        schema.get("dependentSchemas").and_then(Value::as_object),
+        value.as_object(),
+    ) {
+        for (key, subschema) in dependents {
+            if values.contains_key(key) {
+                validate_at(root, subschema, value, depth, pointer)?;
+            }
+        }
+    }
+    if let (Some(dependents), Some(values)) = (
+        schema.get("dependentRequired").and_then(Value::as_object),
+        value.as_object(),
+    ) {
+        for (key, required) in dependents {
+            if !values.contains_key(key) {
+                continue;
+            }
+            for field in required
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !values.contains_key(field) {
+                    return Err(SchemaViolation::at(
+                        &push_pointer(pointer, field),
+                        "dependentRequired",
+                    ));
+                }
+            }
         }
     }
     if let Some(excluded) = schema.get("not") {

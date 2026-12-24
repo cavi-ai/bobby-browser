@@ -561,6 +561,23 @@ impl Server {
         response
     }
 
+    /// When `BOBBY_MCP_EVAL_FIXTURE=1`, open one retained workflow so a
+    /// read-only battery can inspect a live session. Production stdio leaves
+    /// this unset and starts with no session.
+    pub(super) async fn seed_eval_fixture(&self) {
+        if std::env::var("BOBBY_MCP_EVAL_FIXTURE").ok().as_deref() != Some("1") {
+            return;
+        }
+        let response = self
+            .dispatch_workflow_start(json!("eval-fixture"), json!({}), self.request_context())
+            .await;
+        if response.get("error").is_some()
+            || response["result"]["structuredContent"]["status"] != "completed"
+        {
+            eprintln!("mcp eval fixture workflow_start failed: {response}");
+        }
+    }
+
     async fn dispatch_workflow_start(
         &self,
         id: Value,

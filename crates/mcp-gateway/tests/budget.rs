@@ -956,12 +956,18 @@ const ANNOTATION_KEYWORDS: &[&str] = &["$schema", "description"];
 /// Keys whose value is data rather than a subschema. Their contents are not
 /// walked: an `enum` of objects would otherwise have its members' fields read
 /// as if they were keywords.
-const DATA_VALUED_KEYWORDS: &[&str] = &["const", "enum", "default", "examples"];
+const DATA_VALUED_KEYWORDS: &[&str] = &[
+    "const",
+    "enum",
+    "default",
+    "examples",
+    "dependentRequired",
+];
 
 /// Keys whose value is a map of names to subschemas. The immediate children are
 /// author-chosen names, not keywords (`definitions()` has a `TextMatch` variant with a
 /// property literally named `contains`), so only the subschemas beneath them are walked.
-const NAMED_SUBSCHEMA_MAPS: &[&str] = &["properties", "$defs"];
+const NAMED_SUBSCHEMA_MAPS: &[&str] = &["properties", "$defs", "dependentSchemas"];
 
 /// Every keyword the validator actually reads, scraped out of its own source.
 fn validator_supported_keywords() -> BTreeSet<String> {
