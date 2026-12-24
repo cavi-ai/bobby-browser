@@ -137,7 +137,7 @@ fn generated_options_expose_engine_limits() {
         );
     }
     assert!(table.contains("| `setFocusEmulation` | yes | no |"));
-    assert!(table.contains("| `setEmulatedMedia` | yes | no |"));
+    assert!(table.contains("| `setEmulatedMedia` | yes | yes |"));
     assert!(table.contains("| `waitFor.networkQuiet` | yes | yes |"));
 }
 

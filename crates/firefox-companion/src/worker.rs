@@ -6054,6 +6054,70 @@ impl worker_pool::PageConfigurationEngine for FirefoxCompanionWorker {
             geolocation: command.geolocation,
         }])
     }
+
+    async fn set_focus_emulation(
+        &self,
+        _page_id: &PageId,
+        _command: &types::SetFocusEmulationCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        Err(driver_error(
+            ErrorCode::BrowserCommandFailed,
+            "Firefox does not support focus emulation",
+            false,
+        ))
+    }
+
+    async fn set_emulated_media(
+        &self,
+        page_id: &PageId,
+        command: &types::SetEmulatedMediaCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        if !command.media.is_empty() && command.media != "screen" {
+            return Err(driver_error(
+                ErrorCode::InvalidRequest,
+                "Firefox media emulation supports screen media and prefers-color-scheme",
+                false,
+            ));
+        }
+        let mut features = serde_json::Map::new();
+        for (name, value) in &command.features {
+            if name != "prefers-color-scheme" {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    format!("Firefox cannot override the {name} media feature"),
+                    false,
+                ));
+            }
+            if value != "light" && value != "dark" {
+                return Err(driver_error(
+                    ErrorCode::InvalidRequest,
+                    "prefers-color-scheme must be light or dark",
+                    false,
+                ));
+            }
+            features.insert(name.clone(), json!(value));
+        }
+        let context = self.context(page_id).await?;
+        self.transport
+            .send(
+                "emulation.setMediaFeaturesOverride",
+                json!({
+                    "contexts": [context],
+                    "features": if features.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Object(features)
+                    },
+                }),
+            )
+            .await?;
+        Ok(vec![Evidence::Configuration {
+            name: "emulatedMedia".into(),
+            value: serde_json::to_string(command).map_err(|error| {
+                driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
+            })?,
+        }])
+    }
 }
 
 #[async_trait]

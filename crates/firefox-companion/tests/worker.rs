@@ -822,7 +822,7 @@ async fn worker(bidi: Arc<FakeBidi>, observer: Arc<FakeObserver>) -> FirefoxComp
 }
 
 #[tokio::test]
-async fn firefox_focus_and_media_emulation_fail_without_changing_the_page() {
+async fn firefox_focus_emulation_fails_without_changing_the_page() {
     let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let page = PageId::new();
@@ -835,7 +835,52 @@ async fn firefox_focus_and_media_emulation_fail_without_changing_the_page() {
     )
     .await
     .unwrap_err();
-    let media = worker_pool::PageConfigurationEngine::set_emulated_media(
+    assert_eq!(focus.code, ErrorCode::BrowserCommandFailed);
+    assert!(!focus.retryable);
+    assert_eq!(focus.message, "Firefox does not support focus emulation");
+    assert_eq!(bidi.calls().await.len(), before);
+}
+
+#[tokio::test]
+async fn firefox_media_emulation_overrides_prefers_color_scheme() {
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({})),
+        Ok(json!({})),
+    ]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let command = types::SetEmulatedMediaCommand {
+        media: "screen".into(),
+        features: BTreeMap::from([("prefers-color-scheme".into(), "dark".into())]),
+    };
+    let evidence =
+        worker_pool::PageConfigurationEngine::set_emulated_media(&worker, &page, &command)
+            .await
+            .unwrap();
+    let override_call = bidi
+        .calls()
+        .await
+        .into_iter()
+        .find(|call| call.method == "emulation.setMediaFeaturesOverride")
+        .expect("media emulation must call BiDi");
+    assert_eq!(
+        override_call.params,
+        json!({
+            "contexts": ["context-1"],
+            "features": {"prefers-color-scheme": "dark"},
+        })
+    );
+    match &evidence[0] {
+        Evidence::Configuration { name, value } => {
+            assert_eq!(name, "emulatedMedia");
+            assert_eq!(value, &serde_json::to_string(&command).unwrap());
+        }
+        other => panic!("unexpected evidence: {other:?}"),
+    }
+
+    worker_pool::PageConfigurationEngine::set_emulated_media(
         &worker,
         &page,
         &types::SetEmulatedMediaCommand {
@@ -844,10 +889,48 @@ async fn firefox_focus_and_media_emulation_fail_without_changing_the_page() {
         },
     )
     .await
+    .unwrap();
+    let reset = bidi
+        .calls()
+        .await
+        .into_iter()
+        .rfind(|call| call.method == "emulation.setMediaFeaturesOverride")
+        .unwrap();
+    assert_eq!(
+        reset.params,
+        json!({"contexts": ["context-1"], "features": null})
+    );
+}
+
+#[tokio::test]
+async fn firefox_media_emulation_rejects_print_and_unsupported_features() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let before = bidi.calls().await.len();
+    let print = worker_pool::PageConfigurationEngine::set_emulated_media(
+        &worker,
+        &page,
+        &types::SetEmulatedMediaCommand {
+            media: "print".into(),
+            features: BTreeMap::new(),
+        },
+    )
+    .await
     .unwrap_err();
-    assert_eq!(focus.code, ErrorCode::BrowserCommandFailed);
-    assert_eq!(media.code, ErrorCode::BrowserCommandFailed);
-    assert!(!focus.retryable && !media.retryable);
+    let motion = worker_pool::PageConfigurationEngine::set_emulated_media(
+        &worker,
+        &page,
+        &types::SetEmulatedMediaCommand {
+            media: "screen".into(),
+            features: BTreeMap::from([("prefers-reduced-motion".into(), "reduce".into())]),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(print.code, ErrorCode::InvalidRequest);
+    assert_eq!(motion.code, ErrorCode::InvalidRequest);
     assert_eq!(bidi.calls().await.len(), before);
 }
 

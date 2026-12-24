@@ -82,7 +82,7 @@ These fields are opt-ins. The capability is checked at the listed operation befo
 | `setCookies.httpOnly` | yes | yes |
 | `deleteCookies.httpOnly` | yes | yes |
 | `setFocusEmulation` | yes | no |
-| `setEmulatedMedia` | yes | no |
+| `setEmulatedMedia` | yes | yes |
 | `waitFor.networkQuiet` | yes | yes |
 | `evaluateJavaScript` | yes | yes |
 
