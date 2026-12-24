@@ -956,13 +956,8 @@ const ANNOTATION_KEYWORDS: &[&str] = &["$schema", "description"];
 /// Keys whose value is data rather than a subschema. Their contents are not
 /// walked: an `enum` of objects would otherwise have its members' fields read
 /// as if they were keywords.
-const DATA_VALUED_KEYWORDS: &[&str] = &[
-    "const",
-    "enum",
-    "default",
-    "examples",
-    "dependentRequired",
-];
+const DATA_VALUED_KEYWORDS: &[&str] =
+    &["const", "enum", "default", "examples", "dependentRequired"];
 
 /// Keys whose value is a map of names to subschemas. The immediate children are
 /// author-chosen names, not keywords (`definitions()` has a `TextMatch` variant with a
