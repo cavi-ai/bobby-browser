@@ -769,9 +769,6 @@ fn build_advertised_tool_schema(name: &str) -> Value {
     let mut patched = definitions();
     let patched = patched.as_object_mut().expect("definitions is an object");
     apply_advertised_input_patches(patched);
-    if workflow_scope_for_tool(name).is_some() {
-        patched.insert("H".to_owned(), workflow_handle());
-    }
     if name == "command_execute" {
         if let Some(command_envelope) = patched.get_mut("CommandEnvelope") {
             command_envelope["properties"]["command"] = json!({
@@ -1217,7 +1214,7 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
     let properties = schema["properties"]
         .as_object_mut()
         .expect("tool schemas have object properties");
-    properties.insert("workflowHandle".to_owned(), json!({"$ref":"#/$defs/H"}));
+    properties.insert("workflowHandle".to_owned(), workflow_handle());
     if name != "page_activate" {
         properties["workflowHandle"]["description"] = json!("Omit sessionId/pageId/workflowId.");
     }
@@ -3492,6 +3489,17 @@ mod tests {
         );
         assert!(example.get("sessionId").is_none());
         assert!(example.get("pageId").is_none());
+    }
+
+    #[test]
+    fn advertised_workflow_handle_is_an_inline_bounded_string() {
+        let schema = advertised_tool_schema("click");
+        let handle = &schema["properties"]["workflowHandle"];
+        assert_eq!(handle["type"], "string");
+        assert_eq!(handle["minLength"], 35);
+        assert_eq!(handle["maxLength"], 35);
+        assert!(handle.get("$ref").is_none());
+        assert!(schema.get("$defs").and_then(|defs| defs.get("H")).is_none());
     }
 
     #[test]

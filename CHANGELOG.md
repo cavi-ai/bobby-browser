@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Advertised `workflowHandle` is an inline 35-character string, so `tools/list` no longer repeats a one-use `$defs/H` entry on every scoped tool.
 - `context_ask` requires `page:read` and `context:read` on MCP, HTTP, and ACP.
 
 ### Added
