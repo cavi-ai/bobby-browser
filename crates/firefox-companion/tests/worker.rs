@@ -896,7 +896,10 @@ async fn firefox_media_emulation_overrides_prefers_color_scheme() {
         .into_iter()
         .rfind(|call| call.method == "emulation.setMediaFeaturesOverride")
         .unwrap();
-    assert_eq!(reset.params["features"], Value::Null);
+    assert_eq!(
+        reset.params,
+        json!({"contexts": ["context-1"], "features": null})
+    );
 }
 
 #[tokio::test]
