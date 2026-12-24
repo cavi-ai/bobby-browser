@@ -79,11 +79,11 @@ fn deltas_exclude_earlier_journeys_and_reject_counter_regression() {
 #[test]
 fn meter_counts_full_serialized_json_responses_in_utf8_bytes() {
     let meter = journey_budget::Meter::default();
-    let first = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"café"}],"structuredContent":{"status":"completed"}}});
+    let first = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"café"},{"type":"image","data":"AA=="}],"structuredContent":{"status":"completed"}}});
     let second = serde_json::json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid arguments"}});
-    meter.record(&first);
+    meter.record("session_list", &first);
     let before = meter.snapshot();
-    meter.record(&second);
+    meter.record("session_close", &second);
     assert_eq!(before.calls, 1);
     assert_eq!(
         before.response_bytes,
@@ -96,6 +96,29 @@ fn meter_counts_full_serialized_json_responses_in_utf8_bytes() {
             response_bytes: serde_json::to_vec(&second).unwrap().len() as u64
         }
     );
+    let calls = meter.calls_since(journey_budget::Usage::default());
+    assert_eq!(
+        (
+            calls[0].tool.as_str(),
+            calls[0].text_bytes,
+            calls[0].image_base64_bytes
+        ),
+        ("session_list", 5, 4),
+        "text counts UTF-8 bytes; images count base64 bytes"
+    );
+    assert_eq!(
+        calls[0].structured_bytes,
+        br#"{"status":"completed"}"#.len() as u64
+    );
+    assert_eq!(
+        (
+            calls[1].tool.as_str(),
+            calls[1].text_bytes,
+            calls[1].structured_bytes
+        ),
+        ("session_close", 0, 0)
+    );
+    assert_eq!(meter.calls_since(before).len(), 1);
 }
 
 #[test]

@@ -609,6 +609,8 @@ pub struct ChromiumWorkerFactory {
     /// Extensions whose own windows sessions on the shared browser may drive.
     /// `None` (the default) shows no extension window to any session.
     extension_windows: Option<Arc<crate::extension_windows::ExtensionWindows>>,
+    /// Sessions that launch windowless on a headed runtime.
+    headless_sessions: Arc<std::sync::Mutex<HashSet<SessionId>>>,
 }
 
 impl ChromiumWorkerFactory {
@@ -629,6 +631,7 @@ impl ChromiumWorkerFactory {
             retained_profiles: Arc::default(),
             credentials: Vec::new(),
             extension_windows: None,
+            headless_sessions: Arc::default(),
         }
     }
 
@@ -648,6 +651,7 @@ impl ChromiumWorkerFactory {
             retained_profiles: Arc::default(),
             credentials: Vec::new(),
             extension_windows: None,
+            headless_sessions: Arc::default(),
         }
     }
 
@@ -703,7 +707,11 @@ impl ChromiumWorkerFactory {
         self
     }
 
-    fn chromium_config(&self, profile_dir: &Path) -> Result<ChromiumConfig, CommandError> {
+    fn chromium_config(
+        &self,
+        profile_dir: &Path,
+        headless: bool,
+    ) -> Result<ChromiumConfig, CommandError> {
         let mut builder = ChromiumConfig::builder()
             .user_data_dir(profile_dir)
             .launch_timeout(CHROME_LAUNCH_TIMEOUT)
@@ -713,7 +721,7 @@ impl ChromiumWorkerFactory {
         if let Some(executable) = &self.config.executable {
             builder = builder.chrome_executable(executable);
         }
-        if self.config.headless {
+        if headless {
             // Sessions open their own pages; Chrome's startup tab would only
             // hold renderers nothing uses.
             builder = builder.arg("no-startup-window");
@@ -766,6 +774,21 @@ impl WorkerFactory for ChromiumWorkerFactory {
         self.config.headless
     }
 
+    async fn require_headless(&self, session_id: &SessionId) -> Result<(), CommandError> {
+        if self.durable_profile_dir.is_some() && !self.config.headless {
+            return Err(driver_error(
+                ErrorCode::PolicyDenied,
+                "a headless session needs a disposable Chromium profile; this runtime serves a \
+                 durable profile in a visible browser",
+            ));
+        }
+        self.headless_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone());
+        Ok(())
+    }
+
     fn engine_feature_support(&self) -> Vec<crate::EngineFeatureSupport> {
         vec![crate::EngineFeatureSupport::for_engine(
             companion_protocol::BrowserEngine::Chromium,
@@ -773,6 +796,10 @@ impl WorkerFactory for ChromiumWorkerFactory {
     }
 
     async fn finalize_session(&self, session_id: &SessionId) -> Result<(), CommandError> {
+        self.headless_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         let mut retained = self.retained_profiles.lock().await;
         match retained.get(session_id).copied() {
             Some(true) => {
@@ -798,6 +825,12 @@ impl WorkerFactory for ChromiumWorkerFactory {
         let download_dir = session_download_dir(&self.config.downloads_dir, session_id);
         let shared_browser = self.durable_profile_dir.is_some();
         let disposable_profile = !shared_browser;
+        let headless = self.config.headless
+            || self
+                .headless_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(session_id);
         let created_profile = if disposable_profile {
             tokio::fs::create_dir_all(&self.config.profiles_dir)
                 .await
@@ -822,7 +855,7 @@ impl WorkerFactory for ChromiumWorkerFactory {
             tokio::fs::create_dir_all(&download_dir)
                 .await
                 .map_err(|error| driver_error(ErrorCode::BrowserLaunchFailed, error))?;
-            self.chromium_config(&profile_dir)
+            self.chromium_config(&profile_dir, headless)
         }
         .await;
         let config = match setup {
@@ -959,6 +992,7 @@ impl WorkerFactory for ChromiumWorkerFactory {
             destroyed_targets,
             destroyed_task: Mutex::new(destroyed_task),
             network_trackers: Arc::new(Mutex::new(HashMap::new())),
+            page_health: Arc::default(),
             har_recorders: Arc::new(Mutex::new(HashMap::new())),
             har_tasks: Arc::new(Mutex::new(HashMap::new())),
             pending_dialogs: Arc::new(Mutex::new(HashMap::new())),
@@ -971,11 +1005,12 @@ impl WorkerFactory for ChromiumWorkerFactory {
             humanization_enabled: AtomicBool::new(false),
             extension_windows,
             extension_windows_enabled: AtomicBool::new(false),
+            page_errors_enabled: AtomicBool::new(false),
             typing_simulator: TypingSimulator::new(behavioral_config.typing),
             mouse_simulator: BezierMouseSimulator::new(behavioral_config.mouse),
             session_jitter: behavioral_config.session_jitter,
             session_random: Mutex::new(SessionRandom::new(generate_session_seed())),
-            headless: self.config.headless,
+            headless,
             input_gate: Mutex::new(()),
         }))
     }
@@ -1099,6 +1134,7 @@ struct ChromiumWorker {
     destroyed_targets: Arc<Mutex<HashSet<TargetId>>>,
     destroyed_task: Mutex<Option<JoinHandle<()>>>,
     network_trackers: Arc<Mutex<HashMap<PageId, Arc<crate::network_quiet::NetworkQuietTracker>>>>,
+    page_health: Arc<crate::PageHealthLogs<PageId>>,
     har_recorders: Arc<Mutex<HashMap<PageId, Arc<crate::HarRecorder>>>>,
     har_tasks: Arc<Mutex<HashMap<PageId, JoinHandle<()>>>>,
     /// Dialogs (`alert`/`confirm`/`prompt`) that opened on a page before a
@@ -1126,6 +1162,7 @@ struct ChromiumWorker {
     /// Whether this session opted into driving those windows. The runtime
     /// writes `ExecutionPolicy.extension_windows` onto every lease.
     extension_windows_enabled: AtomicBool,
+    page_errors_enabled: AtomicBool,
     typing_simulator: TypingSimulator,
     mouse_simulator: BezierMouseSimulator,
     session_jitter: Duration,
@@ -1163,6 +1200,7 @@ struct ChromiumOpenGuard {
     destroyed: Arc<Mutex<HashSet<TargetId>>>,
     gates: Arc<Mutex<HashMap<TargetId, Weak<Mutex<()>>>>>,
     trackers: Arc<Mutex<HashMap<PageId, Arc<crate::network_quiet::NetworkQuietTracker>>>>,
+    health: Arc<crate::PageHealthLogs<PageId>>,
     dialogs: Arc<Mutex<HashMap<PageId, JoinHandle<()>>>>,
     recorders: Arc<Mutex<HashMap<PageId, Arc<crate::HarRecorder>>>>,
     har_tasks: Arc<Mutex<HashMap<PageId, JoinHandle<()>>>>,
@@ -1183,6 +1221,7 @@ impl Drop for ChromiumOpenGuard {
         let har_tasks = self.har_tasks.clone();
         let gates = self.gates.clone();
         let trackers = self.trackers.clone();
+        let health = self.health.clone();
         let dialogs = self.dialogs.clone();
         let pending = self.pending.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -1213,6 +1252,7 @@ impl Drop for ChromiumOpenGuard {
                 confirmed_closed.lock().await.extend(ids.iter().cloned());
                 for page_id in ids.iter().chain(std::iter::once(&id)) {
                     trackers.lock().await.remove(page_id);
+                    health.remove(page_id);
                     pending.lock().await.remove(page_id);
                     if let Some(task) = dialogs.lock().await.remove(page_id) { task.abort(); }
                     recorders.lock().await.remove(page_id);
@@ -1296,6 +1336,7 @@ impl ChromiumWorker {
             .map(|(_, page)| page)
             .collect();
         self.network_trackers.lock().await.clear();
+        self.page_health.clear();
         self.shared_locales.lock().await.clear();
         for (_, task) in self.har_tasks.lock().await.drain() {
             task.abort();
@@ -2238,6 +2279,7 @@ impl ChromiumWorker {
             destroyed: self.destroyed_targets.clone(),
             gates: self.target_gates.clone(),
             trackers: self.network_trackers.clone(),
+            health: self.page_health.clone(),
             dialogs: self.dialog_tasks.clone(),
             recorders: self.har_recorders.clone(),
             har_tasks: self.har_tasks.clone(),
@@ -2311,6 +2353,13 @@ impl ChromiumWorker {
             .await
             .insert(page_id.clone(), tracker);
         self.install_dialog_listener(&page_id, &page).await;
+        self.watch_page_health(&page_id, &page).await;
+        if self
+            .page_errors_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            set_runtime_events(&page, true).await?;
+        }
         let target = page.target_id().clone();
         {
             let mut shared = self.shared_locales.lock().await;
@@ -2322,6 +2371,93 @@ impl ChromiumWorker {
         }
         self.pages.lock().await.insert(page_id, page);
         Ok(())
+    }
+
+    /// Feed this page's health record from its console, exception and network events.
+    /// Console and exception events flow only while the session records page
+    /// errors (see `set_runtime_events`); network problems always do.
+    async fn watch_page_health(&self, page_id: &PageId, page: &Page) {
+        use chromiumoxide::cdp::browser_protocol::network::{
+            EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+        };
+        use chromiumoxide::cdp::js_protocol::runtime::{
+            ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown,
+        };
+        use types::PageHealthKind;
+        let (
+            Ok(mut console),
+            Ok(mut exceptions),
+            Ok(mut requests),
+            Ok(mut responses),
+            Ok(mut failures),
+        ) = (
+            page.event_listener::<EventConsoleApiCalled>().await,
+            page.event_listener::<EventExceptionThrown>().await,
+            page.event_listener::<EventRequestWillBeSent>().await,
+            page.event_listener::<EventResponseReceived>().await,
+            page.event_listener::<EventLoadingFailed>().await,
+        )
+        else {
+            return;
+        };
+        let logs = Arc::downgrade(&self.page_health);
+        let key = page_id.clone();
+        let task = tokio::spawn(async move {
+            let mut urls: HashMap<String, String> = HashMap::new();
+            loop {
+                let (kind, message, source) = tokio::select! {
+                    Some(event) = console.next() => {
+                        if !matches!(event.r#type, ConsoleApiCalledType::Error | ConsoleApiCalledType::Assert) {
+                            continue;
+                        }
+                        let message = event.args.iter().map(|arg| match &arg.value {
+                            Some(serde_json::Value::String(text)) => text.clone(),
+                            Some(value) => value.to_string(),
+                            None => arg.description.as_deref().and_then(|text| text.lines().next()).unwrap_or_default().to_owned(),
+                        }).collect::<Vec<_>>().join(" ");
+                        let source = event.stack_trace.as_ref()
+                            .and_then(|trace| trace.call_frames.first())
+                            .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1));
+                        (PageHealthKind::ConsoleError, message, source)
+                    }
+                    Some(event) = exceptions.next() => {
+                        let details = &event.exception_details;
+                        let message = details.exception.as_ref()
+                            .and_then(|exception| exception.description.as_deref())
+                            .and_then(|text| text.lines().next())
+                            .map_or_else(|| details.text.clone(), str::to_owned);
+                        let source = details.url.as_ref().map(|url| format!("{url}:{}", details.line_number + 1));
+                        (PageHealthKind::Exception, message, source)
+                    }
+                    Some(event) = requests.next() => {
+                        if urls.len() >= 1024 {
+                            urls.clear();
+                        }
+                        urls.insert(event.request_id.inner().to_owned(), event.request.url.clone());
+                        continue;
+                    }
+                    Some(event) = responses.next() => {
+                        urls.remove(event.request_id.inner());
+                        if event.response.status < 400 {
+                            continue;
+                        }
+                        let message = format!("HTTP {} {}", event.response.status, event.response.status_text);
+                        (PageHealthKind::HttpError, message, Some(event.response.url.clone()))
+                    }
+                    Some(event) = failures.next() => {
+                        let url = urls.remove(event.request_id.inner());
+                        if event.canceled == Some(true) {
+                            continue;
+                        }
+                        (PageHealthKind::RequestFailed, event.error_text.clone(), url)
+                    }
+                    else => break,
+                };
+                let Some(logs) = logs.upgrade() else { break };
+                logs.record(&key, kind, &message, source.as_deref());
+            }
+        });
+        self.page_health.watch(page_id.clone(), task.abort_handle());
     }
 
     /// Spawn a background task that records this page's JavaScript dialogs
@@ -2466,6 +2602,7 @@ impl ChromiumWorker {
         preserve_har: bool,
     ) -> (Option<Page>, Option<Arc<crate::HarRecorder>>) {
         self.network_trackers.lock().await.remove(page_id);
+        self.page_health.remove(page_id);
         self.pending_dialogs.lock().await.remove(page_id);
         if let Some(task) = self.dialog_tasks.lock().await.remove(page_id) {
             task.abort();
@@ -2971,6 +3108,21 @@ impl crate::SessionSettings for ChromiumWorker {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    async fn set_page_errors_enabled(&self, enabled: bool) -> Result<(), CommandError> {
+        let was = self
+            .page_errors_enabled
+            .swap(enabled, std::sync::atomic::Ordering::Relaxed);
+        if was != enabled {
+            let pages: Vec<Page> = self.pages.lock().await.values().cloned().collect();
+            for page in pages {
+                if let Err(error) = set_runtime_events(&page, enabled).await {
+                    tracing::warn!(error = %error.message, "page error recording did not toggle");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3128,6 +3280,7 @@ impl crate::TabsEngine for ChromiumWorker {
         let destroyed = self.destroyed_targets.clone();
         let shared_locales = self.shared_locales.clone();
         let trackers = self.network_trackers.clone();
+        let health = self.page_health.clone();
         let dialogs = self.dialog_tasks.clone();
         let pending = self.pending_dialogs.clone();
         let recorders = self.har_recorders.clone();
@@ -3191,6 +3344,7 @@ impl crate::TabsEngine for ChromiumWorker {
             pages.lock().await.remove(&id);
             confirmed.lock().await.insert(id.clone());
             trackers.lock().await.remove(&id);
+            health.remove(&id);
             pending.lock().await.remove(&id);
             if let Some(task) = dialogs.lock().await.remove(&id) {
                 task.abort();
@@ -4074,6 +4228,22 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
 
 #[async_trait]
 impl crate::EventsEngine for ChromiumWorker {
+    async fn page_health(
+        &self,
+        page_id: &PageId,
+        command: &types::PageHealthCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        if !self.pages.lock().await.contains_key(page_id) {
+            return Err(page_missing());
+        }
+        let (entries, dropped) = self.page_health.read(page_id, command.clear);
+        Ok(vec![Evidence::PageHealth { entries, dropped }])
+    }
+
+    async fn take_page_health(&self, page_id: &PageId) -> Vec<types::PageHealthEntry> {
+        self.page_health.take_new(page_id)
+    }
+
     async fn network_log(
         &self,
         page_id: &PageId,
@@ -5301,6 +5471,18 @@ async fn read_page_scoped_text(
 /// no frames, so pointer moves and wheel scrolls never complete on it.
 /// A headed session's pages are background tabs of its window; a headless
 /// page keeps a window of its own, so every page goes on rendering.
+/// Turn the page's Runtime domain on or off. On, Chrome reports console calls
+/// and uncaught exceptions, and replays the ones already stored.
+async fn set_runtime_events(page: &Page, enabled: bool) -> Result<(), CommandError> {
+    use chromiumoxide::cdp::js_protocol::runtime::{DisableParams, EnableParams};
+    let sent = if enabled {
+        page.execute(EnableParams::default()).await.map(drop)
+    } else {
+        page.execute(DisableParams::default()).await.map(drop)
+    };
+    sent.map_err(command_failed)
+}
+
 fn blank_page(headless: bool) -> CreateTargetParams {
     let mut params = CreateTargetParams::new("about:blank");
     params.new_window = headless.then_some(true);
@@ -6707,8 +6889,9 @@ mod tests {
             ..config::BrowserConfig::default()
         };
         let dir = std::path::Path::new("/profiles/p");
-        let args =
-            |factory: ChromiumWorkerFactory| factory.chromium_config(dir).unwrap().launch_args();
+        let args = |factory: ChromiumWorkerFactory| {
+            factory.chromium_config(dir, true).unwrap().launch_args()
+        };
         let registry = tempfile::tempdir().unwrap();
         let disposable =
             ChromiumWorkerFactory::with_pid_registry_dir(config.clone(), registry.path().into());
@@ -6727,7 +6910,7 @@ mod tests {
         let dir = std::path::Path::new("/profiles/p");
         // The arguments the shared-profile launcher passes to Chrome.
         let args = |factory: &ChromiumWorkerFactory| {
-            super::shared_chrome_launch_args(&factory.chromium_config(dir).unwrap())
+            super::shared_chrome_launch_args(&factory.chromium_config(dir, true).unwrap())
         };
         let mocked = |args: &[String]| {
             args.contains(&"--use-mock-keychain".to_string())
@@ -6761,7 +6944,7 @@ mod tests {
             };
             let registry = tempfile::tempdir().unwrap();
             ChromiumWorkerFactory::with_pid_registry_dir(config, registry.path().into())
-                .chromium_config(std::path::Path::new("/profiles/p"))
+                .chromium_config(std::path::Path::new("/profiles/p"), headless)
                 .unwrap()
                 .launch_args()
         };
@@ -6779,7 +6962,7 @@ mod tests {
         };
         let registry = tempfile::tempdir().unwrap();
         let args = ChromiumWorkerFactory::with_pid_registry_dir(config, registry.path().into())
-            .chromium_config(std::path::Path::new("/profiles/p"))
+            .chromium_config(std::path::Path::new("/profiles/p"), true)
             .unwrap()
             .launch_args();
         assert!(args.contains(&"--disable-blink-features=AutomationControlled".to_string()));
@@ -7146,6 +7329,7 @@ mod tests {
             destroyed_targets: Arc::new(super::Mutex::new(super::HashSet::new())),
             destroyed_task: super::Mutex::new(None),
             network_trackers: Arc::new(super::Mutex::new(super::HashMap::new())),
+            page_health: Arc::default(),
             har_recorders: Arc::new(super::Mutex::new(super::HashMap::new())),
             har_tasks: Arc::new(super::Mutex::new(super::HashMap::new())),
             pending_dialogs: super::Arc::new(super::Mutex::new(super::HashMap::new())),
@@ -7158,6 +7342,7 @@ mod tests {
             humanization_enabled: super::AtomicBool::new(false),
             extension_windows: None,
             extension_windows_enabled: super::AtomicBool::new(false),
+            page_errors_enabled: super::AtomicBool::new(false),
             typing_simulator: super::TypingSimulator::new(behavioral.typing.clone()),
             mouse_simulator: super::BezierMouseSimulator::new(behavioral.mouse.clone()),
             session_jitter: behavioral.session_jitter,

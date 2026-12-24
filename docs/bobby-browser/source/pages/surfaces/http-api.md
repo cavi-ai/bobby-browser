@@ -44,10 +44,10 @@ documentedVersion: {{PRODUCT_VERSION}}
 **Create a session.** `POST /v1/sessions` takes `{profile, proxy, executionPolicy?, zigzagzig?}`. All `executionPolicy` flags default to off:
 
 ```json
-{"profile": "default", "proxy": null, "executionPolicy": {"javascriptEvaluation": false, "visionAssist": false, "fingerprint": false, "humanize": false, "passwordManager": false, "extensionWindows": false}}
+{"profile": "default", "proxy": null, "executionPolicy": {"javascriptEvaluation": false, "visionAssist": false, "fingerprint": false, "humanize": false, "passwordManager": false, "extensionWindows": false, "headless": false, "pageErrors": false}}
 ```
 
-`fingerprint` applies fingerprint spoofing and `humanize` adds human-like input timing. `passwordManager` lets the `passwordManagerFill` control action accept the browser password manager's suggestion, and the `credential` control action fill a configured credential. `extensionWindows` lets the session read and press the approval windows of the extensions its Chromium profile lists in [`extensionWindows`](../guides/configuration.md). `zigzagzig: true` turns on `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` and recovers stuck commands automatically; see [Bobby skills](../guides/skills.md).
+`fingerprint` applies fingerprint spoofing and `humanize` adds human-like input timing. `passwordManager` lets the `passwordManagerFill` control action accept the browser password manager's suggestion, and the `credential` control action fill a configured credential. `extensionWindows` lets the session read and press the approval windows of the extensions its Chromium profile lists in [`extensionWindows`](../guides/configuration.md). `headless` runs the session's Chromium windowless with a disposable profile; a Firefox session refuses it. `pageErrors` records console errors and uncaught exceptions on Chromium, which enables a console domain pages can detect; Firefox records them in every session. `zigzagzig: true` turns on `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` and recovers stuck commands automatically; see [Bobby skills](../guides/skills.md).
 
 **Open a page.** `POST /v1/pages` takes `{session_id}`. This body is snake_case; session and page state also use `id`, `session_id` and `page_ids`.
 

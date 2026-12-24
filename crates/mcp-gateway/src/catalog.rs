@@ -312,6 +312,9 @@ tools! {
     page_close { order: 36, title: "Close page", description: "Close a page in an owned session. Requires browser:mutate. Destructive. On failure with notFound, call page_list for current ids.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_close_schema, args: PageCloseArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: PageOps, hints: (false, true, false, false) }
+    page_health { order: 57, title: "Read page health", description: "Console errors, exceptions and failed or 4xx/5xx requests since the page opened, with counts; clear empties it. Action results carry new ones as pageHealth evidence. Requires page:read.",
+        capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: page_health_schema, args: PageHealthArgs,
+        phases: ACT | VERIFY, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     page_list { order: 37, title: "List pages", description: "List open pages in an owned session. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_list_schema, args: PageListArgs,
         phases: ACT | VERIFY, group: PageOps, hints: (true, false, false, false) }
@@ -372,6 +375,12 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_run_schema, args: WorkflowRunArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (false, true, false, true) }
+    workflow_save { order: 58, title: "Save session as workflow", description: "Write this session's completed actions and waits on this connection as a workflow file for workflow_run, with role targets, a baseUrl input, and inputs for named values and secret fields. Never overwrites. On failure check error.data.detail. Requires browser:mutate and intent:execute.",
+        capabilities: &[
+            types::Capability::BrowserMutate,
+            types::Capability::IntentExecute,
+        ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_save_schema, args: WorkflowSaveArgs,
+        phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, false, false, false) }
     workflow_start { order: 52, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }

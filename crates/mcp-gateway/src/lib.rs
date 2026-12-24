@@ -28,6 +28,7 @@ mod server;
 mod tool_args;
 pub mod toolset;
 mod workflow_handles;
+mod workflow_save;
 pub mod workflows;
 
 /// Short agent tip returned on MCP `initialize` (`instructions`).

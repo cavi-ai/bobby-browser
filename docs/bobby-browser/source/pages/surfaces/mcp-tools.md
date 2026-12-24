@@ -10,13 +10,19 @@ A tool appears in `tools/list` only when the caller holds its capability. Argume
 
 ## Response size
 
-Clients that consume `structuredContent` can avoid duplicate JSON text. Check
+A tool result's text is a lean copy of `structuredContent`. A completed result
+leaves out command ids, page generations, nulls, empty lists, default flags and
+target fingerprints; page and caller data such as `value`, `extracted` and
+`outputs` stays exact. A result that did not complete keeps its whole JSON for
+repair. A tool that takes `evidenceDetail: "full"` returns the whole JSON in its
+text.
+
+Clients that consume `structuredContent` can drop the text. Check
 `initialize.result.capabilities.experimental` for `cavi-ai.xyz/structuredOnly`,
 then send `"_meta":{"cavi-ai.xyz/structuredOnly":true}` alongside `name` and
-`arguments` in `tools/call` params. For a short text summary alongside the
-structured result, use `cavi-ai.xyz/compactToolText` instead. Leave both unset
-for clients that depend on the full text. Always inspect status and repair
-evidence before the next action.
+`arguments` in `tools/call` params. For a one-line summary instead, use
+`cavi-ai.xyz/compactToolText`. Always inspect status and repair evidence before
+the next action.
 
 ## The working loop
 
@@ -87,6 +93,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `network_log` | `browser:mutate` | Recorded network traffic as a HAR artifact |
 | `page_activate` | `browser:mutate` | Bring a page to the front |
 | `page_close` | `browser:mutate` | Close a page |
+| `page_health` | `page:read` | Console errors, uncaught exceptions and failed requests the page recorded |
 | `page_list` | `browser:mutate` | List a session's pages |
 | `page_open` | `page:write` (+ `browser:mutate` with `url`) | Open a page, optionally navigating |
 | `pdf` | `browser:mutate` | Print a page to a PDF artifact |
@@ -105,6 +112,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `workflow_observe` | `page:read` | Read page context for a goal |
 | `workflow_recover` | `recovery:write` | Resume or restart from the last verified checkpoint |
 | `workflow_run` | `browser:mutate`, `intent:execute` (+ what each step's tool needs) | Run a named workflow of existing tools in one call |
+| `workflow_save` | `browser:mutate`, `intent:execute` | Save the session's completed actions as a workflow file |
 | `workflow_start` | `session:read`, `session:write`, `page:write` (+ `browser:mutate` with `url`) | Create session, page and workflow in one call |
 
 ## Parameters
@@ -118,7 +126,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `page_list`, `page_close`, `page_activate` | `sessionId`, `pageId` or `workflowHandle` |
 | `toolset_select` | `toolset`: `explore`, `act`, `intent`, `verify` or `full` |
 
-`executionPolicy` flags are all off by default: `javascriptEvaluation`, `visionAssist`, `fingerprint`, `humanize`, `passwordManager`, `extensionWindows`. `extensionWindows` lets the session drive the approval windows of the extensions its Chromium profile lists (see [configuration](../guides/configuration.md)). `visionNode` names the vision node the session escalates to; without it the session uses the runtime's loopback vision node, if one is configured. `engine` (`chromium` or `firefox`) picks the session's browser engine; without it the session uses the runtime's default (see `bobby engine`). Sessions on both engines run side by side in one runtime, `session_capabilities` reports each session's engine, and an engine the runtime cannot run, such as Firefox with no enrolled profile, declines the call. `zigzagzig: true` creates a session with `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` on and automatic recovery; it is advertised only to principals holding `browser:fingerprint` and `browser:humanize`.
+`executionPolicy` flags are all off by default: `javascriptEvaluation`, `visionAssist`, `fingerprint`, `humanize`, `passwordManager`, `extensionWindows`. `extensionWindows` lets the session drive the approval windows of the extensions its Chromium profile lists (see [configuration](../guides/configuration.md)). `visionNode` names the vision node the session escalates to; without it the session uses the runtime's loopback vision node, if one is configured. `engine` (`chromium` or `firefox`) picks the session's browser engine; without it the session uses the runtime's default (see `bobby engine`). Sessions on both engines run side by side in one runtime, `session_capabilities` reports each session's engine, and an engine the runtime cannot run, such as Firefox with no enrolled profile, declines the call. `headless: true` runs the session's Chromium windowless with a disposable profile, whatever the runtime's window setting; a Firefox session refuses it. `pageErrors: true` records console errors and uncaught exceptions on Chromium, which enables a console domain pages can detect; Firefox records them in every session. `zigzagzig: true` creates a session with `javascriptEvaluation`, `visionAssist`, `fingerprint` and `humanize` on and automatic recovery; it is advertised only to principals holding `browser:fingerprint` and `browser:humanize`.
 
 ### Reading a page
 
@@ -130,9 +138,12 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `screenshot` | `mode`: viewport, full page or element. `maxEdge` shrinks the stored image to that many pixels on its longest side. `saveAs` also saves the image, with `download_url`'s `saveAs` rules |
 | `pdf` | `landscape`, `printBackground`, `scale` 0.1 to 2.0, `pageRanges` |
 | `network_log` | `clear`. Recording starts at the first call; `clear: false` keeps the buffer |
+| `page_health` | `clear` empties the record after reading it. Recording starts when the page opens |
 | `context_ask`, `context_neighbors` | `description` (required, up to 256 bytes) |
-| `wait_for` | `condition` and `timeoutMs` (both required). A `waitConditionTimedOut` message ends with the text, value, URL or ready state the last poll read, as does an `upload_files` or intent `expectedState` wait that times out |
+| `wait_for` | `condition` and `timeoutMs` (both required). `{"kind":"all","conditions":[...]}` holds when its 1 to 16 conditions hold in the same poll, and its timeout names each unmet one. A `waitConditionTimedOut` message ends with the text, value, URL or ready state the last poll read, as does an `upload_files` or intent `expectedState` wait that times out |
 | `extract_structured` | `schema` (required), `purpose`. Needs `executionPolicy.visionAssist` |
+
+Every action result carries `pageHealth` evidence with the console errors, uncaught exceptions, failed requests and 4xx/5xx responses recorded since the previous result, so a problem shows on the step that caused it. Each entry has `kind` (`consoleError`, `exception`, `requestFailed` or `httpError`), `message` (at most 300 characters), `source` (script location or request URL) and `count`. A page keeps 64 distinct entries; `dropped` counts the rest.
 
 On Chromium, `inspect` and `form_snapshot` wait up to 2 seconds while a rendered element is marked `aria-busy="true"`. If it is still busy, `inspect` includes `pageBusy` configuration evidence and `form_snapshot` includes `pageBusy: true`. Read again for the settled state.
 
@@ -204,6 +215,8 @@ A `fillForm` without `submit` stops after filling, so the form can be checked be
 The result has `status`, `workflow`, `workflowId` and `steps`, each `{tool, result}` with that call's result. The run stops at the first step that does not complete: `stoppedAt` names its tool, and `status` and `error` are that step's. `evidence` lists every screenshot the steps took. `collectLinks` adds `links` (`{name, url}`, in page order, each URL once, at most 512) and `pages`; it ends without an error when `next` is not on the page.
 
 A workflow file's result also has `runId` and `outputs`, its steps carry their `id`, and `stoppedAt` names the step. Only a file workflow can reuse an unchanged prefix with `runId` and `from`. Check the [rerun and detail rules](../guides/workflows.md#results-and-reruns) before retrying. A stopped loop or `needsReconciliation` blocks replay.
+
+`workflow_save` writes the actions and waits that completed in the session on this connection to `<name>.json` in the first workflow directory, as steps `workflow_run` replays: `navigate` (including a `workflow_start` `url`), `click`, `type_text`, `press_key`, `control_action`, `upload_files`, `wait_for` and the acting `intent_*` tools. Reads and failed calls are left out. A snapshot-ref target is written as the role, accessible name and ordinal it resolved to, and a step with none is listed in `skipped`; selectors the agent wrote stay as written. URLs on the first navigate's origin become `{"$input":"baseUrl","suffix":"/path"}`, with that origin as the default. Each `inputs` entry names a value the session used: every argument equal to it becomes that input, with the value as its default. A value typed into a password, code or card field becomes an input with no default and is never written. `name` is lowercase letters, digits and hyphens; an existing workflow of that name is never overwritten. The result has `workflow`, `path`, `steps`, `inputs` and `skipped`.
 
 ### Recovery, events and jobs
 

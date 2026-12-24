@@ -162,6 +162,23 @@ pub(crate) struct WorkflowRunArgs {
     pub(crate) from: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkflowSaveArgs {
+    pub(crate) session_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) page_id: Option<types::PageId>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) workflow_id: Option<types::WorkflowId>,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) inputs: serde_json::Map<String, Value>,
+}
+
 /// A built-in workflow's inputs. `fields`, `submit`, `list` and `next` are
 /// passed to the tools it runs, which validate them.
 #[derive(Deserialize, Default)]
@@ -625,6 +642,17 @@ pub(crate) struct A11ySnapshotArgs {
     pub(crate) max_nodes: Option<u32>,
     #[serde(default)]
     pub(crate) target: Option<types::TargetSpec>,
+    #[serde(default)]
+    pub(crate) workflow_id: Option<types::WorkflowId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PageHealthArgs {
+    pub(crate) session_id: types::SessionId,
+    pub(crate) page_id: types::PageId,
+    #[serde(default)]
+    pub(crate) clear: Option<bool>,
     #[serde(default)]
     pub(crate) workflow_id: Option<types::WorkflowId>,
 }

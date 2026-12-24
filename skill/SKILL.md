@@ -210,6 +210,21 @@ calls. Rules that govern every call:
   default), `intent_complete_form` resolves unresolved fields from one
   screenshot before filling.
 
+## Testing an app
+
+- Start with `workflow_start` and `executionPolicy: {"headless": true, "pageErrors": true}`
+  for a windowless Chromium session that records console errors.
+- Read `pageHealth` evidence on every action result: console errors,
+  exceptions and failed or 4xx/5xx requests since the previous step.
+  `page_health` lists everything since the page opened.
+- Check several facts at once with one `wait_for` and
+  `{"kind":"all","conditions":[...]}`.
+- When the flow passes, `workflow_save` with a `name` writes it as a workflow
+  file; name test values in `inputs`. Secret fields become inputs and are
+  never written.
+- `bobby workflow run <name>` replays it in a fresh session and exits non-zero
+  on a failed step or a page error.
+
 ## Rules that bite
 
 1. **Boundary submits are checkpoint-gated.** `intent_submit_and_verify` and

@@ -118,8 +118,17 @@ fn session_subscribe_params() -> Value {
         "browsingContext.domContentLoaded",
         "network.beforeRequestSent",
         "network.responseCompleted",
-        "network.fetchError"
+        "network.fetchError",
+        "log.entryAdded"
     ]})
+}
+
+/// The top-level context a frame's events belong to.
+fn top_context(frame_tops: &HashMap<String, String>, context: &str) -> String {
+    frame_tops
+        .get(context)
+        .map_or(context, String::as_str)
+        .to_owned()
 }
 const MAX_TYPE_CODEPOINTS: usize = 4_096;
 const MAX_OBSERVATION_BYTES: usize = 1024 * 1024 - 64 * 1024;
@@ -912,6 +921,7 @@ pub struct FirefoxCompanionWorker {
     page_cleanups: Arc<RwLock<HashMap<PageId, OpenPageCleanup>>>,
     pending_prompts: Arc<RwLock<HashMap<String, PendingPrompt>>>,
     har_recorder: Arc<worker_pool::HarRecorder>,
+    page_health: Arc<worker_pool::PageHealthLogs<String>>,
     network_quiet: Arc<AsyncMutex<FirefoxNetworkQuiet>>,
     redacted_fields: TaskMutex<BTreeSet<String>>,
     closed: AtomicBool,
@@ -1632,6 +1642,8 @@ impl FirefoxCompanionWorker {
             (Option<String>, worker_pool::HarEntry),
         >::new()));
         let har_recorder_task = Arc::clone(&har_recorder);
+        let page_health = Arc::new(worker_pool::PageHealthLogs::<String>::default());
+        let health_task = Arc::clone(&page_health);
         let har_pending_task = Arc::clone(&har_pending);
         let network_quiet = Arc::new(AsyncMutex::new(FirefoxNetworkQuiet::default()));
         let network_quiet_task = Arc::clone(&network_quiet);
@@ -1642,11 +1654,14 @@ impl FirefoxCompanionWorker {
         let task_failure = Arc::clone(&cleanup_failure);
         let cleanup_task = Arc::new(TaskMutex::new(Some(tokio::spawn(async move {
             let mut har_limit_reported = false;
+            let mut frame_tops: HashMap<String, String> = HashMap::new();
             loop {
                 match events.recv().await {
                     Ok(event) if event.method == "browsingContext.contextDestroyed" => {
                         if let Some(context) = event.params.get("context").and_then(Value::as_str) {
                             network_quiet_task.lock().await.drop_context(context);
+                            health_task.remove(&context.to_owned());
+                            frame_tops.remove(context);
                             let removals =
                                 mark_destroyed_context(&cleanup_pages, &cleanup_registry, context)
                                     .await;
@@ -1737,6 +1752,27 @@ impl FirefoxCompanionWorker {
                             .lock()
                             .await
                             .observe_event(&event.method, &event.params);
+                        let status = event
+                            .params
+                            .pointer("/response/status")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if let (true, Some(context)) = (
+                            status >= 400,
+                            event.params.get("context").and_then(Value::as_str),
+                        ) {
+                            let status_text = event
+                                .params
+                                .pointer("/response/statusText")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            health_task.record(
+                                &top_context(&frame_tops, context),
+                                types::PageHealthKind::HttpError,
+                                &format!("HTTP {status} {status_text}"),
+                                event.params.pointer("/request/url").and_then(Value::as_str),
+                            );
+                        }
                         let id = event
                             .params
                             .pointer("/request/request")
@@ -1774,6 +1810,22 @@ impl FirefoxCompanionWorker {
                             .lock()
                             .await
                             .observe_event(&event.method, &event.params);
+                        let error_text = event
+                            .params
+                            .get("errorText")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if let (true, Some(context)) = (
+                            error_text != "NS_BINDING_ABORTED",
+                            event.params.get("context").and_then(Value::as_str),
+                        ) {
+                            health_task.record(
+                                &top_context(&frame_tops, context),
+                                types::PageHealthKind::RequestFailed,
+                                error_text,
+                                event.params.pointer("/request/url").and_then(Value::as_str),
+                            );
+                        }
                         let id = event
                             .params
                             .pointer("/request/request")
@@ -1804,6 +1856,51 @@ impl FirefoxCompanionWorker {
                                     prompt_type: prompt_type.to_owned(),
                                     message: message.to_owned(),
                                 },
+                            );
+                        }
+                    }
+                    Ok(event) if event.method == "browsingContext.contextCreated" => {
+                        let context = event.params.get("context").and_then(Value::as_str);
+                        let parent = event.params.get("parent").and_then(Value::as_str);
+                        if let (Some(context), Some(parent)) = (context, parent) {
+                            if frame_tops.len() >= 4096 {
+                                frame_tops.clear();
+                            }
+                            let top = top_context(&frame_tops, parent);
+                            frame_tops.insert(context.to_owned(), top);
+                        }
+                    }
+                    Ok(event) if event.method == "log.entryAdded" => {
+                        let params = &event.params;
+                        let context = params.pointer("/source/context").and_then(Value::as_str);
+                        if let (Some("error"), Some(context)) =
+                            (params.get("level").and_then(Value::as_str), context)
+                        {
+                            let kind = if params.get("type").and_then(Value::as_str)
+                                == Some("javascript")
+                            {
+                                types::PageHealthKind::Exception
+                            } else {
+                                types::PageHealthKind::ConsoleError
+                            };
+                            let source =
+                                params
+                                    .pointer("/stackTrace/callFrames/0")
+                                    .and_then(|frame| {
+                                        let url = frame.get("url")?.as_str()?;
+                                        Some(format!(
+                                            "{url}:{}",
+                                            frame.get("lineNumber")?.as_u64()? + 1
+                                        ))
+                                    });
+                            health_task.record(
+                                &top_context(&frame_tops, context),
+                                kind,
+                                params
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                                source.as_deref(),
                             );
                         }
                     }
@@ -1861,6 +1958,7 @@ impl FirefoxCompanionWorker {
             page_cleanups,
             pending_prompts,
             har_recorder,
+            page_health,
             network_quiet,
             redacted_fields: TaskMutex::new(BTreeSet::new()),
             closed: AtomicBool::new(false),

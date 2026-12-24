@@ -121,6 +121,8 @@ function evidenceFixtures(): Evidence[] {
     { kind: "dialog", dialogType: "alert", message: "Saved", action: "accept" },
     { kind: "emulation", viewport: { width: 1280, height: 720 }, geolocation: { latitude: 40.7, longitude: -74, accuracy: 10 } },
     { kind: "harArtifact", artifactId: "artifact-har", mediaType: "application/json", bytes: 4, sha256: SHA, entries: 1 },
+    { kind: "pageHealth", entries: [{ kind: "httpError", message: "HTTP 500 Internal Server Error", source: "https://example.test/api", count: 2 }, { kind: "exception", message: "widget failed", count: 1 }], dropped: 3, pageDerived: true },
+    { kind: "pageHealth", entries: [] },
     {
       kind: "intentExecution",
       record: {
@@ -166,7 +168,7 @@ test("evidence fixtures cover every Rust wire variant and field", () => {
     const expected = ["kind", ...fields.map((field) => field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()))].sort();
     const fixtures = evidenceFixtures().filter((evidence) => evidence.kind === kind);
     if (fixtures.some((evidence) => "pageDerived" in evidence)) {
-      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "keyPress", "structuredExtraction", "outcomeReading"].includes(kind));
+      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "keyPress", "structuredExtraction", "outcomeReading", "pageHealth"].includes(kind));
       assert.ok(fixtures.every((evidence) => !("pageDerived" in evidence) || evidence.pageDerived === true));
     }
     // pageDerived is additive transport provenance, not a Rust enum field.
@@ -212,9 +214,10 @@ test("deep validators accept every exact public response variant", () => {
   }), true);
   assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [ID_2], created_at: TIME, last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false } }), true);
   assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [ID_2], created_at: TIME, last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false, engine: "firefox" } }), true);
+  assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [ID_2], created_at: TIME, last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false, headless: true, pageErrors: true } }), true);
   assert.equal(isPageState({ id: ID, session_id: ID_2, url: null, mode: "Document", ready_state: "complete", pending_requests: 0 }), true);
 
-  assert.equal(new Set(evidenceFixtures().map((evidence) => evidence.kind)).size, 35);
+  assert.equal(new Set(evidenceFixtures().map((evidence) => evidence.kind)).size, 36);
   for (const evidence of evidenceFixtures()) {
     assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [evidence] }), true, JSON.stringify(evidence));
   }

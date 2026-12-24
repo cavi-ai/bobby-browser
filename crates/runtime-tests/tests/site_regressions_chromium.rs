@@ -150,6 +150,7 @@ workflow_file_cases!(
     a_workflow_stops_after_an_interrupted_submission,
     a_rerun_from_a_step_keeps_earlier_results,
     a_for_each_step_runs_a_workflow_per_item,
+    a_saved_session_replays_on_a_fresh_session,
 );
 
 #[tokio::test(flavor = "multi_thread")]

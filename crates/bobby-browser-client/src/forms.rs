@@ -736,6 +736,60 @@ fn validate_text(value: &str, max: usize, field: &str, allow_empty: bool) -> Res
     Ok(())
 }
 
+/// Words in a field's metadata that mark its value as a secret.
+const SECRET_MARKERS: &[&str] = &[
+    "authorization",
+    "authentication",
+    "bearer",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passcode",
+    "api-key",
+    "api_key",
+    "api key",
+    "apikey",
+    "credential",
+    "one-time",
+    "one time",
+    "verification code",
+    "security code",
+];
+
+/// Whole words in a field's metadata that mark it as a code or card field.
+const SECRET_WORDS: &[&str] = &["otp", "totp", "2fa", "mfa", "cvc", "cvv", "csc", "pin"];
+
+/// Whether a field's label, name or other metadata names a secret.
+pub fn names_a_secret(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| SECRET_WORDS.contains(&word))
+}
+
+/// Like [`names_a_secret`], also reading camel-case DOM identifiers such as
+/// loginOTPCode.
+pub fn identifier_names_a_secret(identifier: &str) -> bool {
+    let mut words = String::with_capacity(identifier.len());
+    let mut chars = identifier.chars().peekable();
+    let mut previous = ' ';
+    while let Some(current) = chars.next() {
+        if current.is_ascii_uppercase()
+            && (previous.is_ascii_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_ascii_uppercase()
+                    && chars.peek().is_some_and(char::is_ascii_lowercase)))
+        {
+            words.push(' ');
+        }
+        words.push(current);
+        previous = current;
+    }
+    names_a_secret(identifier) || names_a_secret(&words)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{validate_target, FormControlTarget, SemanticTargetSegment};

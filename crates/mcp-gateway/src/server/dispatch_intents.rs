@@ -583,6 +583,7 @@ fn project_verified_action_outcome(mut outcome: Value, detail: EvidenceDetail) -
                         | "screenshot"
                         | "pdfArtifact"
                         | "harArtifact"
+                        | "pageHealth"
                         | "download"
                         | "submitSettlement"
                         | "formValidation"
@@ -626,7 +627,14 @@ fn project_complete_form_outcome(
         .filter(|item| {
             matches!(
                 item["kind"].as_str(),
-                Some("pageGeneration" | "screenshot" | "pdfArtifact" | "harArtifact" | "download")
+                Some(
+                    "pageGeneration"
+                        | "screenshot"
+                        | "pdfArtifact"
+                        | "harArtifact"
+                        | "download"
+                        | "pageHealth"
+                )
             ) || (item["kind"] == "controlAction"
                 && item["action"]["revealedControls"]
                     .as_array()

@@ -432,8 +432,14 @@ fn check_ref(
     let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
     let bad = |message: &str| Err(WorkflowError::new("badRef", at, message));
     if let Some(name) = object.get("$input") {
-        if keys.len() != 1 {
-            return bad("an $input ref has no other keys");
+        if !keys.iter().all(|key| ["$input", "suffix"].contains(key)) {
+            return bad("an $input ref takes only suffix");
+        }
+        if object
+            .get("suffix")
+            .is_some_and(|suffix| !suffix.is_string())
+        {
+            return bad("suffix is a string");
         }
         let Some(name) = name.as_str() else {
             return bad("$input names an input");
@@ -751,7 +757,11 @@ pub(crate) fn resolve(
     match value {
         Value::Object(object) if is_ref(object) => {
             if let Some(name) = object.get("$input").and_then(Value::as_str) {
-                return inputs.get(name).cloned().unwrap_or(Value::Null);
+                let value = inputs.get(name).cloned().unwrap_or(Value::Null);
+                return match (object.get("suffix").and_then(Value::as_str), value) {
+                    (Some(suffix), Value::String(text)) => Value::String(text + suffix),
+                    (_, value) => value,
+                };
             }
             if let Some(step) = object.get("$step").and_then(Value::as_str) {
                 let Some(result) = results.get(step) else {

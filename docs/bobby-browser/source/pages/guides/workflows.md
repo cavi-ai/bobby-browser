@@ -87,6 +87,7 @@ Any value in `args`, `when` or `outputs` may be a ref object. A ref that names n
 | Ref | Value |
 |---|---|
 | `{"$input": "name"}` | The input |
+| `{"$input": "baseUrl", "suffix": "/path"}` | A string input followed by `suffix` |
 | `{"$step": "id", "pointer": "/status"}` | A JSON Pointer into an earlier step's result |
 | `{"$step": "id", "field": "help"}` | The value an earlier step's extraction evidence holds for that field |
 | `{"$item": ""}` | Inside `forEach`, a JSON Pointer into the current item |
@@ -154,6 +155,10 @@ details.
 | `workflowInvalid` | The file does not load; `data.workflowError` has `code`, `message` and `pointer`, and `data.path` names the file |
 | `workflowInputs` | An unknown, missing or mistyped input |
 | `workflowRun` | `runId` without `from` or the reverse, a built-in, unavailable or mismatched history, changed prefix, stopped loop or uncertain action |
+
+## Saving and running
+
+`workflow_save` writes the completed actions of a session as a workflow file, with role targets, a `baseUrl` input and secret fields as inputs; see [Named workflows](../surfaces/mcp-tools.md#named-workflows). `bobby workflow run` runs a workflow in a fresh session from the shell; see [CLI](cli.md#bobby-workflow).
 
 ## Checking files
 

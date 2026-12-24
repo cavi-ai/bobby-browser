@@ -236,6 +236,15 @@ impl PageRuntime {
                 .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
                 .await;
         }
+        if let Err(error) =
+            worker_pool::session_settings_or_default(lease.worker().session_settings())
+                .set_page_errors_enabled(gate.page_errors)
+                .await
+        {
+            return self
+                .finish_failure(&envelope, classify_failure(&envelope, error, Vec::new()))
+                .await;
+        }
         let page_state = match envelope.page_id.as_ref() {
             Some(page_id) => match self.get(page_id).await {
                 Ok(page) => Some(page),
@@ -430,7 +439,25 @@ impl PageRuntime {
         self.observe_durable_phase(CommandPhase::Verifying).await;
         let lease_ref = lease_slot.as_ref().expect("lease survives to verify");
         match self.verify(&envelope, lease_ref, evidence, typed_on).await {
-            Ok(evidence) => {
+            Ok(mut evidence) => {
+                if used_browser
+                    && !matches!(
+                        envelope.command,
+                        RuntimeCommand::Primitive(PrimitiveCommand::PageHealth(_))
+                    )
+                {
+                    if let Some(page_id) = envelope.page_id.as_ref() {
+                        let entries = worker_pool::events_or_default(lease_ref.worker().events())
+                            .take_page_health(page_id)
+                            .await;
+                        if !entries.is_empty() {
+                            evidence.push(Evidence::PageHealth {
+                                entries,
+                                dropped: 0,
+                            });
+                        }
+                    }
+                }
                 let mut observed_url = used_browser
                     .then(|| observed_url_from_evidence(&envelope, &evidence))
                     .flatten();

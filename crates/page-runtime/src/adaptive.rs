@@ -48,6 +48,8 @@ pub struct SessionGate {
     /// The session may drive windows opened by the extensions the operator
     /// listed for its browser.
     pub extension_windows: bool,
+    /// The session records console errors and uncaught exceptions.
+    pub page_errors: bool,
     /// The outcome of resolving this session's named vision node.
     pub vision_node: NodeSelection,
 }
@@ -109,6 +111,7 @@ impl std::fmt::Debug for SessionGate {
             .field("humanize", &self.humanize)
             .field("collect_training_data", &self.collect_training_data)
             .field("extension_windows", &self.extension_windows)
+            .field("page_errors", &self.page_errors)
             .field("vision_node", &self.vision_node)
             .finish()
     }
@@ -2015,6 +2018,11 @@ async fn dispatch_primitive(
         PrimitiveCommand::NetworkLog(command) => {
             worker_pool::events_or_default(lease.worker().events())
                 .network_log(page_id.expect("validated page id"), command)
+                .await?
+        }
+        PrimitiveCommand::PageHealth(command) => {
+            worker_pool::events_or_default(lease.worker().events())
+                .page_health(page_id.expect("validated page id"), command)
                 .await?
         }
         PrimitiveCommand::Emulate(command) => {

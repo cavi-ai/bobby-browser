@@ -4,6 +4,23 @@ const DOWNLOAD_FILE_POLL: Duration = Duration::from_millis(100);
 
 #[async_trait]
 impl worker_pool::EventsEngine for FirefoxCompanionWorker {
+    async fn page_health(
+        &self,
+        page_id: &PageId,
+        command: &types::PageHealthCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        let context = self.context(page_id).await?;
+        let (entries, dropped) = self.page_health.read(&context, command.clear);
+        Ok(vec![Evidence::PageHealth { entries, dropped }])
+    }
+
+    async fn take_page_health(&self, page_id: &PageId) -> Vec<types::PageHealthEntry> {
+        match self.context(page_id).await {
+            Ok(context) => self.page_health.take_new(&context),
+            Err(_) => Vec::new(),
+        }
+    }
+
     async fn click_and_wait_for_popup(
         &self,
         page_id: &PageId,

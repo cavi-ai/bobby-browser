@@ -9207,6 +9207,83 @@ pub async fn a_workflow_file_fills_a_form_from_its_inputs(rig: &Rig, dir: &std::
     live.close().await;
 }
 
+/// A session saved with workflow_save replays on a fresh session: the file
+/// holds role targets and a baseUrl input, and the password is a required input.
+pub async fn a_saved_session_replays_on_a_fresh_session(rig: &Rig, dir: &std::path::Path) {
+    let site = FixtureSite::spawn(vec![
+        ("/start", Route::Html(page("Start", "<main>Start</main>"))),
+        (
+            "/join",
+            Route::Html(page(
+                "Join",
+                r#"<form action="/sent" method="post"><label>Name <input name="name"></label>
+            <label>Password <input name="password" type="password"></label>
+            <label><input id="agree" name="agree" type="checkbox" value="yes"> I agree</label>
+            <button>Join</button></form>"#,
+            )),
+        ),
+        ("/sent", Route::Html(echo_page())),
+    ])
+    .await;
+    let live = Live::open(rig, &site.url("/join")).await;
+    let filled = live
+        .call(
+            "intent_complete_form",
+            json!({"purpose":"join","fields":[
+                {"name":"Name","value":{"kind":"setText","value":"Ada"}},
+                {"name":"Password","value":{"kind":"setText","value":"local-pass-1"}}]}),
+        )
+        .await;
+    assert_eq!(filled["status"], "completed", "{filled}");
+    let snapshot = live.snapshot(json!({})).await;
+    let checkbox = find_node(&snapshot, "checkbox", Some("I agree"))
+        .unwrap_or_else(|| panic!("no checkbox: {snapshot}"))["snapshotRef"]
+        .clone();
+    let agreed = live
+        .call("click", json!({"target":{"snapshotRef":checkbox}}))
+        .await;
+    assert_eq!(agreed["status"], "completed", "{agreed}");
+    let sent = live
+        .call(
+            "intent_submit_and_verify",
+            json!({"purpose":"join","hints":{"role":"button","accessibleName":"Join"}}),
+        )
+        .await;
+    assert_eq!(sent["status"], "completed", "{sent}");
+    let saved = live
+        .call(
+            "workflow_save",
+            json!({"name":"join","inputs":{"name":"Ada"}}),
+        )
+        .await;
+    assert_eq!(saved["status"], "completed", "{saved}");
+    assert_eq!(saved["steps"], 4, "{saved}");
+    assert_eq!(saved["skipped"], json!([]), "{saved}");
+    let file = std::fs::read_to_string(dir.join("join.json")).expect("saved workflow");
+    for absent in ["local-pass-1", "snapshotRef", "sessionId"] {
+        assert!(!file.contains(absent), "{absent} in {file}");
+    }
+    assert!(file.contains("\"baseUrl\""), "{file}");
+    live.close().await;
+
+    let fresh = Live::open(rig, &site.url("/start")).await;
+    let run = fresh
+        .call(
+            "workflow_run",
+            json!({"workflow":"join","inputs":{"name":"Grace","password":"local-pass-2"}}),
+        )
+        .await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(
+        site.bodies("/sent"),
+        [
+            b"name=Ada&password=local-pass-1&agree=yes".to_vec(),
+            b"name=Grace&password=local-pass-2&agree=yes".to_vec()
+        ]
+    );
+    fresh.close().await;
+}
+
 /// The server accepts the submission, then holds the reply past the command
 /// deadline. An allowed error must not permit a second write or the next step.
 pub async fn a_workflow_stops_after_an_interrupted_submission(rig: &Rig, dir: &std::path::Path) {

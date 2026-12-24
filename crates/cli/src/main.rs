@@ -19,6 +19,7 @@ mod vision_models;
 mod vision_readiness;
 mod vision_solve;
 mod vision_token;
+mod workflow_runner;
 
 use anyhow::{Context, Result};
 use companion_core::{
@@ -390,7 +391,7 @@ enum CliCommand {
         #[command(subcommand)]
         command: AuditCommands,
     },
-    /// Check workflow files for workflow_run or print their schema
+    /// Check, describe or run workflow files
     Workflow {
         #[command(subcommand)]
         command: WorkflowCommands,
@@ -683,6 +684,8 @@ enum WorkflowCommands {
     },
     /// Print the JSON Schema of a workflow file
     Schema,
+    /// Run a workflow in a fresh session; exit 0 passed, 1 failed, 2 could not run
+    Run(Box<workflow_runner::WorkflowRunArgs>),
 }
 
 #[derive(clap::Subcommand)]
@@ -1053,6 +1056,15 @@ pub async fn run() -> Result<()> {
         CliCommand::Openshell { command } => run_openshell(command)?,
         CliCommand::Context { command, config } => run_context(command, config).await?,
         CliCommand::Audit { command } => run_audit(command)?,
+        CliCommand::Workflow {
+            command: WorkflowCommands::Run(args),
+        } => {
+            let code = workflow_runner::run(*args).await.unwrap_or_else(|error| {
+                eprintln!("error: {error:#}");
+                2
+            });
+            std::process::exit(code);
+        }
         CliCommand::Workflow { command } => run_workflow(command)?,
         CliCommand::Vision { command } => vision_commands::run(command).await?,
         CliCommand::VisionConnect(args) => vision_connect::connect(args.into())?,
@@ -1709,6 +1721,7 @@ fn run_workflow(command: WorkflowCommands) -> Result<()> {
             return Ok(());
         }
         WorkflowCommands::Validate { files, config } => (files, config),
+        WorkflowCommands::Run(_) => unreachable!("workflow run is dispatched before this"),
     };
     let checked: Vec<(PathBuf, Option<workflows::WorkflowError>)> = if files.is_empty() {
         let config = config::AppConfig::load(&resolve_config_path(config))?;

@@ -48,27 +48,71 @@ impl Usage {
     }
 }
 
+/// One tool call's response, split by what a host can forward to the model.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CallSize {
+    pub tool: String,
+    /// `content` text: all a host that drops `structuredContent` shows the model.
+    pub text_bytes: u64,
+    pub structured_bytes: u64,
+    pub image_base64_bytes: u64,
+    pub response_bytes: u64,
+}
+
+impl CallSize {
+    fn measure(tool: &str, response: &serde_json::Value) -> Self {
+        let result = &response["result"];
+        let mut size = Self {
+            tool: tool.to_owned(),
+            response_bytes: serde_json::to_vec(response)
+                .expect("serialize MCP response")
+                .len() as u64,
+            ..Self::default()
+        };
+        for item in result["content"].as_array().into_iter().flatten() {
+            let (field, total) = match item["type"].as_str() {
+                Some("text") => ("text", &mut size.text_bytes),
+                Some("image") => ("data", &mut size.image_base64_bytes),
+                _ => continue,
+            };
+            *total += item[field].as_str().map_or(0, str::len) as u64;
+        }
+        if result["structuredContent"].is_object() {
+            size.structured_bytes = serde_json::to_vec(&result["structuredContent"])
+                .expect("serialize structured content")
+                .len() as u64;
+        }
+        size
+    }
+}
+
 #[derive(Default)]
-pub struct Meter(Mutex<Usage>);
+pub struct Meter(Mutex<(Usage, Vec<CallSize>)>);
 
 impl Meter {
-    pub fn record(&self, response: &serde_json::Value) {
-        let bytes = serde_json::to_vec(response)
-            .expect("serialize MCP response")
-            .len() as u64;
-        let mut usage = self.0.lock().expect("journey meter lock");
+    pub fn record(&self, tool: &str, response: &serde_json::Value) {
+        let size = CallSize::measure(tool, response);
+        let mut guard = self.0.lock().expect("journey meter lock");
+        let (usage, calls) = &mut *guard;
         usage.calls = usage
             .calls
             .checked_add(1)
             .expect("tool-call counter overflow");
         usage.response_bytes = usage
             .response_bytes
-            .checked_add(bytes)
+            .checked_add(size.response_bytes)
             .expect("response-byte counter overflow");
+        calls.push(size);
     }
 
     pub fn snapshot(&self) -> Usage {
-        *self.0.lock().expect("journey meter lock")
+        self.0.lock().expect("journey meter lock").0
+    }
+
+    /// Per-call sizes recorded after `before`.
+    pub fn calls_since(&self, before: Usage) -> Vec<CallSize> {
+        let guard = self.0.lock().expect("journey meter lock");
+        guard.1[usize::try_from(before.calls).expect("call index")..].to_vec()
     }
 }
 
@@ -82,6 +126,7 @@ pub fn limit(engine: &str, journey: &str) -> Option<Budget> {
         ("chromium", "j4_upload_hidden_and_visible") => (6, 16384),
         ("chromium", "j5_popup_and_frame") => (9, 28672),
         ("chromium", "j6_cross_site_navigation_recovery") => (8, 28672),
+        ("chromium", "e2e_app") => (10, 22528),
         ("firefox", "j1_sign_in_redirect_then_app") => (7, 20480),
         ("firefox", "j2_search_and_follow_result") => (8, 32768),
         ("firefox", "j3_form_validation_then_success") => (6, 28672),

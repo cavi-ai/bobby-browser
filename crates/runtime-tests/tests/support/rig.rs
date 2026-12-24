@@ -410,6 +410,7 @@ impl Rig {
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Value {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let tool = params["name"].as_str().unwrap_or_default().to_owned();
         // Boxed: every awaiting case then holds a pointer instead of the
         // server's whole call chain, which in a debug build nears a test
         // thread's stack.
@@ -421,7 +422,7 @@ impl Rig {
         .unwrap_or(Value::Null);
         if method == "tools/call" {
             assert!(!response.is_null(), "MCP tool call returned no response");
-            self.journey_meter.record(&response);
+            self.journey_meter.record(&tool, &response);
         }
         response
     }
@@ -440,8 +441,18 @@ impl Rig {
             .journey_usage()
             .since(before)
             .expect("monotonic journey counters");
+        let calls = self.journey_meter.calls_since(before);
+        for call in &calls {
+            eprintln!(
+                "journey_call engine={engine} journey={name} tool={} text_bytes={} structured_bytes={} image_base64_bytes={} response_bytes={}",
+                call.tool, call.text_bytes, call.structured_bytes, call.image_base64_bytes, call.response_bytes
+            );
+        }
+        let text: u64 = calls.iter().map(|call| call.text_bytes).sum();
+        let structured: u64 = calls.iter().map(|call| call.structured_bytes).sum();
+        let images: u64 = calls.iter().map(|call| call.image_base64_bytes).sum();
         eprintln!(
-            "journey_usage engine={engine} journey={name} calls={} response_bytes={}",
+            "journey_usage engine={engine} journey={name} calls={} response_bytes={} text_bytes={text} structured_bytes={structured} image_base64_bytes={images}",
             usage.calls, usage.response_bytes
         );
         usage

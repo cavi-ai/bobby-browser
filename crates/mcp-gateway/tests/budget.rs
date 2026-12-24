@@ -347,6 +347,7 @@ const READ_ONLY: &[&str] = &[
     "session_list",
     "session_capabilities",
     "page_list",
+    "page_health",
     "inspect",
     "a11y_snapshot",
     "form_snapshot",

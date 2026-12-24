@@ -4129,6 +4129,7 @@ fn wait_condition_kind(condition: &types::WaitCondition) -> &'static str {
         types::WaitCondition::Url { .. } => "url",
         types::WaitCondition::Document { .. } => "document",
         types::WaitCondition::NetworkQuiet { .. } => "networkQuiet",
+        types::WaitCondition::All { .. } => "all",
     }
 }
 

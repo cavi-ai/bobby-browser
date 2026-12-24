@@ -407,6 +407,7 @@ pub enum PrimitiveCommand {
     HandleDialog(HandleDialogCommand),
     Emulate(EmulateCommand),
     NetworkLog(NetworkLogCommand),
+    PageHealth(PageHealthCommand),
     SetCookies(SetCookiesCommand),
     DeleteCookies(DeleteCookiesCommand),
     ClickAndWaitForPopup(ClickAndWaitForPopupCommand),
@@ -482,6 +483,7 @@ impl PrimitiveCommand {
             | Self::ActivatePage(_)
             | Self::Emulate(_)
             | Self::NetworkLog(_)
+            | Self::PageHealth(_)
             | Self::AccessibilitySnapshot(_)
             | Self::ExtractStructured(_)
             | Self::GetCookies(_)
@@ -906,6 +908,16 @@ pub struct NetworkLogCommand {
     pub clear: bool,
 }
 
+/// Read the page's recorded console errors, uncaught exceptions and failed requests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageHealthCommand {
+    /// Empty the record after reading it.
+    #[serde(default)]
+    pub clear: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1199,6 +1211,11 @@ pub enum WaitCondition {
         )]
         ignore_long_lived: bool,
     },
+    /// Every listed condition holds in the same poll. Lists 1 to 16
+    /// conditions and cannot nest.
+    All {
+        conditions: Vec<WaitCondition>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1306,6 +1323,14 @@ pub struct ExecutionPolicy {
     /// engine the runtime has no worker for declines at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<crate::SkillBrowserEngine>,
+    /// Launch this session's browser windowless even when the runtime opens
+    /// windows. Runs on Chromium with a disposable profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    /// Record console errors and uncaught exceptions on Chromium. Turns on the
+    /// Runtime domain, which pages can detect; Firefox records them always.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_errors: bool,
 }
 
 /// `POST /v1/sessions` body.

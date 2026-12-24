@@ -209,6 +209,7 @@ impl PageActionLocks {
                     | PrimitiveCommand::ListPages(_)
                     | PrimitiveCommand::WaitFor(_)
                     | PrimitiveCommand::NetworkLog(_)
+                    | PrimitiveCommand::PageHealth(_)
                     | PrimitiveCommand::AccessibilitySnapshot(_)
                     | PrimitiveCommand::ExtractStructured(_)
                     | PrimitiveCommand::GetCookies(_)
@@ -761,6 +762,7 @@ impl RuntimeService {
             fingerprint: policy.fingerprint,
             humanize: policy.humanize,
             extension_windows: policy.extension_windows,
+            page_errors: policy.page_errors,
             ..SessionGate::default()
         };
         let page = self
@@ -1049,6 +1051,7 @@ impl RuntimeService {
             humanize: policy.humanize,
             collect_training_data: self.collect_training_data,
             extension_windows: policy.extension_windows,
+            page_errors: policy.page_errors,
             vision_node,
         };
         enum PageLifecycleSync {

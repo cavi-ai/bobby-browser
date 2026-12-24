@@ -430,7 +430,9 @@ impl AuthenticatedRuntime {
         let page_read = matches!(
             command,
             RuntimeCommand::Primitive(
-                PrimitiveCommand::Inspect(_) | PrimitiveCommand::AccessibilitySnapshot(_)
+                PrimitiveCommand::Inspect(_)
+                    | PrimitiveCommand::AccessibilitySnapshot(_)
+                    | PrimitiveCommand::PageHealth(_)
             )
         );
         let operation = if page_read && ctx.capabilities.contains(Capability::PageRead) {
@@ -447,6 +449,7 @@ impl AuthenticatedRuntime {
                     | PrimitiveCommand::AccessibilitySnapshot(_)
                     | PrimitiveCommand::GetCookies(_)
                     | PrimitiveCommand::NetworkLog(_)
+                    | PrimitiveCommand::PageHealth(_)
             )
         ) {
             self.idempotency.ensure_writable(&ctx.correlation_id)?;

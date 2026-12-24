@@ -29,6 +29,16 @@ impl CommandVerifier for State {
                     ))
                 }
             }
+            PrimitiveCommand::PageHealth(_) => {
+                if evidence
+                    .iter()
+                    .any(|item| matches!(item, Evidence::PageHealth { .. }))
+                {
+                    Ok(evidence)
+                } else {
+                    Err(verification_error("page health returned no record"))
+                }
+            }
             PrimitiveCommand::NetworkLog(_) => {
                 if evidence
                     .iter()

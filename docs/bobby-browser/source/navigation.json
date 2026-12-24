@@ -16,6 +16,7 @@
       "pages": [
         { "title": "Intent commands", "path": "guides/intents.md" },
         { "title": "Workflow files", "path": "guides/workflows.md" },
+        { "title": "Testing an app", "path": "guides/e2e-testing.md" },
         { "title": "Accessibility snapshot", "path": "guides/accessibility-snapshot.md" },
         { "title": "JavaScript evaluation", "path": "guides/javascript-eval.md" },
         { "title": "Events and recovery", "path": "guides/events-recovery.md" },

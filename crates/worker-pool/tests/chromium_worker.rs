@@ -6603,3 +6603,69 @@ async fn concurrent_popup_discovery_shares_one_page_identity() {
     );
     worker.close().await.unwrap();
 }
+
+fn headed_config(root: &std::path::Path) -> BrowserConfig {
+    BrowserConfig {
+        executable: Some(chrome_executable()),
+        profiles_dir: root.join("profiles"),
+        headless: false,
+        max_active: 1,
+        upload_roots: vec![root.to_path_buf()],
+        downloads_dir: root.join("downloads"),
+        artifacts_dir: root.join("artifacts"),
+        max_artifact_bytes: 8 * 1024 * 1024,
+        max_screenshot_dimension: 16_384,
+        max_js_result_bytes: 64 * 1024,
+        max_js_timeout_ms: 30_000,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn headless_session_launches_windowless_on_a_headed_runtime() {
+    let root = tempfile::tempdir().unwrap();
+    let factory = ChromiumWorkerFactory::new(headed_config(root.path()));
+    let session = SessionId::new();
+    factory.require_headless(&session).await.unwrap();
+    let worker = factory.launch(&session).await.unwrap();
+    let needle = format!(
+        "--user-data-dir={}",
+        root.path()
+            .join("profiles")
+            .join(session.0.to_string())
+            .display()
+    );
+    let listed = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "command="])
+        .output()
+        .unwrap();
+    let main: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| line.contains(&needle) && !line.contains("--type="))
+        .map(str::to_owned)
+        .collect();
+    worker.terminate().await.unwrap();
+    factory.finalize_session(&session).await.unwrap();
+    assert_eq!(
+        main.len(),
+        1,
+        "one browser process for the session: {main:?}"
+    );
+    assert!(
+        main[0].contains("--headless"),
+        "the session's browser runs windowless: {}",
+        main[0]
+    );
+}
+
+#[tokio::test]
+async fn headless_session_is_refused_on_a_visible_durable_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let factory = ChromiumWorkerFactory::new(headed_config(root.path()))
+        .with_durable_profile_dir(root.path().join("signed-in"));
+    let error = factory
+        .require_headless(&SessionId::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", error.message);
+}

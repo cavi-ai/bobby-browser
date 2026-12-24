@@ -1596,6 +1596,8 @@ components:
             extensionWindows: { type: boolean }
             visionNode: { type: string, minLength: 1, maxLength: 128 }
             engine: { type: string, enum: [chromium, firefox] }
+            headless: { type: boolean }
+            pageErrors: { type: boolean }
         zigzagzig: { type: boolean }
     SubmitJobRequest:
       type: object

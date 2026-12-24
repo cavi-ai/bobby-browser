@@ -391,6 +391,10 @@ impl WorkerFactory for PreferenceWorkerFactory {
         Ok(())
     }
 
+    async fn require_headless(&self, session_id: &SessionId) -> Result<(), CommandError> {
+        require_headless_on(self.factories.iter(), session_id).await
+    }
+
     async fn release_session(&self, session_id: &SessionId) {
         let mut launched = self.launched.lock().await;
         if let Some(factory) = launched.get(session_id).cloned() {
@@ -399,6 +403,21 @@ impl WorkerFactory for PreferenceWorkerFactory {
         }
         self.launching.lock().await.remove(session_id);
     }
+}
+
+/// Succeeds when any factory accepts; otherwise returns the last refusal.
+async fn require_headless_on<'a>(
+    factories: impl Iterator<Item = &'a Arc<dyn WorkerFactory>>,
+    session_id: &SessionId,
+) -> Result<(), CommandError> {
+    let mut refusal = None;
+    for factory in factories {
+        match factory.require_headless(session_id).await {
+            Ok(()) => return Ok(()),
+            Err(error) => refusal = Some(error),
+        }
+    }
+    Err(refusal.unwrap_or_else(|| policy_error("no Chromium worker can launch a headless session")))
 }
 
 fn replacement_timeout_error() -> CommandError {
@@ -504,6 +523,16 @@ impl WorkerFactory for SelectedWorkerFactory {
             registration.factory.finalize_session(session_id).await?;
         }
         Ok(())
+    }
+
+    async fn require_headless(&self, session_id: &SessionId) -> Result<(), CommandError> {
+        let chromium = self
+            .selector
+            .registrations
+            .iter()
+            .filter(|registration| registration.engine == BrowserEngine::Chromium)
+            .map(|registration| &registration.factory);
+        require_headless_on(chromium, session_id).await
     }
 
     async fn shutdown(&self) {

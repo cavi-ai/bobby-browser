@@ -410,6 +410,20 @@ pub(crate) fn intent_submit_and_verify_schema() -> (Value, Vec<&'static str>) {
     )
 }
 
+pub(crate) fn workflow_save_schema() -> (Value, Vec<&'static str>) {
+    (
+        json!({
+            "workflowId": id(),
+            "sessionId": id(),
+            "pageId": id(),
+            "name": string(1, 64),
+            "description": string(1, 512),
+            "inputs": {"type":"object","maxProperties":24}
+        }),
+        vec!["sessionId", "name"],
+    )
+}
+
 pub(crate) fn workflow_run_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
@@ -474,6 +488,18 @@ pub(crate) fn navigate_schema() -> (Value, Vec<&'static str>) {
 }
 
 pub(crate) fn network_log_schema() -> (Value, Vec<&'static str>) {
+    (
+        json!({
+            "workflowId": id(),
+            "sessionId": id(),
+            "pageId": id(),
+            "clear": {"type":"boolean"}
+        }),
+        vec!["sessionId", "pageId"],
+    )
+}
+
+pub(crate) fn page_health_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
             "workflowId": id(),
@@ -589,6 +615,7 @@ pub(crate) fn session_create_schema() -> (Value, Vec<&'static str>) {
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
                     "extensionWindows":{"type":"boolean"},
+                    "headless":{"type":"boolean","description":"Run this session's Chromium windowless."},"pageErrors":{"type":"boolean","description":"Record console errors on Chromium (detectable)."},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),
@@ -725,6 +752,7 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
                     "extensionWindows":{"type":"boolean"},
+                    "headless":{"type":"boolean","description":"Run this session's Chromium windowless."},"pageErrors":{"type":"boolean","description":"Record console errors on Chromium (detectable)."},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),
@@ -880,6 +908,9 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("workflow_run", "inputs") => "Its inputs.",
         ("workflow_run", "runId") => "File workflow only. Prior run on this connection.",
         ("workflow_run", "from") => "File step to resume after verifying earlier effects.",
+        ("workflow_save", "name") => "File name without .json.",
+        ("workflow_save", "description") => "One line for bobby://workflows.",
+        ("workflow_save", "inputs") => "Input name to the value it stands for.",
         ("intent_enter_code", "code") => "The code. Spaces and dashes are ignored.",
         ("intent_enter_code", "hints") => "Names the code field; omit to use the one the page shows.",
         ("intent_enter_code", "submit") => "Press the step's submit control; default true.",
@@ -2329,6 +2360,10 @@ fn primitive_commands() -> Vec<Value> {
             object(json!({"clear":{"type":"boolean"}}), &[]),
         ),
         tagged_input(
+            "pageHealth",
+            object(json!({"clear":{"type":"boolean"}}), &[]),
+        ),
+        tagged_input(
             "emulate",
             object(
                 json!({
@@ -2488,7 +2523,7 @@ fn target_spec() -> Value {
 }
 
 fn wait_conditions() -> Vec<Value> {
-    vec![
+    let mut leaves = vec![
         tagged_fields(
             "element",
             json!({"target":{"$ref":"#/$defs/TargetSpec"},"state":{"type":"string","enum":["attached","detached","visible","hidden","enabled","disabled"]}}),
@@ -2525,7 +2560,14 @@ fn wait_conditions() -> Vec<Value> {
             }),
             &["idleMs", "maxInFlight"],
         ),
-    ]
+    ];
+    let all = tagged_fields(
+        "all",
+        json!({"conditions":{"type":"array","minItems":1,"maxItems":types::MAX_WAIT_CONDITIONS,"items":{"oneOf":leaves.clone()}}}),
+        &["conditions"],
+    );
+    leaves.push(all);
+    leaves
 }
 
 fn network_resource_type() -> Value {
@@ -2765,6 +2807,24 @@ fn evidence_variants() -> Vec<Value> {
                 "entries":{"type":"integer","minimum":0,"maximum":512}
             }),
             &["artifactId", "mediaType", "bytes", "sha256", "entries"],
+        ),
+        tagged_fields(
+            "pageHealth",
+            json!({
+                "entries":array(json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{
+                        "kind":{"type":"string","enum":["consoleError","exception","requestFailed","httpError"]},
+                        "message":string(0, 1216),
+                        "source":string(0, 8196),
+                        "count":{"type":"integer","minimum":1}
+                    },
+                    "required":["kind","message","count"]
+                }), 64),
+                "dropped":{"type":"integer","minimum":0},
+                "pageDerived":{"type":"boolean","const":true}
+            }),
+            &["entries"],
         ),
         tagged_fields(
             "pdfArtifact",
@@ -3039,6 +3099,7 @@ fn session_state() -> Value {
                     "humanize":{"type":"boolean"},
                     "passwordManager":{"type":"boolean"},
                     "extensionWindows":{"type":"boolean"},
+                    "headless":{"type":"boolean","description":"Run this session's Chromium windowless."},"pageErrors":{"type":"boolean","description":"Record console errors on Chromium (detectable)."},
                     "visionNode":string(1, 128),
                     "engine":session_engine()
                 }),

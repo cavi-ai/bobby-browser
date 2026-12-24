@@ -18,11 +18,11 @@ export interface StorageIntegrityIssue { store: "commandIdempotency" | "lifecycl
 /** A session that ended when its runtime stopped, with the pages it held. */
 export interface LostSession { sessionId: string; pageIds: string[]; }
 export interface RuntimeInfo { engineScope?: "chromium" | "firefox" | "webKit"; storageIntegrity?: StorageIntegrityIssue[]; /** Sessions the previous runtime held when it stopped. */ lostSessions?: LostSession[]; version: string; capabilities: string[]; active_sessions: number; queued_jobs: number; uptime_ms: number; visionProposeBudgetMs?: number; /** Process-local operational metrics; nested counters stay opaque to this contract. */ operationalMetrics?: Record<string, JsonValue>; /** Present when a vision provider is configured. */ providerHealth?: ProviderHealthSnapshot[]; }
-export interface SessionState { id: Id; profile: string; proxy: string | null; page_ids: Id[]; created_at: string; last_used_at: string; execution_policy: { javascriptEvaluation: boolean; visionAssist: boolean; fingerprint: boolean; humanize: boolean; passwordManager: boolean; extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session. */ engine?: "chromium" | "firefox" }; /** Present iff true: a godmode session running the ZigZagZig recovery ladder. */ zigzagzig?: boolean; }
+export interface SessionState { id: Id; profile: string; proxy: string | null; page_ids: Id[]; created_at: string; last_used_at: string; execution_policy: { javascriptEvaluation: boolean; visionAssist: boolean; fingerprint: boolean; humanize: boolean; passwordManager: boolean; extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session. */ engine?: "chromium" | "firefox"; headless?: boolean; pageErrors?: boolean }; /** Present iff true: a godmode session running the ZigZagZig recovery ladder. */ zigzagzig?: boolean; }
 export type PageMode = "Document" | "Interactive" | "Render";
 export interface PageState { id: Id; session_id: Id; url: string | null; mode: PageMode; ready_state: string; pending_requests: number; }
 /** Session execution policy. Omitted fields default to denied. */
-export interface ExecutionPolicy { javascriptEvaluation?: boolean; visionAssist?: boolean; fingerprint?: boolean; humanize?: boolean; passwordManager?: boolean; /** Read and press windows opened by the extensions the operator listed for this browser. */ extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session; omitted uses the runtime's default. */ engine?: "chromium" | "firefox"; }
+export interface ExecutionPolicy { javascriptEvaluation?: boolean; visionAssist?: boolean; fingerprint?: boolean; humanize?: boolean; passwordManager?: boolean; /** Read and press windows opened by the extensions the operator listed for this browser. */ extensionWindows?: boolean; visionNode?: string; /** Browser engine for this session; omitted uses the runtime's default. */ engine?: "chromium" | "firefox"; /** Run this session's Chromium windowless with a disposable profile. */ headless?: boolean; /** Record console errors and uncaught exceptions on Chromium. */ pageErrors?: boolean; }
 export interface CreateSessionRequest { profile: string; proxy: string | null; executionPolicy?: ExecutionPolicy; /** Godmode session: every capability on + the ZigZagZig recovery ladder on every page-bound command. */ zigzagzig?: boolean; }
 export interface OpenPageRequest { session_id: Id; }
 
@@ -105,6 +105,8 @@ export type WaitCondition =
   | { kind: "text" | "value"; target: TargetSpec; matcher: TextMatch }
   | { kind: "url"; matcher: TextMatch }
   | { kind: "document"; ready: "commit" | "domContentLoaded" | "interactive" | "networkIdle" }
+  /** Holds when every listed condition, 1 to 16 and not nested, holds in the same poll. */
+  | { kind: "all"; conditions: WaitCondition[] }
   | {
       kind: "networkQuiet";
       idleMs: number;
@@ -182,6 +184,7 @@ export type Evidence =
   | { kind: "dialog"; dialogType: string; message: string; action: "accept" | "dismiss" }
   | { kind: "emulation"; viewport: ViewportSize | null; geolocation: GeolocationCoordinates | null }
   | { kind: "harArtifact"; artifactId: string; mediaType: string; bytes: number; sha256: string; entries: number }
+  | { kind: "pageHealth"; entries: PageHealthEntry[]; dropped?: number; pageDerived?: true }
   | { kind: "intentExecution"; record: ExecutionRecord }
   | { kind: "humanization"; engine: string; actions: number; synthesizedMs: number }
   | { kind: "extraction"; field: string; value?: string; resolutionPath: IntentResolutionPath; errorCode?: CommandErrorCode };
@@ -218,6 +221,8 @@ export interface GetCookiesCommand { urls?: string[] }
 export interface SetCookiesCommand { cookies: SetCookieParam[] }
 export interface DeleteCookiesCommand { urls?: string[]; names?: string[] }
 export interface NetworkLogCommand { clear?: boolean; }
+export interface PageHealthCommand { clear?: boolean; }
+export interface PageHealthEntry { kind: "consoleError" | "exception" | "requestFailed" | "httpError"; message: string; source?: string; count: number; }
 export interface EmulateCommand { viewport?: ViewportSize | null; geolocation?: GeolocationCoordinates | null; mobile?: boolean | null; }
 export interface HandleDialogCommand { action: "accept" | "dismiss"; timeoutMs?: number | null; }
 export interface PrintToPdfCommand { landscape?: boolean; printBackground?: boolean; scale?: number | null; pageRanges?: string | null }
@@ -313,6 +318,7 @@ export type PrimitiveCommand =
   | { kind: "setCookies"; input: SetCookiesCommand }
   | { kind: "deleteCookies"; input: DeleteCookiesCommand }
   | { kind: "networkLog"; input: NetworkLogCommand }
+  | { kind: "pageHealth"; input: PageHealthCommand }
   | { kind: "emulate"; input: EmulateCommand }
   | { kind: "handleDialog"; input: HandleDialogCommand }
   | { kind: "printToPdf"; input: PrintToPdfCommand }
