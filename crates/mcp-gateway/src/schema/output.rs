@@ -200,6 +200,9 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
             {
                 let mut properties = command_outcome_properties();
                 merge_properties(&mut properties, json!({"workflowId": id()}));
+                if crate::catalog::is_page_derived(name) {
+                    properties["pageDerived"] = json!({"const":true});
+                }
                 properties
             },
             &["status", "commandId", "workflowId"],

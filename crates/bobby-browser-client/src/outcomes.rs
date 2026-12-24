@@ -731,6 +731,7 @@ impl Evidence {
                 | Self::AccessibilitySnapshot { .. }
                 | Self::FormSnapshot { .. }
                 | Self::CodeEntry { .. }
+                | Self::KeyPress { .. }
                 | Self::StructuredExtraction { .. }
                 | Self::OutcomeReading { .. }
         )
@@ -811,6 +812,7 @@ pub fn annotate_page_derived_evidence(outcome: &mut serde_json::Value) {
                 "inspection"
                     | "accessibilitySnapshot"
                     | "formSnapshot"
+                    | "keyPress"
                     | "structuredExtraction"
                     | "outcomeReading"
             )

@@ -394,32 +394,55 @@ impl crate::InputEngine for ChromiumWorker {
         if is_extension_page(&page).await {
             return Err(extension_page_refusal(&page, "press keys in").await);
         }
-        let resolved = match &command.target {
-            Some(target) => {
-                let resolved = self
-                    .resolve_target(page_id, &page, "", Some(target))
-                    .await?;
-                if !resolved.focus(&page).await? {
-                    return Err(driver_error(
-                        ErrorCode::InvalidRequest,
-                        "target cannot take focus",
-                    ));
+        let held = ordered_modifiers(&command.modifiers);
+        let prepare = async {
+            let resolved = match &command.target {
+                Some(target) => {
+                    let resolved = self
+                        .resolve_target(page_id, &page, "", Some(target))
+                        .await?;
+                    if !resolved.focus(&page).await? {
+                        return Err(driver_error(
+                            ErrorCode::InvalidRequest,
+                            "target cannot take focus",
+                        ));
+                    }
+                    Some(resolved)
                 }
-                Some(resolved)
+                None => None,
+            };
+            let front = self.bring_page_to_front(&page).await;
+            let session = resolved
+                .as_ref()
+                .map_or(&page, |target| target.execution_page(&page));
+            for (index, modifier) in held.iter().enumerate() {
+                use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType;
+                let mask = modifier_mask(&held[..=index]);
+                let stroke = modifier_stroke(*modifier);
+                dispatch_stroke(session, DispatchKeyEventType::RawKeyDown, &stroke, mask).await?;
             }
-            None => None,
+            Ok((resolved, front))
         };
-        let _front = self.bring_page_to_front(&page).await;
+        // A dialog already open, or raised by focus or a modifier, prevents
+        // the requested key from being dispatched. Leave it for handleDialog.
+        let (resolved, _front) = tokio::select! {
+            biased;
+            _ = self.wait_for_pending_dialog(page_id) => return Err(key_blocked_by_dialog()),
+            ready = prepare => ready?,
+        };
+        if self.pending_dialogs.lock().await.contains_key(page_id) {
+            return Err(key_blocked_by_dialog());
+        }
         let session = resolved
             .as_ref()
             .map_or(&page, |resolved| resolved.execution_page(&page));
         let press = async {
-            dispatch_key(session, command).await?;
+            dispatch_key(session, &command.key, &held).await?;
             // The key is already pressed: a page it navigated away has no
             // focused control to report, and that is not a failed press.
-            let focused = match &resolved {
-                Some(resolved) => resolved.focused_control(&page).await,
-                None => page_focused_control(&page).await,
+            let focused = match self.browser_handle().await {
+                Ok(browser) => page_focused_control(&page, &browser).await,
+                Err(error) => Err(error),
             };
             Ok::<_, CommandError>(focused.unwrap_or_else(|error| {
                 tracing::debug!(?error, "focused control unreadable after a key press");
@@ -522,18 +545,23 @@ fn dialog_opened_evidence((kind, message): &(String, String)) -> Evidence {
     }
 }
 
-/// Presses the held modifiers, then the key, and releases them in reverse.
-async fn dispatch_key(page: &Page, command: &types::PressKeyCommand) -> Result<(), CommandError> {
+fn key_blocked_by_dialog() -> CommandError {
+    driver_error(
+        ErrorCode::VerificationFailed,
+        "a dialog blocked the key before dispatch; handle the dialog first",
+    )
+}
+
+/// Presses the main key, then releases it and the held modifiers in reverse.
+async fn dispatch_key(
+    page: &Page,
+    key: &types::Key,
+    held: &[types::ClickModifier],
+) -> Result<(), CommandError> {
     use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType;
 
-    let held = ordered_modifiers(&command.modifiers);
-    for (index, modifier) in held.iter().enumerate() {
-        let mask = modifier_mask(&held[..=index]);
-        let stroke = modifier_stroke(*modifier);
-        dispatch_stroke(page, DispatchKeyEventType::RawKeyDown, &stroke, mask).await?;
-    }
-    let mask = modifier_mask(&held);
-    let stroke = key_stroke(&command.key, &held);
+    let mask = modifier_mask(held);
+    let stroke = key_stroke(key, held);
     let press = if stroke.text.is_some() {
         DispatchKeyEventType::KeyDown
     } else {

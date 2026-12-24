@@ -2690,6 +2690,7 @@ fn evidence_variants() -> Vec<Value> {
             "keyPress",
             json!({
                 "key":string(1, 16),
+                "pageDerived":{"type":"boolean","const":true},
                 "modifiers":{
                     "type":"array", "maxItems":4,
                     "items":{"type":"string","enum":["shift","ctrl","alt","meta"]}

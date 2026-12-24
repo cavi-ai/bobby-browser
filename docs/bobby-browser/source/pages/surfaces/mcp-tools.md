@@ -90,7 +90,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `page_list` | `browser:mutate` | List a session's pages |
 | `page_open` | `page:write` (+ `browser:mutate` with `url`) | Open a page, optionally navigating |
 | `pdf` | `browser:mutate` | Print a page to a PDF artifact |
-| `press_key` | `browser:mutate` | Press a named key or one character, with optional modifiers, on a target or the focused control; the result names the focused control |
+| `press_key` | `browser:mutate` | Press a named key or one character, with optional modifiers, and return the focused control. On Firefox, activate a background tab with `page_activate` first. |
 | `recovery_status` | `recovery:read` | Read a workflow's checkpoint and receipts |
 | `runtime_info` | `session:read` | Runtime version, active sessions, sessions lost when the previous runtime stopped (`lostSessions`), credential expiry |
 | `screenshot` | `browser:mutate` (+ `file:download` with `saveAs`) | Capture an artifact and optionally write it to the downloads directory |

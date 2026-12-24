@@ -323,7 +323,7 @@ tools! {
         phases: VERIFY, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
     press_key { order: 49, title: "Press key", description: "Press Tab, Enter, Escape, Backspace, Delete, Space, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Insert, F1-F12 or one character, with modifiers, on a target or the focused control. Returns the focused control. On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: press_key_schema, args: PressKeyArgs,
-        phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
+        phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, false) }
     recovery_status { order: 40, title: "Recovery status", description: "Read a workflow's checkpoint and recovery receipts without attempting recovery, by workflowId or workflowHandle, or pass sessionId to list that session's recoverable workflows newest-first. Pass exactly one. Requires recovery:read.",
         capabilities: &[types::Capability::RecoveryRead], operation: Some(types::InterfaceOperation::ReadCheckpoint), schema: recovery_status_schema, args: RecoveryStatusArgs,
         phases: VERIFY, scope: Workflow, group: Workflow, hints: (true, false, false, false) }

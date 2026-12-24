@@ -1538,13 +1538,17 @@ fn page_provenance_projection_marks_only_derived_evidence() {
         {"kind": "inspection", "text": "untrusted page text"},
         {"kind": "structuredExtraction", "value": {"x": 1}},
         {"kind": "browserExecution", "engine": "firefox"},
-        {"kind": "outcomeReading", "outcome": "rejected", "message": "untrusted page text", "confidence": 0.9}
+        {"kind": "outcomeReading", "outcome": "rejected", "message": "untrusted page text", "confidence": 0.9},
+        {"kind": "keyPress", "key": "Tab", "focused": {"tag": "button", "name": "untrusted page text"}}
     ]});
     types::annotate_page_derived_evidence(&mut outcome);
     assert_eq!(outcome["evidence"][0]["pageDerived"], true);
     assert_eq!(outcome["evidence"][1]["pageDerived"], true);
     assert!(outcome["evidence"][2].get("pageDerived").is_none());
     assert_eq!(outcome["evidence"][3]["pageDerived"], true);
+    assert_eq!(outcome["evidence"][4]["pageDerived"], true);
+    let press: Evidence = serde_json::from_value(outcome["evidence"][4].clone()).unwrap();
+    assert!(press.page_derived());
 }
 
 #[test]

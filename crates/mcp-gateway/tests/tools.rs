@@ -2794,6 +2794,10 @@ async fn press_key_submits_the_key_command() {
         .flatten()
         .find(|item| item["kind"] == "keyPress")
         .unwrap_or_else(|| panic!("no keyPress evidence: {pressed}"));
+    assert_eq!(outcome["pageDerived"], true, "{outcome}");
+    assert_eq!(evidence["pageDerived"], true, "{evidence}");
+    let schema = mcp_gateway::output_schema_for_test("press_key");
+    assert_eq!(schema["properties"]["pageDerived"]["const"], true);
     assert_eq!(evidence["key"], "Tab", "{evidence}");
     assert_eq!(evidence["modifiers"], json!(["shift"]), "{evidence}");
     assert_eq!(

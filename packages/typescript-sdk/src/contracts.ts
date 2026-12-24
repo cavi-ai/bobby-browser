@@ -173,7 +173,7 @@ export type Evidence =
   | { kind: "formValidation"; issues: FormValidationIssue[] }
   | { kind: "codeEntry"; fields: FormControlTarget[]; codeLength?: number; destinationHint?: string }
   | { kind: "controlAction"; action: ControlActionEvidence }
-  | { kind: "keyPress"; key: string; modifiers?: ClickModifier[]; focused?: FocusedControl }
+  | { kind: "keyPress"; key: string; modifiers?: ClickModifier[]; focused?: FocusedControl; pageDerived?: true }
   | { kind: "structuredExtraction"; pageId: Id; value: JsonValue; truncated: boolean; pageDerived?: true }
   | { kind: "challengeDetection"; confidence: number; detection: ChallengeDetection | null; priorKind?: string }
   | { kind: "outcomeReading"; outcome: PageOutcome; message?: string; confidence: number; pageDerived?: true }

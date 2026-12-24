@@ -111,7 +111,7 @@ function evidenceFixtures(): Evidence[] {
     { kind: "formValidation", issues: [{ controlId: "email", controlKind: "email", accessibleName: "Email", target: null, validity: { willValidate: true, valid: false, flags: ["valueMissing"], message: "Required", describedBy: [] } }] },
     { kind: "codeEntry", fields: [{ role: "textbox", accessibleName: "Verification code" }], codeLength: 6, destinationHint: "We sent a code to a***@example.test" },
     { kind: "controlAction", action: { operation: "setChecked", target: { role: "checkbox", accessibleName: "Business" }, state: { kind: "checked", checked: true }, validity: { willValidate: true, valid: true }, nodeReplaced: false, revealedControls: [{ controlKind: "text", accessibleName: "Company", target: { role: "textbox", accessibleName: "Company" } }] } },
-    { kind: "keyPress", key: "Tab", modifiers: ["shift"], focused: { tag: "input", role: "textbox", name: "Email" } },
+    { kind: "keyPress", key: "Tab", modifiers: ["shift"], focused: { tag: "input", role: "textbox", name: "Email" }, pageDerived: true },
     { kind: "structuredExtraction", pageId: ID, value: { title: "Example" }, truncated: false, pageDerived: true },
     { kind: "challengeDetection", confidence: 0.9, detection: { challenge_type: "recaptchaV2Checkbox", confidence: 0.8, region: { x: 1, y: 2, width: 3, height: 4 }, blocking: true, hints: { target_field_purpose: "Verify", instruction_text: "Check the box" } }, priorKind: "recaptchaV2Checkbox" },
     { kind: "challengeDetection", confidence: 0.9, detection: { challenge_type: "turnstile", confidence: 0.8, blocking: true } },
@@ -166,7 +166,7 @@ test("evidence fixtures cover every Rust wire variant and field", () => {
     const expected = ["kind", ...fields.map((field) => field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()))].sort();
     const fixtures = evidenceFixtures().filter((evidence) => evidence.kind === kind);
     if (fixtures.some((evidence) => "pageDerived" in evidence)) {
-      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "structuredExtraction", "outcomeReading"].includes(kind));
+      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "keyPress", "structuredExtraction", "outcomeReading"].includes(kind));
       assert.ok(fixtures.every((evidence) => !("pageDerived" in evidence) || evidence.pageDerived === true));
     }
     // pageDerived is additive transport provenance, not a Rust enum field.

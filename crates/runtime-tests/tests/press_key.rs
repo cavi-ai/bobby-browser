@@ -9,7 +9,7 @@ use sdk_core::RuntimeService;
 use test_site::{FixtureSite, Route};
 use types::{
     AttemptId, ClickModifier, CommandEnvelope, CommandId, CommandOutcome, CreateSessionRequest,
-    DialogAction, Evidence, FocusedControl, HandleDialogCommand, InspectCommand, Key,
+    DialogAction, ErrorCode, Evidence, FocusedControl, HandleDialogCommand, InspectCommand, Key,
     NavigateCommand, OpenPageRequest, PressKeyCommand, PrimitiveCommand, RuntimeCommand,
     TargetSpec, WaitUntil, WorkflowId,
 };
@@ -24,6 +24,9 @@ const KEYS: &str = r#"<!doctype html><title>Keys</title>
 <label><input type="radio" name="plan" value="team"> Team</label>
 </fieldset>
 <button id="delete">Delete</button>
+<button id="next">Next</button>
+<iframe title="Details" srcdoc="<input aria-label='City'><input aria-label='Country'>"></iframe>
+<input id="after" aria-label="After frame">
 <p id="log"></p>
 <script>
 const log = (entry) => { document.getElementById("log").textContent = entry; };
@@ -35,7 +38,12 @@ for (const radio of document.querySelectorAll("input[name=plan]"))
 document.getElementById("delete").addEventListener("click", () => {
   log("deleted:" + confirm("Delete?"));
 });
+document.getElementById("next").addEventListener("click", () => {
+  log("clicked:next");
+  document.getElementById("after").focus();
+});
 document.addEventListener("keydown", (event) => {
+  if (event.target.id === "after" && event.key === "Control") confirm("Modifier?");
   if (event.key === "Escape") log("panel:closed");
   if (event.key === "k" && event.ctrlKey) {
     event.preventDefault();
@@ -61,10 +69,29 @@ fn target(role: &str, name: &str) -> Option<TargetSpec> {
 }
 
 fn press(key: &str, modifiers: Vec<ClickModifier>, target: Option<TargetSpec>) -> PrimitiveCommand {
-    PrimitiveCommand::PressKey(PressKeyCommand {
+    PrimitiveCommand::PressKey(key_command(key, modifiers, target))
+}
+
+fn key_command(
+    key: &str,
+    modifiers: Vec<ClickModifier>,
+    target: Option<TargetSpec>,
+) -> PressKeyCommand {
+    PressKeyCommand {
         key: Key::parse(key).unwrap(),
         modifiers,
         target,
+    }
+}
+
+fn country() -> Option<TargetSpec> {
+    Some(TargetSpec {
+        css: Some("input[aria-label=Country]".into()),
+        frame_path: vec![Box::new(TargetSpec {
+            css: Some("iframe".into()),
+            ..Default::default()
+        })],
+        ..Default::default()
     })
 }
 
@@ -167,7 +194,7 @@ async fn keys_move_focus_change_controls_and_reach_page_handlers() {
         .unwrap();
 
     let submit = |command: PrimitiveCommand| {
-        runtime.submit(CommandEnvelope {
+        Box::pin(runtime.submit(CommandEnvelope {
             schema_version: CommandEnvelope::SCHEMA_VERSION,
             command_id: CommandId::new(),
             workflow_id: WorkflowId::new(),
@@ -176,7 +203,7 @@ async fn keys_move_focus_change_controls_and_reach_page_handlers() {
             page_id: Some(page.id.clone()),
             deadline: types::WireTimestamp::now() + Duration::from_secs(30),
             command: RuntimeCommand::Primitive(command),
-        })
+        }))
     };
     let read_log = || {
         submit(PrimitiveCommand::Inspect(InspectCommand {
@@ -243,5 +270,105 @@ async fn keys_move_focus_change_controls_and_reach_page_handlers() {
     );
     assert_eq!(inspected_text(&completed(read_log().await)), "deleted:true");
 
+    let evidence = completed(submit(press("Tab", vec![], target("button", "Next"))).await);
+    assert_eq!(focused_name(&evidence), Some("City"));
+    let evidence = completed(submit(press("Tab", vec![], None)).await);
+    assert_eq!(focused_name(&evidence), Some("Country"));
+    let evidence = completed(submit(press("Tab", vec![], country())).await);
+    assert_eq!(focused_name(&evidence), Some("After frame"));
+
+    let interrupted = submit(press("k", vec![ClickModifier::Ctrl], None)).await;
+    assert!(
+        matches!(&interrupted,
+            CommandOutcome::Failed { error, evidence, .. } | CommandOutcome::NeedsReconciliation { error, evidence, .. }
+            if error.code == ErrorCode::VerificationFailed && !evidence.iter().any(|item| matches!(item, Evidence::KeyPress { .. }))
+        ),
+        "{interrupted:?}"
+    );
+    completed(
+        submit(PrimitiveCommand::HandleDialog(HandleDialogCommand {
+            action: DialogAction::Dismiss,
+            timeout_ms: None,
+        }))
+        .await,
+    );
+    assert_eq!(inspected_text(&completed(read_log().await)), "deleted:true");
+
     runtime.sessions.delete(&session.id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Firefox and paired test profile"]
+async fn firefox_press_key_respects_exact_target_ordinals_and_tracks_frame_focus() {
+    let config = runtime_tests::InstalledFirefoxConfig::from_env().unwrap();
+    runtime_tests::with_installed_firefox_worker(config, |worker| {
+        Box::pin(async move {
+            let server = FixtureSite::spawn(vec![("/keys", Route::Html(KEYS.into()))]).await;
+            let page = types::PageId::new();
+            worker_pool::tabs_or_default(worker.tabs())
+                .open_page(page.clone())
+                .await?;
+            worker_pool::navigation_or_default(worker.navigation())
+                .navigate(
+                    &page,
+                    &NavigateCommand {
+                        url: server.url("/keys"),
+                        wait_until: WaitUntil::Interactive,
+                        timeout_ms: 30_000,
+                    },
+                )
+                .await?;
+            let input = worker_pool::input_or_default(worker.input());
+            let button = |ordinal| {
+                Some(TargetSpec {
+                    css: Some("button".into()),
+                    ordinal,
+                    ..Default::default()
+                })
+            };
+            let tab = |target| key_command("Tab", vec![], target);
+            let ambiguous = input
+                .press_key(&page, &tab(button(None)))
+                .await
+                .unwrap_err();
+            assert_eq!(ambiguous.code, ErrorCode::TargetAmbiguous);
+            let missing = input
+                .press_key(&page, &tab(button(Some(2))))
+                .await
+                .unwrap_err();
+            assert_eq!(missing.code, ErrorCode::TargetNotFound);
+            let enter = key_command("Enter", vec![], button(Some(1)));
+            for command in [&enter, &tab(None)] {
+                let inactive = input.press_key(&page, command).await.unwrap_err();
+                assert_eq!(inactive.code, ErrorCode::InvalidRequest);
+                assert!(inactive.message.contains("activate"), "{inactive:?}");
+            }
+            worker_pool::tabs_or_default(worker.tabs())
+                .activate_page(&types::ActivatePageCommand {
+                    page_id: page.clone(),
+                })
+                .await?;
+            let evidence = input.press_key(&page, &enter).await?;
+            let log = worker_pool::observation_or_default(worker.observation())
+                .inspect(
+                    &page,
+                    &InspectCommand {
+                        selector: Some("#log".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(inspected_text(&log), "clicked:next");
+            assert_eq!(focused_name(&evidence), Some("After frame"));
+            let evidence = input.press_key(&page, &tab(button(Some(1)))).await?;
+            assert_eq!(focused_name(&evidence), Some("City"));
+            let evidence = input.press_key(&page, &tab(None)).await?;
+            assert_eq!(focused_name(&evidence), Some("Country"));
+            let evidence = input.press_key(&page, &tab(country())).await?;
+            assert_eq!(focused_name(&evidence), Some("After frame"));
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
 }

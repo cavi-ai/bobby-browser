@@ -515,33 +515,6 @@ impl ResolvedTarget {
         .await
     }
 
-    /// The control holding focus in the target's document.
-    pub(crate) async fn focused_control(
-        &self,
-        page: &Page,
-    ) -> Result<Option<FocusedControl>, CommandError> {
-        let script = dom_engine::focused_control_function();
-        let text = if let Some(element) = &self.native {
-            let value = element
-                .call_js_fn_by_value(
-                    format!("function() {{ return ({script})(this.ownerDocument); }}"),
-                    false,
-                )
-                .await
-                .map_err(cdp_error)?;
-            serde_json::from_value(value)
-                .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))?
-        } else {
-            let expression = scoped_expression(
-                &self.locator.scope,
-                &self.locator.shadow_hosts,
-                &format!("return ({script})(root.ownerDocument||root);"),
-            )?;
-            eval_scoped(self.execution_page(page), &self.locator.scope, expression).await?
-        };
-        decode_focused_control(text)
-    }
-
     /// Presses Escape on another focused, expanded control outside a dialog.
     /// Returns whether Escape was sent so the caller can check the new state.
     pub async fn close_foreign_popup(&self, page: &Page) -> Result<bool, CommandError> {
@@ -1205,18 +1178,52 @@ pub async fn resolve_target(
     resolve_target_with_visibility(page_id, page, selector, target, true, browser).await
 }
 
-/// The control holding focus in the page's top document.
+/// Follow focus from the top after dispatch. Tab can leave the target frame.
 pub(crate) async fn page_focused_control(
     page: &Page,
+    browser: &BrowserHandle,
 ) -> Result<Option<FocusedControl>, CommandError> {
     let script = dom_engine::focused_control_function();
-    decode_focused_control(evaluate_in_context(page, None, format!("({script})(document)")).await?)
-}
-
-fn decode_focused_control(text: Option<String>) -> Result<Option<FocusedControl>, CommandError> {
-    text.map(|text| serde_json::from_str(&text))
-        .transpose()
-        .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))
+    let mut session = page.clone();
+    let mut context_id = None;
+    for _ in 0..=MAX_TARGET_PATH_DEPTH {
+        let mut params = EvaluateParams::new(format!("({script})(document, frame => frame)"));
+        params.context_id = context_id;
+        params.return_by_value = Some(false);
+        let result = session.evaluate(params).await.map_err(cdp_error)?;
+        let Some(id) = result.object().object_id.clone() else {
+            return result
+                .value()
+                .and_then(serde_json::Value::as_str)
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error));
+        };
+        let owner = session
+            .execute(
+                DescribeNodeParams::builder()
+                    .object_id(id.clone())
+                    .depth(0)
+                    .build(),
+            )
+            .await;
+        let _ = session.execute(ReleaseObjectParams::new(id)).await;
+        let Some(frame) = owner.map_err(cdp_error)?.result.node.frame_id else {
+            return Ok(None);
+        };
+        let Some((frame, child)) = frame_session(&session, Some(browser), frame).await? else {
+            return Ok(None);
+        };
+        session = child;
+        context_id = session
+            .frame_execution_context(frame)
+            .await
+            .map_err(cdp_error)?;
+        if context_id.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// The select-all shortcut, Cmd+A on macOS and Ctrl+A elsewhere. The editing

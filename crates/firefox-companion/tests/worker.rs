@@ -5921,6 +5921,7 @@ async fn type_text_with_mismatched_expected_url_fails_before_any_native_input() 
 async fn press_key_sends_the_chord_and_reports_the_focused_control() {
     let bidi = FakeBidi::new(vec![
         Ok(json!({"context": "context-1"})),
+        Ok(json!({"result": {"type": "boolean", "value": true}})),
         Ok(json!({})),
         Ok(json!({"result": {
             "type": "string",
