@@ -14,6 +14,7 @@ fn feature_support_distinguishes_engine_specific_options() {
             EngineFeature::ClippedScreenshot,
             EngineFeature::HttpOnlyCookieWrite,
             EngineFeature::HttpOnlyCookieDelete,
+            EngineFeature::EmulatedMedia,
             EngineFeature::NetworkQuiet,
             EngineFeature::JavaScriptEvaluation,
         ]

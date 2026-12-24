@@ -1389,12 +1389,12 @@ serialized command; anything else fails `verificationFailed`.
 
 ## Engine support
 
-`setFocusEmulation` and `setEmulatedMedia` are implemented by the Chromium
-worker only (`crates/worker-pool/src/chromium.rs`). Every other worker keeps
-the `BrowserWorker` default, which refuses with `browserCommandFailed`
-("browser primitive is not supported by this worker",
-`crates/worker-pool/src/lib.rs`), so on a Firefox session neither is a
-retryable failure -- use a named tool instead. `clickAndWaitForPopup` and
+`setFocusEmulation` is implemented by the Chromium worker only. Firefox
+refuses it with `browserCommandFailed` and does not change the page.
+`setEmulatedMedia` is implemented on Chromium and Firefox. Firefox accepts
+`screen` media and the `prefers-color-scheme` feature through
+`emulation.setMediaFeaturesOverride`; print media and other features fail
+with `invalidRequest`. `clickAndWaitForPopup` and
 `clickAndWaitForDownload` are implemented on both Chromium
 (`crates/worker-pool/src/chromium.rs`) and Firefox
 (`crates/firefox-companion/src/worker.rs`). `networkQuiet` waits are
