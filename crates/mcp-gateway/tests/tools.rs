@@ -2422,6 +2422,15 @@ async fn form_snapshot_is_a_read_only_page_tool() {
         .expect("page readers can discover form_snapshot");
     assert_eq!(snapshot["inputSchema"]["required"], json!([]));
     assert_advertised_scope(snapshot, json!({}), false);
+    let validator = jsonschema::validator_for(&snapshot["inputSchema"]).unwrap();
+    let mut scope = json!({"workflowId":"10000000-0000-4000-8000-000000000003"});
+    assert!(
+        !validator.is_valid(&scope),
+        "workflowId alone is not a page scope"
+    );
+    scope["sessionId"] = json!("10000000-0000-4000-8000-000000000001");
+    scope["pageId"] = json!("10000000-0000-4000-8000-000000000002");
+    assert!(validator.is_valid(&scope), "{scope}");
     // Sorted before comparing: `serde_json::Map` iterates sorted by default and in
     // insertion order under `preserve_order`, which any crate in the graph can
     // enable. The assertion is about which properties exist, not their order.

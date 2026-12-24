@@ -86,11 +86,11 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const STRUCTURED_ONLY_EXTENSION: &str = "cavi-ai.xyz/structuredOnly";
 const COMPACT_TOOL_TEXT_EXTENSION: &str = "cavi-ai.xyz/compactToolText";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Lifecycle {
     AwaitingInitialize,
     AwaitingInitializedNotification,
-    Ready,
+    Ready { fixture: Option<types::SessionId> },
 }
 
 fn workflow_call_class(name: &str) -> observability::WorkflowCallClass {
@@ -262,6 +262,7 @@ pub struct Server {
     resources: ArtifactResources,
     notifications: NotificationSink,
     lifecycle: Mutex<Lifecycle>,
+    eval_fixture: bool,
     in_flight: Mutex<BTreeMap<String, Arc<Notify>>>,
     pending_cancellations: Mutex<BTreeSet<String>>,
     workflow_handles: Arc<WorkflowHandles>,
@@ -338,6 +339,7 @@ impl Server {
             resources,
             notifications,
             lifecycle: Mutex::new(Lifecycle::AwaitingInitialize),
+            eval_fixture: false,
             in_flight: Mutex::new(BTreeMap::new()),
             pending_cancellations: Mutex::new(BTreeSet::new()),
             workflow_handles: Arc::new(WorkflowHandles::new()),
@@ -406,6 +408,12 @@ impl Server {
             .toolset
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = toolset;
+        self
+    }
+
+    /// Open a retained workflow for this evaluation connection only.
+    pub fn with_eval_fixture(mut self, enabled: bool) -> Self {
+        self.eval_fixture = enabled;
         self
     }
 
@@ -500,7 +508,10 @@ impl Server {
                 .expect("workflow runs lock")
                 .retain(|run| run.generation.is_none());
             self.boundary_executions.lock().await.clear();
-            if *lifecycle != Lifecycle::Ready {
+            if let Lifecycle::Ready { fixture } = &mut *lifecycle {
+                // A ready client need not send another initialized notification.
+                self.seed_eval_fixture(fixture).await;
+            } else {
                 *lifecycle = Lifecycle::AwaitingInitializedNotification;
             }
             return id.map(|id| {
@@ -537,12 +548,12 @@ impl Server {
             {
                 return id.map(|id| error(id, INVALID_REQUEST, "Invalid Request", None));
             }
-            *lifecycle = Lifecycle::Ready;
-            drop(lifecycle);
-            self.seed_eval_fixture().await;
+            let mut fixture = None;
+            self.seed_eval_fixture(&mut fixture).await;
+            *lifecycle = Lifecycle::Ready { fixture };
             return None;
         }
-        if *lifecycle != Lifecycle::Ready {
+        if !matches!(*lifecycle, Lifecycle::Ready { .. }) {
             return id.map(|id| error(id, NOT_INITIALIZED, "Server not initialized", None));
         }
 
@@ -778,7 +789,7 @@ impl Server {
                                 let initializing = method == "initialize";
                                 let serialize = initializing
                                     || method == "notifications/initialized"
-                                    || *self.lifecycle.lock().await != Lifecycle::Ready;
+                                    || !matches!(*self.lifecycle.lock().await, Lifecycle::Ready { .. });
                                 if serialize {
                                     let compact_requested = initializing
                                         && message["params"]["capabilities"]["experimental"]

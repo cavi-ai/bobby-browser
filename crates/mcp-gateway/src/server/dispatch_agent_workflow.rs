@@ -561,20 +561,37 @@ impl Server {
         response
     }
 
-    /// When `BOBBY_MCP_EVAL_FIXTURE=1`, open one retained workflow so a
-    /// read-only battery can inspect a live session. Production stdio leaves
-    /// this unset and starts with no session.
-    pub(super) async fn seed_eval_fixture(&self) {
-        if std::env::var("BOBBY_MCP_EVAL_FIXTURE").ok().as_deref() != Some("1") {
+    /// Only replace the fixture we opened. Other sessions belong to the caller.
+    pub(super) async fn seed_eval_fixture(&self, fixture: &mut Option<types::SessionId>) {
+        if !self.eval_fixture {
             return;
         }
+        if let Some(previous) = fixture {
+            if !connection_sessions::delete_session_quietly(
+                &self.runtime,
+                &self.handle,
+                previous.clone(),
+            )
+            .await
+            {
+                return;
+            }
+            self.sessions.forget(previous);
+            *fixture = None;
+        }
         let response = self
-            .dispatch_workflow_start(json!("eval-fixture"), json!({}), self.request_context())
+            .call_tool(
+                json!("eval-fixture"),
+                json!({"name":"workflow_start","arguments":{}}),
+                None,
+            )
             .await;
-        if response.get("error").is_some()
-            || response["result"]["structuredContent"]["status"] != "completed"
-        {
-            eprintln!("mcp eval fixture workflow_start failed: {response}");
+        let outcome = &response["result"]["structuredContent"];
+        if outcome["status"] == "completed" {
+            *fixture = serde_json::from_value(outcome["sessionId"].clone()).ok();
+        }
+        if fixture.is_none() {
+            tracing::warn!("mcp eval fixture workflow_start failed");
         }
     }
 

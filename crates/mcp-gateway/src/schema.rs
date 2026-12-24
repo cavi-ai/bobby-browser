@@ -1237,6 +1237,9 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
                 "sessionId":["pageId"],
                 "pageId":["sessionId"]
             });
+            if schema["properties"].get("workflowId").is_some() {
+                schema["dependentRequired"]["workflowId"] = json!(["sessionId", "pageId"]);
+            }
         }
         WorkflowScope::SessionPageWorkflow => {
             schema["dependentRequired"] = json!({
