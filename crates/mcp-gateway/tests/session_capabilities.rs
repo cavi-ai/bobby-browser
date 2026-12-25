@@ -1,3 +1,5 @@
+mod common;
+
 use interface_core::AuthorityStore;
 use jiff::SignedDuration as Duration;
 use mcp_gateway::Server;
@@ -79,4 +81,65 @@ async fn session_capabilities_is_a_read_only_tool_with_a_validated_output() {
     assert!(listed["result"]["structuredContent"]["sessions"][0]
         .get("features")
         .is_none());
+}
+
+// mcpeval synthesizes sessionId from the advertised schema. After the eval
+// fixture opens a live session, tools/list must name that session so a
+// schema-built session_capabilities call succeeds.
+#[tokio::test]
+async fn eval_fixture_session_capabilities_uses_the_live_session() {
+    let authority = AuthorityStore::in_memory();
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid::Uuid::new_v4()),
+            Capability::ALL.to_vec(),
+            types::WireTimestamp::now() + Duration::from_mins(5),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let handle = authority.verify(&token).await.unwrap();
+    let live = common::live_server_eval_fixture(handle).await;
+    common::initialize(&live.server).await;
+
+    let listed = rpc(
+        &live.server,
+        2,
+        "tools/call",
+        json!({"name":"session_list","arguments":{}}),
+    )
+    .await;
+    let session = listed["result"]["structuredContent"]["sessions"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("eval fixture session: {listed}"))
+        .to_owned();
+
+    let tools = rpc(&live.server, 3, "tools/list", json!({})).await;
+    let schema = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "session_capabilities")
+        .unwrap_or_else(|| panic!("session_capabilities advertised: {tools}"))["inputSchema"]
+        .clone();
+    let advertised = schema["properties"]["sessionId"]["examples"]
+        .as_array()
+        .and_then(|examples| examples.first())
+        .and_then(Value::as_str)
+        .or_else(|| schema["properties"]["sessionId"]["default"].as_str())
+        .unwrap_or_else(|| panic!("fixture sessionId example: {schema}"));
+    assert_eq!(advertised, session, "{schema}");
+
+    let response = rpc(
+        &live.server,
+        4,
+        "tools/call",
+        json!({"name":"session_capabilities","arguments":{"sessionId": advertised}}),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(
+        response["result"]["structuredContent"]["sessionId"], session,
+        "{response}"
+    );
 }

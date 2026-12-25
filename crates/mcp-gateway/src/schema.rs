@@ -852,6 +852,22 @@ fn build_advertised_tool_schema(name: &str) -> Value {
     schema
 }
 
+/// Names the live eval-fixture session on `session_capabilities` so a
+/// schema-built read-only call inspects that session instead of a nil UUID.
+pub(crate) fn bind_eval_fixture_session_id(schema: &mut Value, session: &types::SessionId) {
+    let Some(property) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.get_mut("sessionId"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let id = session.0.to_string();
+    property.insert("default".to_owned(), json!(id.clone()));
+    property.insert("examples".to_owned(), json!([id]));
+}
+
 /// Compaction collapses UUID ids to a bare string. `session_capabilities` is
 /// the read-only tool whose synthesized call is otherwise rejected.
 fn restore_advertised_session_id(schema: &mut Value) {
