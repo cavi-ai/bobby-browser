@@ -928,8 +928,17 @@ impl Server {
                     self.resources.max_download_bytes(),
                     self.resources.downloads_root(),
                 );
-                if name == "session_capabilities" {
-                    if let Some(session) = &fixture_session {
+                if let Some(session) = fixture_session
+                    .as_ref()
+                    .filter(|_| name == "session_capabilities")
+                {
+                    // Other connections can close the fixture without updating this lifecycle.
+                    let session_exists = self
+                        .runtime
+                        .list_sessions(context.clone())
+                        .await
+                        .is_ok_and(|sessions| sessions.iter().any(|state| &state.id == session));
+                    if session_exists {
                         bind_eval_fixture_session_id(&mut input_schema, session);
                     }
                 }

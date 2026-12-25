@@ -15,6 +15,16 @@ async fn rpc(server: &Server, id: u64, method: &str, params: Value) -> Value {
         .unwrap()
 }
 
+fn listed_session_id_schema(tools: &Value) -> &Value {
+    &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "session_capabilities")
+        .unwrap_or_else(|| panic!("session_capabilities advertised: {tools}"))["inputSchema"]
+        ["properties"]["sessionId"]
+}
+
 #[tokio::test]
 async fn session_capabilities_is_a_read_only_tool_with_a_validated_output() {
     let authority = AuthorityStore::in_memory();
@@ -115,18 +125,12 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         .to_owned();
 
     let tools = rpc(&live.server, 3, "tools/list", json!({})).await;
-    let schema = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "session_capabilities")
-        .unwrap_or_else(|| panic!("session_capabilities advertised: {tools}"))["inputSchema"]
-        .clone();
-    let advertised = schema["properties"]["sessionId"]["examples"]
+    let schema = listed_session_id_schema(&tools);
+    let advertised = schema["examples"]
         .as_array()
         .and_then(|examples| examples.first())
         .and_then(Value::as_str)
-        .or_else(|| schema["properties"]["sessionId"]["default"].as_str())
+        .or_else(|| schema["default"].as_str())
         .unwrap_or_else(|| panic!("fixture sessionId example: {schema}"));
     assert_eq!(advertised, session, "{schema}");
 
@@ -142,4 +146,27 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         response["result"]["structuredContent"]["sessionId"], session,
         "{response}"
     );
+
+    let other_connection = Server::new(Arc::new(AuthenticatedRuntime::new(
+        live.runtime.clone(),
+        live.handle.clone(),
+    )));
+    common::initialize(&other_connection).await;
+    let closed = rpc(
+        &other_connection,
+        2,
+        "tools/call",
+        json!({"name":"session_close","arguments":{"sessionId":session}}),
+    )
+    .await;
+    assert_eq!(
+        closed["result"]["structuredContent"]["closed"], true,
+        "{closed}"
+    );
+
+    let tools = rpc(&live.server, 5, "tools/list", json!({})).await;
+    let schema = listed_session_id_schema(&tools);
+    assert_eq!(schema["format"], "uuid", "{schema}");
+    assert!(schema.get("default").is_none(), "{schema}");
+    assert!(schema.get("examples").is_none(), "{schema}");
 }
