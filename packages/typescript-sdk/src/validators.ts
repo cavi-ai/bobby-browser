@@ -349,7 +349,7 @@ export function isRuntimeInfo(value: unknown): value is RuntimeInfo {
 }
 
 function isSessionExecutionPolicy(value: unknown): value is SessionState["execution_policy"] {
-  return hasExactKeys(value, ["javascriptEvaluation", "visionAssist", "fingerprint", "humanize", "passwordManager"], ["extensionWindows", "visionNode", "engine"])
+  return hasExactKeys(value, ["javascriptEvaluation", "visionAssist", "fingerprint", "humanize", "passwordManager"], ["extensionWindows", "visionNode", "engine", "headless", "pageErrors"])
     && typeof value.javascriptEvaluation === "boolean"
     && typeof value.visionAssist === "boolean"
     && typeof value.fingerprint === "boolean"
@@ -357,7 +357,9 @@ function isSessionExecutionPolicy(value: unknown): value is SessionState["execut
     && typeof value.passwordManager === "boolean"
     && optional(value, "extensionWindows", (flag): flag is boolean => typeof flag === "boolean")
     && optional(value, "visionNode", (node): node is string => boundedText(node, 128))
-    && optional(value, "engine", (engine): engine is "chromium" | "firefox" => engine === "chromium" || engine === "firefox");
+    && optional(value, "engine", (engine): engine is "chromium" | "firefox" => engine === "chromium" || engine === "firefox")
+    && optional(value, "headless", (flag): flag is boolean => typeof flag === "boolean")
+    && optional(value, "pageErrors", (flag): flag is boolean => typeof flag === "boolean");
 }
 
 export function isSessionState(value: unknown): value is SessionState {
@@ -488,7 +490,16 @@ function isWaitCondition(value: unknown): value is WaitCondition {
   if (value.kind === "text" || value.kind === "value") return hasExactKeys(value, ["kind", "target", "matcher"]) && isTargetSpec(value.target) && isTextMatch(value.matcher);
   if (value.kind === "url") return hasExactKeys(value, ["kind", "matcher"]) && isTextMatch(value.matcher);
   if (value.kind === "document") return hasExactKeys(value, ["kind", "ready"]) && (value.ready === "commit" || value.ready === "domContentLoaded" || value.ready === "interactive" || value.ready === "networkIdle");
+  if (value.kind === "all") return hasExactKeys(value, ["kind", "conditions"]) && Array.isArray(value.conditions) && value.conditions.length >= 1 && value.conditions.length <= 16 && value.conditions.every((condition) => isRecord(condition) && condition.kind !== "all" && isWaitCondition(condition));
   return isNetworkQuietCondition(value);
+}
+
+function isPageHealthEntry(value: unknown): boolean {
+  return hasExactKeys(value, ["kind", "message", "count"], ["source"])
+    && (value.kind === "consoleError" || value.kind === "exception" || value.kind === "requestFailed" || value.kind === "httpError")
+    && isString(value.message)
+    && isSafeUnsigned(value.count, 4_294_967_295)
+    && optional(value, "source", isString);
 }
 
 function validExecutionPathOptionalFields(value: Record<string, unknown>): boolean {
@@ -559,6 +570,7 @@ export function isEvidence(value: unknown): value is Evidence {
     case "emulation": return hasExactKeys(value, ["kind", "viewport", "geolocation"])
       && (value.viewport === null || (hasExactKeys(value.viewport, ["width", "height"]) && isSafeUnsigned(value.viewport.width, 4_294_967_295) && isSafeUnsigned(value.viewport.height, 4_294_967_295)))
       && (value.geolocation === null || (hasExactKeys(value.geolocation, ["latitude", "longitude", "accuracy"]) && typeof value.geolocation.latitude === "number" && Number.isFinite(value.geolocation.latitude) && typeof value.geolocation.longitude === "number" && Number.isFinite(value.geolocation.longitude) && (value.geolocation.accuracy === null || (typeof value.geolocation.accuracy === "number" && Number.isFinite(value.geolocation.accuracy)))));
+    case "pageHealth": return hasExactKeys(value, ["kind", "entries"], ["dropped", "pageDerived"]) && Array.isArray(value.entries) && value.entries.every(isPageHealthEntry) && optional(value, "dropped", (count): count is number => isSafeUnsigned(count, 4_294_967_295)) && (value.pageDerived === undefined || value.pageDerived === true);
     case "harArtifact": return hasExactKeys(value, ["kind", "artifactId", "mediaType", "bytes", "sha256", "entries"]) && isString(value.artifactId) && isString(value.mediaType) && isSafeUnsigned(value.bytes) && isLowerSha256(value.sha256) && isSafeUnsigned(value.entries, 4_294_967_295);
     case "extraction": return hasExactKeys(value, ["kind", "field", "resolutionPath"], ["value", "errorCode"])
       && isString(value.field)

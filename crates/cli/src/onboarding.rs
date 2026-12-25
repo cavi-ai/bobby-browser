@@ -783,6 +783,31 @@ pub fn install_skill(kind: SkillKind, project: bool, project_root: &Path) -> Res
     Ok(path)
 }
 
+/// Spawn the stdio gateway with piped stdin and stdout, set up as
+/// `exec_mcp_stdio` sets it up, for a client inside this process.
+pub(crate) fn spawn_mcp_gateway(
+    bootstrap_path: &Path,
+    config_path: &Path,
+    runtime_url: &str,
+    workflow_dir: Option<&Path>,
+) -> Result<std::process::Child> {
+    apply_config_env(config_path);
+    load_bootstrap_into_env(bootstrap_path)?;
+    let gateway = resolve_gateway()?;
+    let mut command = Command::new(&gateway);
+    command
+        .env("BOBBY_RUNTIME_URL", runtime_url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    if let Some(dir) = workflow_dir {
+        command.env("BOBBY_WORKFLOW_DIR", dir);
+    }
+    command
+        .spawn()
+        .with_context(|| format!("failed to start {}", gateway.display()))
+}
+
 /// Point the gateway at the same config file used for vision prepare/upsert.
 fn apply_config_env(config_path: &Path) {
     let absolute = config_path.canonicalize().unwrap_or_else(|_| {

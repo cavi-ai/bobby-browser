@@ -4022,6 +4022,7 @@ fn fake_wait_observation(condition: &types::WaitCondition) -> worker_pool::wait:
             in_flight: 0,
             excluded_classes: vec![],
         },
+        types::WaitCondition::All { .. } => panic!("the wait loop observes listed conditions"),
     }
 }
 

@@ -742,3 +742,173 @@ pub async fn j7_native_host_killed_mid_session(rig: &Rig, _dirs: &Dirs) {
     assert_node(&snapshot, "heading", Some("Kept session"));
     fresh.close().await;
 }
+
+/// An agent tests its own app: sign in, open a project from the list, change
+/// its state, check the result, and hit an assertion the page no longer
+/// meets. The list page throws an uncaught error and requests a missing
+/// stats endpoint.
+pub async fn e2e_app(rig: &Rig, _dirs: &Dirs) {
+    let login = page(
+        "Sign in",
+        r#"<main><h1>Sign in</h1><form method="post" action="/projects">
+          <label>Email <input name="email" type="email" required></label>
+          <label>Password <input name="password" type="password" required></label>
+          <button type="submit">Sign in</button>
+        </form></main>"#,
+    );
+    let projects = page(
+        "Projects",
+        r#"<main><h1>Projects</h1><ul>
+          <li><a href="/projects/atlas">Atlas</a></li>
+          <li><a href="/projects/borealis">Borealis</a></li>
+        </ul><p id="stats">Loading stats</p></main><script>
+          fetch("/api/stats").then((r) => { document.getElementById("stats").textContent = "Stats " + r.status; });
+          throw new Error("stats widget failed to mount");
+        </script>"#,
+    );
+    let atlas = page(
+        "Atlas",
+        r#"<main><h1>Atlas</h1><p id="status">Status: Active</p>
+          <button type="button" onclick="document.getElementById('status').textContent = 'Status: Archived'">Archive project</button>
+        </main>"#,
+    );
+    let site = FixtureSite::spawn(vec![
+        ("/login", Route::Html(login)),
+        ("/projects", Route::Html(projects)),
+        ("/projects/atlas", Route::Html(atlas)),
+    ])
+    .await;
+    let status_is = |value: &str| json!({"kind":"text","target":{"css":"#status"},"matcher":{"kind":"exact","value":value}});
+
+    let started = rig
+        .tool(
+            "workflow_start",
+            json!({"profile":"site-regressions","url":site.url("/login"),"includePostState":true,
+                   "executionPolicy":{"pageErrors":true}}),
+        )
+        .await;
+    let live = Live::started(rig, started);
+    assert_node(live.initial_state(), "button", Some("Sign in"));
+    let filled = live
+        .call(
+            "intent_complete_form",
+            json!({
+                "purpose":"Fill the sign-in form",
+                "fields":[
+                    {"name":"Email","purpose":"email","value":{"kind":"setText","value":"ada@example.test"},
+                     "hints":{"role":"textbox","accessibleName":"Email"}},
+                    {"name":"Password","purpose":"password","value":{"kind":"setText","value":"correct horse"},
+                     "hints":{"role":"textbox","accessibleName":"Password"}}
+                ]
+            }),
+        )
+        .await;
+    assert_completed(&filled, "fill the sign-in form");
+    let signed_in = live
+        .call(
+            "intent_submit_and_verify",
+            json!({
+                "purpose":"Sign in",
+                "hints":{"role":"button","accessibleName":"Sign in"},
+                "expectedState": url_contains("/projects", 5000)
+            }),
+        )
+        .await;
+    assert_completed(&signed_in, "sign in");
+    assert_eq!(site.hits("/projects"), 1, "one sign-in submission");
+    let mut reported = page_health_entries(&signed_in);
+    let body = String::from_utf8_lossy(&site.bodies("/projects")[0]).into_owned();
+    assert!(
+        body.contains("email=ada%40example.test"),
+        "submitted body: {body}"
+    );
+
+    let opened = live
+        .call(
+            "intent_follow",
+            json!({
+                "purpose":"Open the Atlas project",
+                "hints":{"role":"link","accessibleName":"Atlas"},
+                "expectedState": url_contains("/projects/atlas", 5000)
+            }),
+        )
+        .await;
+    assert_completed(&opened, "open Atlas");
+    reported.extend(page_health_entries(&opened));
+    assert!(
+        reported.iter().any(|entry| entry["kind"] == "exception"
+            && entry["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("stats widget failed to mount"))),
+        "action results report the page's uncaught exception: {reported:?}"
+    );
+    let active = live
+        .call(
+            "wait_for",
+            json!({"condition": {"kind":"all","conditions":[
+                status_is("Status: Active"),
+                {"kind":"url","matcher":{"kind":"contains","value":"/projects/atlas"}}
+            ]}, "timeoutMs": 2000}),
+        )
+        .await;
+    assert_completed(&active, "Atlas shows its status");
+    let archived = live
+        .call(
+            "intent_follow",
+            json!({
+                "purpose":"Archive the project",
+                "hints":{"role":"button","accessibleName":"Archive project"},
+                "expectedState":{"condition": status_is("Status: Archived"), "timeoutMs": 2000}
+            }),
+        )
+        .await;
+    assert_completed(&archived, "archive Atlas");
+    let read = live.call("inspect", json!({"selector":"main"})).await;
+    assert_completed(&read, "read the project page");
+    assert!(
+        read.to_string().contains("Status: Archived"),
+        "inspect: {read}"
+    );
+    let stale = live
+        .call(
+            "wait_for",
+            json!({"condition": status_is("Status: Active"), "timeoutMs": 1000}),
+        )
+        .await;
+    assert_failed(
+        &stale,
+        "waitConditionTimedOut",
+        "an assertion the page no longer meets",
+    );
+    let health = live.call("page_health", json!({"clear": true})).await;
+    assert_completed(&health, "read page health");
+    let entries = page_health_entries(&health);
+    assert!(
+        entries.iter().any(|entry| entry["kind"] == "httpError"
+            && entry["source"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("/api/stats"))),
+        "the failed stats request is recorded: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry["kind"] == "exception"),
+        "the exception is recorded: {entries:?}"
+    );
+    live.close().await;
+}
+
+fn page_health_entries(outcome: &Value) -> Vec<Value> {
+    fn collect(value: &Value, found: &mut Vec<Value>) {
+        match value {
+            Value::Object(fields) if fields.get("kind") == Some(&json!("pageHealth")) => {
+                found.extend(fields["entries"].as_array().into_iter().flatten().cloned());
+            }
+            Value::Object(fields) => fields.values().for_each(|field| collect(field, found)),
+            Value::Array(items) => items.iter().for_each(|item| collect(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    collect(outcome, &mut found);
+    found
+}

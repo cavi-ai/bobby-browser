@@ -170,6 +170,10 @@ pub async fn observe_condition(
                 excluded_classes,
             })
         }
+        WaitCondition::All { .. } => Err(error(
+            ErrorCode::InvalidRequest,
+            "an all condition is observed one listed condition at a time",
+        )),
     }
 }
 
@@ -332,6 +336,44 @@ fn match_observation(
     Ok(result)
 }
 
+/// The conditions a wait polls: the condition itself, or the list of an `all`.
+fn leaf_conditions(condition: &WaitCondition) -> Result<&[WaitCondition], CommandError> {
+    let WaitCondition::All { conditions } = condition else {
+        return Ok(std::slice::from_ref(condition));
+    };
+    if conditions.is_empty() || conditions.len() > types::MAX_WAIT_CONDITIONS {
+        return Err(error(
+            ErrorCode::InvalidRequest,
+            format!(
+                "an all condition lists 1 to {} conditions",
+                types::MAX_WAIT_CONDITIONS
+            ),
+        ));
+    }
+    if conditions
+        .iter()
+        .any(|condition| matches!(condition, WaitCondition::All { .. }))
+    {
+        return Err(error(
+            ErrorCode::InvalidRequest,
+            "an all condition cannot contain another all condition",
+        ));
+    }
+    Ok(conditions)
+}
+
+pub fn condition_kind(condition: &WaitCondition) -> &'static str {
+    match condition {
+        WaitCondition::Element { .. } => "element",
+        WaitCondition::Text { .. } => "text",
+        WaitCondition::Value { .. } => "value",
+        WaitCondition::Url { .. } => "url",
+        WaitCondition::Document { .. } => "document",
+        WaitCondition::NetworkQuiet { .. } => "networkQuiet",
+        WaitCondition::All { .. } => "all",
+    }
+}
+
 /// Poll until success or the deadline. The final observation is performed at
 /// the deadline, including page text; evidence counts every actual poll.
 pub async fn poll_until(
@@ -344,11 +386,14 @@ pub async fn poll_until(
             "wait timeout must be positive",
         ));
     }
-    if let WaitCondition::Text { matcher, .. }
-    | WaitCondition::Value { matcher, .. }
-    | WaitCondition::Url { matcher } = &command.condition
-    {
-        text_matches(matcher, "")?;
+    let leaves = leaf_conditions(&command.condition)?;
+    for leaf in leaves {
+        if let WaitCondition::Text { matcher, .. }
+        | WaitCondition::Value { matcher, .. }
+        | WaitCondition::Url { matcher } = leaf
+        {
+            text_matches(matcher, "")?;
+        }
     }
     let started = Instant::now();
     let deadline = started
@@ -359,45 +404,78 @@ pub async fn poll_until(
                 "wait timeout exceeds the clock range",
             )
         })?;
-    let mut window = crate::policy::QuietWindow::default();
+    let mut windows: Vec<_> = leaves
+        .iter()
+        .map(|_| crate::policy::QuietWindow::default())
+        .collect();
     let mut observations = 0;
     // A timeout names the value the last poll read, so the caller sees the
-    // state the page reached.
-    let mut last_observed: Option<String> = None;
-    let timed_out = |last_observed: &Option<String>| {
+    // state the page reached; an `all` wait names each condition still unmet.
+    let mut last_observed: Vec<Option<String>> = vec![None; leaves.len()];
+    let mut met = vec![false; leaves.len()];
+    let timed_out = |last_observed: &[Option<String>], met: &[bool]| {
         let mut message = format!(
             "wait condition was not satisfied within {}ms",
             command.timeout_ms
         );
-        if let Some(value) = last_observed {
-            message.push_str(&format!("; last observed: {:?}", bound_observed(value)));
+        if !matches!(command.condition, WaitCondition::All { .. }) {
+            if let Some(value) = &last_observed[0] {
+                message.push_str(&format!("; last observed: {:?}", bound_observed(value)));
+            }
+        } else {
+            let unmet: Vec<String> = leaves
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !met[*index])
+                .map(|(index, leaf)| match &last_observed[index] {
+                    Some(value) => format!(
+                        "{} {} (last observed {:?})",
+                        index + 1,
+                        condition_kind(leaf),
+                        bound_observed(value)
+                    ),
+                    None => format!("{} {}", index + 1, condition_kind(leaf)),
+                })
+                .collect();
+            message.push_str(&format!("; unmet: {}", unmet.join(", ")));
         }
         error(ErrorCode::WaitConditionTimedOut, message)
     };
     loop {
         observations += 1;
-        let observation = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            observer.observe(&command.condition),
-        )
-        .await
-        .map_err(|_| timed_out(&last_observed))??;
-        let poll = match_observation(&command.condition, observation, &mut window)?;
-        if poll.observed.is_some() {
-            last_observed.clone_from(&poll.observed);
+        let mut excluded_classes = Vec::new();
+        let mut observed_now = None;
+        for (index, leaf) in leaves.iter().enumerate() {
+            let observation = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                observer.observe(leaf),
+            )
+            .await
+            .map_err(|_| timed_out(&last_observed, &met))??;
+            let poll = match_observation(leaf, observation, &mut windows[index])?;
+            if poll.observed.is_some() {
+                last_observed[index].clone_from(&poll.observed);
+            }
+            met[index] = poll.satisfied;
+            excluded_classes.extend(poll.excluded_classes);
+            observed_now = poll.observed;
         }
-        if poll.satisfied {
+        if met.iter().all(|holds| *holds) {
+            let observed = (leaves.len() == 1)
+                .then_some(observed_now)
+                .flatten()
+                .map(|value| bound_observed(&value));
             return Ok(vec![Evidence::Wait {
                 condition: command.condition.clone(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 observations,
-                excluded_classes: poll.excluded_classes,
-                observed: poll.observed.map(|value| bound_observed(&value)),
+                excluded_classes,
+                observed,
             }]);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(timed_out(&last_observed));
+            return Err(timed_out(&last_observed, &met));
         }
         tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
     }
@@ -427,6 +505,68 @@ mod tests {
             poll_until(&command, &SlowObserver).await.unwrap_err().code,
             ErrorCode::WaitConditionTimedOut
         );
+    }
+    struct PageObserver;
+    #[async_trait]
+    impl WaitObserver for PageObserver {
+        async fn observe(
+            &self,
+            condition: &WaitCondition,
+        ) -> Result<WaitObservation, CommandError> {
+            Ok(match condition {
+                WaitCondition::Url { .. } => WaitObservation::Url("https://app.test/saved".into()),
+                _ => WaitObservation::Text(vec!["Status: Active".into()]),
+            })
+        }
+    }
+    #[tokio::test]
+    async fn all_holds_only_when_every_condition_holds_in_one_poll() {
+        let url = WaitCondition::Url {
+            matcher: TextMatch::Contains("/saved".into()),
+        };
+        let text = |value: &str| WaitCondition::Text {
+            target: Box::default(),
+            matcher: TextMatch::Exact(value.into()),
+        };
+        let met = WaitForCommand {
+            condition: WaitCondition::All {
+                conditions: vec![url.clone(), text("Status: Active")],
+            },
+            timeout_ms: 200,
+        };
+        let evidence = poll_until(&met, &PageObserver).await.unwrap();
+        assert!(matches!(
+            &evidence[0],
+            Evidence::Wait {
+                observations: 1,
+                ..
+            }
+        ));
+        let unmet = WaitForCommand {
+            condition: WaitCondition::All {
+                conditions: vec![url, text("Status: Archived")],
+            },
+            timeout_ms: 60,
+        };
+        let failure = poll_until(&unmet, &PageObserver).await.unwrap_err();
+        assert_eq!(failure.code, ErrorCode::WaitConditionTimedOut);
+        assert!(
+            failure
+                .message
+                .ends_with(r#"unmet: 2 text (last observed "Status: Active")"#),
+            "{}",
+            failure.message
+        );
+        for conditions in [vec![], vec![met.condition.clone()]] {
+            let invalid = WaitForCommand {
+                condition: WaitCondition::All { conditions },
+                timeout_ms: 60,
+            };
+            assert_eq!(
+                poll_until(&invalid, &PageObserver).await.unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
     }
     #[test]
     fn all_six_conditions_use_one_matching_contract() {

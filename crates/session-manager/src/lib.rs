@@ -205,7 +205,18 @@ impl SessionManager {
             zigzagzig: req.zigzagzig,
         };
         if let Some(workers) = &self.workers {
-            if let Some(engine) = session.execution_policy.engine {
+            let policy = &session.execution_policy;
+            if policy.headless && policy.engine == Some(types::SkillBrowserEngine::Firefox) {
+                return Err(RuntimeError::InvalidRequest(
+                    "executionPolicy.headless runs the session on Chromium; drop engine firefox \
+                     or headless"
+                        .into(),
+                ));
+            }
+            let engine = policy.engine.or(policy
+                .headless
+                .then_some(types::SkillBrowserEngine::Chromium));
+            if let Some(engine) = engine {
                 let chosen =
                     choose_session_engine(config::BrowserSelectionConfig::default(), Some(engine))
                         .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?;
@@ -218,6 +229,12 @@ impl SessionManager {
                              run `bobby engine` to see the engines it can use"
                         ))
                     })?;
+            }
+            if session.execution_policy.headless {
+                if let Err(error) = workers.require_headless(&session.id).await {
+                    workers.forget_session_engine(&session.id).await;
+                    return Err(RuntimeError::InvalidRequest(error.message));
+                }
             }
             if let Err(error) = workers.lease(session.id.clone()).await {
                 workers.forget_session_engine(&session.id).await;

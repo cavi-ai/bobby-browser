@@ -247,12 +247,13 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
-    /// `<config dir>/workflows`, then `workflow_dirs`: the first file with a
-    /// name wins.
+    /// `BOBBY_WORKFLOW_DIR`, then `<config dir>/workflows`, then
+    /// `workflow_dirs`: the first file with a name wins.
     pub fn workflow_search_dirs(&self) -> Vec<PathBuf> {
-        bobby_config_dir()
-            .map(|dir| dir.join("workflows"))
+        std::env::var_os("BOBBY_WORKFLOW_DIR")
+            .map(PathBuf::from)
             .into_iter()
+            .chain(bobby_config_dir().map(|dir| dir.join("workflows")))
             .chain(self.workflow_dirs.iter().cloned())
             .collect()
     }

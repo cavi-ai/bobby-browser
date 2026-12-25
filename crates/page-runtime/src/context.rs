@@ -623,6 +623,7 @@ fn preserves_page_structure(command: &RuntimeCommand) -> bool {
             | PrimitiveCommand::ListPages(_)
             | PrimitiveCommand::WaitFor(_)
             | PrimitiveCommand::NetworkLog(_)
+            | PrimitiveCommand::PageHealth(_)
             | PrimitiveCommand::AccessibilitySnapshot(_)
             | PrimitiveCommand::GetCookies(_)
             | PrimitiveCommand::CaptureScreenshot(_)

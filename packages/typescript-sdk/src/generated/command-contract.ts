@@ -20,6 +20,7 @@ export const COMMAND_CONTRACT = {
     "navigate": { fields: ["timeoutMs","url","waitUntil"], required: ["timeoutMs","url","waitUntil"] },
     "networkLog": { fields: ["clear"], required: [] },
     "openPage": { fields: ["url"], required: [] },
+    "pageHealth": { fields: ["clear"], required: [] },
     "pressKey": { fields: ["key","modifiers","target"], required: ["key"] },
     "printToPdf": { fields: ["landscape","pageRanges","printBackground","scale"], required: [] },
     "setCookies": { fields: ["cookies"], required: ["cookies"] },

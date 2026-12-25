@@ -427,6 +427,8 @@ pub struct ScreenshotOrigin {
 /// A verification value -- a matched label, a URL, a ready state -- not page
 /// text. Truncation is on a character boundary; a byte index can land inside a
 /// multi-byte codepoint and panic.
+/// The most conditions one `all` wait condition may list.
+pub const MAX_WAIT_CONDITIONS: usize = 16;
 pub const MAX_WAIT_OBSERVED_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -670,6 +672,14 @@ pub enum Evidence {
         sha256: String,
         entries: u32,
     },
+    /// Console errors, uncaught exceptions and failed or error-status requests
+    /// the page produced, deduplicated with occurrence counts. Page-derived.
+    PageHealth {
+        entries: Vec<PageHealthEntry>,
+        /// Distinct entries evicted once the per-page record was full.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        dropped: u32,
+    },
     IntentExecution {
         record: ExecutionRecord,
     },
@@ -785,6 +795,12 @@ impl Evidence {
                 *path = format!("artifact://sha256/{sha256}");
                 *saved_to = None;
             }
+            Self::PageHealth { entries, .. } => {
+                for entry in entries {
+                    entry.message = "redacted durable diagnostic".into();
+                    entry.source = None;
+                }
+            }
             Self::PopupClosed { .. } => {}
             Self::BrowserExecution { .. } => {}
             Self::IntentExecution { .. } => {}
@@ -793,6 +809,35 @@ impl Evidence {
         }
         safe
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// What kind of page problem a [`PageHealthEntry`] records.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum PageHealthKind {
+    ConsoleError,
+    Exception,
+    RequestFailed,
+    HttpError,
+}
+
+/// One distinct page problem and how many times it occurred.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PageHealthEntry {
+    pub kind: PageHealthKind,
+    /// Page-derived text, at most 300 characters.
+    pub message: String,
+    /// Script location or request URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub count: u32,
 }
 
 /// Add provenance only to page-derived evidence in a serialized outcome.
@@ -815,6 +860,7 @@ pub fn annotate_page_derived_evidence(outcome: &mut serde_json::Value) {
                     | "keyPress"
                     | "structuredExtraction"
                     | "outcomeReading"
+                    | "pageHealth"
             )
         ) {
             item["pageDerived"] = serde_json::Value::Bool(true);
@@ -1083,4 +1129,29 @@ pub enum RuntimeError {
     Command(CommandError),
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_health_journal_keeps_counts_without_page_diagnostics() {
+        let live = Evidence::PageHealth {
+            entries: vec![PageHealthEntry {
+                kind: PageHealthKind::ConsoleError,
+                message: "synthetic message".into(),
+                source: Some("https://example.test/synthetic-path".into()),
+                count: 2,
+            }],
+            dropped: 1,
+        };
+        let safe = serde_json::to_value(live.journal_safe()).unwrap();
+        let live = serde_json::to_value(live).unwrap();
+        assert_eq!(live["entries"][0]["message"], "synthetic message");
+        assert_eq!(safe["entries"][0]["kind"], "consoleError");
+        assert_eq!(safe["entries"][0]["count"], 2);
+        assert_eq!(safe["dropped"], 1);
+        assert!(!safe.to_string().contains("synthetic"));
+    }
 }

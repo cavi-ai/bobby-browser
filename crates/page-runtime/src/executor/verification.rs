@@ -36,6 +36,7 @@ fn verifier_for(command: &PrimitiveCommand) -> &dyn CommandVerifier {
         PrimitiveCommand::Inspect(_)
         | PrimitiveCommand::AccessibilitySnapshot(_)
         | PrimitiveCommand::NetworkLog(_)
+        | PrimitiveCommand::PageHealth(_)
         | PrimitiveCommand::Emulate(_)
         | PrimitiveCommand::HandleDialog(_)
         | PrimitiveCommand::PrintToPdf(_)

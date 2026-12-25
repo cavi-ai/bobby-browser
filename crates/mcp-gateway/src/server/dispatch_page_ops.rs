@@ -208,6 +208,25 @@ impl Server {
                 self.submit_envelope(context, envelope, handle, call.name.as_str())
                     .await
             }
+            "page_health" => {
+                let input: PageHealthArgs = match bounded_parse(call.arguments) {
+                    Ok(input) => input,
+                    Err(()) => return invalid_params_reason(id, "malformedArguments"),
+                };
+                let (context, envelope) = command_envelope(
+                    context,
+                    input.session_id,
+                    Some(input.page_id),
+                    input.workflow_id,
+                    types::RuntimeCommand::Primitive(types::PrimitiveCommand::PageHealth(
+                        types::PageHealthCommand {
+                            clear: input.clear.unwrap_or(false),
+                        },
+                    )),
+                );
+                self.submit_envelope(context, envelope, handle, call.name.as_str())
+                    .await
+            }
             "emulate" => {
                 let input: EmulateArgs = match bounded_parse(call.arguments) {
                     Ok(input) => input,

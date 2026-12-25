@@ -333,9 +333,17 @@ async fn explicit_id_navigate_keeps_the_existing_mcp_result_shape() {
     assert!(response.get("error").is_none(), "{response}");
     let structured = &response["result"]["structuredContent"];
     assert_eq!(structured["workflowId"], workflow_id);
-    assert_eq!(
-        response["result"]["content"][0]["text"],
-        serde_json::to_string(structured).expect("structured result serializes")
+    let text: serde_json::Value = serde_json::from_str(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("text is JSON");
+    assert_eq!(text["status"], structured["status"]);
+    assert_eq!(text["workflowId"], workflow_id);
+    assert!(
+        text.get("commandId").is_none(),
+        "text drops bookkeeping: {text}"
     );
 }
 
@@ -3239,7 +3247,8 @@ async fn intent_follow_unknown_wait_kind_url_contains_names_allowed_kinds() {
             "value",
             "url",
             "document",
-            "networkQuiet"
+            "networkQuiet",
+            "all"
         ]),
         "{response}"
     );

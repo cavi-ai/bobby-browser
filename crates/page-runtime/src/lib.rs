@@ -70,7 +70,8 @@ async fn apply_session_settings(
     settings.set_humanization_enabled(gate.humanize).await?;
     settings
         .set_extension_windows_enabled(gate.extension_windows)
-        .await
+        .await?;
+    settings.set_page_errors_enabled(gate.page_errors).await
 }
 
 fn worker_command_error(error: types::CommandError) -> RuntimeError {

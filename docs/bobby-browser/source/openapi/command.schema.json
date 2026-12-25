@@ -332,6 +332,22 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "pageHealth"
+            },
+            "input": {
+              "$ref": "#/$defs/PageHealthCommand"
+            }
+          },
+          "required": [
+            "kind",
+            "input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "setCookies"
             },
             "input": {
@@ -1003,6 +1019,26 @@
             "idleMs",
             "maxInFlight"
           ]
+        },
+        {
+          "description": "Every listed condition holds in the same poll. Lists 1 to 16\nconditions and cannot nest.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "all"
+            },
+            "conditions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "conditions"
+          ]
         }
       ]
     },
@@ -1279,6 +1315,18 @@
           "description": "Clear the recorded log after producing the artifact (default true).",
           "type": "boolean",
           "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "PageHealthCommand": {
+      "description": "Read the page's recorded console errors, uncaught exceptions and failed requests.",
+      "type": "object",
+      "properties": {
+        "clear": {
+          "description": "Empty the record after reading it.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

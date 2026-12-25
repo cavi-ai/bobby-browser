@@ -294,6 +294,8 @@ pub struct Server {
     success_screenshots: bool,
     /// Directories `workflow_run` reads workflow files from.
     workflow_dirs: Vec<std::path::PathBuf>,
+    /// Completed calls per session that `workflow_save` writes as steps.
+    workflow_recorder: crate::workflow_save::Recorder,
     /// Recent file-workflow runs, for reruns with `runId` and `from`.
     workflow_runs:
         std::sync::Mutex<std::collections::VecDeque<Arc<dispatch_workflow_run::StoredRun>>>,
@@ -352,6 +354,7 @@ impl Server {
             operational_metrics: None,
             success_screenshots: false,
             workflow_dirs: Vec::new(),
+            workflow_recorder: Default::default(),
             workflow_runs: std::sync::Mutex::default(),
             http_workflow_requests: interface_core::IdempotencyStore::new(
                 16,
@@ -611,9 +614,19 @@ impl Server {
         let meta = params.get("_meta");
         let enabled = |key| meta.and_then(|meta| meta.get(key)).and_then(Value::as_bool);
         let is_workflow = method == "tools/call" && params["name"] == "workflow_run";
+        let full_text = params["arguments"]["evidenceDetail"] == "full";
         let tool_text = (method == "tools/call"
             && enabled(STRUCTURED_ONLY_EXTENSION) != Some(true))
-        .then(|| enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default));
+        .then(|| {
+            use crate::response_projection::TextMode;
+            if enabled(COMPACT_TOOL_TEXT_EXTENSION).unwrap_or(compact_default) {
+                TextMode::Summary
+            } else if full_text {
+                TextMode::Full
+            } else {
+                TextMode::Agent
+            }
+        });
         let mut response = tokio::select! {
             biased;
             response = self.dispatch_request(id.clone(), method, params) => response,
@@ -1218,6 +1231,8 @@ impl Server {
         let compact = call.name != "command_execute"
             && call.arguments.get("evidenceDetail").and_then(Value::as_str) != Some("full");
         let tool_name = call.name.clone();
+        let recorded_args =
+            crate::workflow_save::records(&call.name).then(|| call.arguments.clone());
         let caller_key = call
             .arguments
             .get("callerKey")
@@ -1231,6 +1246,17 @@ impl Server {
         let mut response = self
             .dispatch_named_tool(id, call, context, handle, defaulted_handle)
             .await;
+        if tool_name == "session_close" {
+            if let Some(session) = &session_arg {
+                self.workflow_recorder.forget(session);
+            }
+        }
+        if let (Some(args), Some(result)) = (
+            &recorded_args,
+            response.pointer("/result/structuredContent"),
+        ) {
+            self.workflow_recorder.record(&tool_name, args, result);
+        }
         self.apply_caller_key(&tool_name, caller_key, session_arg, &mut response);
         if compact {
             crate::response_projection::compact_tool_response(&mut response);

@@ -156,6 +156,9 @@ impl SnapshotRefs {
             WaitCondition::Element { target, .. }
             | WaitCondition::Text { target, .. }
             | WaitCondition::Value { target, .. } => self.resolve_target(page_id, target),
+            WaitCondition::All { conditions } => conditions
+                .iter_mut()
+                .try_for_each(|condition| self.resolve_condition(page_id, condition)),
             _ => Ok(()),
         }
     }

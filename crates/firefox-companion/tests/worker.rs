@@ -1850,7 +1850,7 @@ async fn worker_subscribes_to_context_destruction_before_exposure_and_propagates
         bidi.calls().await,
         vec![BidiCall {
             method: "session.subscribe".into(),
-            params: json!({"events": ["browsingContext.contextCreated", "browsingContext.contextDestroyed", "browsingContext.downloadWillBegin", "browsingContext.downloadEnd", "browsingContext.userPromptOpened", "browsingContext.domContentLoaded", "network.beforeRequestSent", "network.responseCompleted", "network.fetchError"]}),
+            params: json!({"events": ["browsingContext.contextCreated", "browsingContext.contextDestroyed", "browsingContext.downloadWillBegin", "browsingContext.downloadEnd", "browsingContext.userPromptOpened", "browsingContext.domContentLoaded", "network.beforeRequestSent", "network.responseCompleted", "network.fetchError", "log.entryAdded"]}),
         }]
     );
 }
@@ -6118,6 +6118,87 @@ async fn press_key_focuses_its_target_before_the_key() {
             assert_eq!(key_call, None);
         }
     }
+}
+
+#[tokio::test]
+async fn page_health_records_log_errors_and_error_responses_under_the_top_context() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page_id = PageId::new();
+    worker_pool::tabs_or_default(worker.tabs())
+        .open_page(page_id.clone())
+        .await
+        .unwrap();
+    // The fake transport buffers two events; each one is read before the next.
+    bidi.emit(
+        "browsingContext.contextCreated",
+        json!({"context": "frame-1", "parent": "context-1", "url": "about:blank", "children": null}),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    bidi.emit(
+        "log.entryAdded",
+        json!({"type": "javascript", "level": "error", "source": {"realm": "r1", "context": "frame-1"},
+               "text": "Error: widget failed", "timestamp": 1,
+               "stackTrace": {"callFrames": [{"url": "https://app.test/app.js", "lineNumber": 9, "columnNumber": 2, "functionName": "mount"}]}}),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    bidi.emit(
+        "log.entryAdded",
+        json!({"type": "console", "level": "info", "source": {"realm": "r1", "context": "context-1"}, "text": "ready", "timestamp": 2}),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({"context": "context-1", "request": {"request": "req-1", "url": "https://app.test/api/stats"},
+               "response": {"status": 404, "statusText": "Not Found"}}),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let events = worker_pool::events_or_default(worker.events());
+    let mut reported = Vec::new();
+    for _ in 0..200 {
+        reported.extend(events.take_page_health(&page_id).await);
+        if reported.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let expected = vec![
+        types::PageHealthEntry {
+            kind: types::PageHealthKind::Exception,
+            message: "Error: widget failed".into(),
+            source: Some("https://app.test/app.js:10".into()),
+            count: 1,
+        },
+        types::PageHealthEntry {
+            kind: types::PageHealthKind::HttpError,
+            message: "HTTP 404 Not Found".into(),
+            source: Some("https://app.test/api/stats".into()),
+            count: 1,
+        },
+    ];
+    assert_eq!(reported, expected);
+    let read = events
+        .page_health(&page_id, &types::PageHealthCommand { clear: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        read,
+        vec![Evidence::PageHealth {
+            entries: expected,
+            dropped: 0
+        }]
+    );
+    let emptied = events
+        .page_health(&page_id, &types::PageHealthCommand { clear: false })
+        .await
+        .unwrap();
+    assert_eq!(
+        emptied,
+        vec![Evidence::PageHealth {
+            entries: vec![],
+            dropped: 0
+        }]
+    );
 }
 
 #[tokio::test]

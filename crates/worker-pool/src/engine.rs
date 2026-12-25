@@ -40,6 +40,12 @@ pub trait SessionSettings: Send + Sync {
     async fn set_extension_windows_enabled(&self, _enabled: bool) -> Result<(), CommandError> {
         Ok(())
     }
+
+    /// Toggle recording console errors and uncaught exceptions into page
+    /// health. Engines that always record them accept and ignore it.
+    async fn set_page_errors_enabled(&self, _enabled: bool) -> Result<(), CommandError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -279,6 +285,20 @@ pub trait EventsEngine: Send + Sync {
         _command: &types::HandleDialogCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         Err(unsupported_error())
+    }
+
+    /// The page's recorded console errors, uncaught exceptions and failed requests.
+    async fn page_health(
+        &self,
+        _page_id: &PageId,
+        _command: &types::PageHealthCommand,
+    ) -> Result<Vec<Evidence>, CommandError> {
+        Err(unsupported_error())
+    }
+
+    /// Page problems recorded since the previous read, attached to action results.
+    async fn take_page_health(&self, _page_id: &PageId) -> Vec<types::PageHealthEntry> {
+        Vec::new()
     }
 
     async fn click_and_wait_for_popup(

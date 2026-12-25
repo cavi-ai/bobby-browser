@@ -8,7 +8,10 @@
 //! like a credential or card number; fields inside frames; and controls whose
 //! text the page already shows.
 
-use types::{FormControl, FormControlKind, FormControlState, FormSnapshot, PageId};
+use types::{
+    identifier_names_a_secret, names_a_secret, FormControl, FormControlKind, FormControlState,
+    FormSnapshot, PageId,
+};
 
 use crate::form_snapshot::{normalize_form_snapshot, RawFormSnapshot};
 use crate::secret_material::contains_secret_material;
@@ -32,30 +35,6 @@ const LISTED_KINDS: &[FormControlKind] = &[
     FormControlKind::DateTimeLocal,
     FormControlKind::Combobox,
 ];
-
-/// Words in a field's metadata that mark its value as a secret.
-const SECRET_MARKERS: &[&str] = &[
-    "authorization",
-    "authentication",
-    "bearer",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "passcode",
-    "api-key",
-    "api_key",
-    "api key",
-    "apikey",
-    "credential",
-    "one-time",
-    "one time",
-    "verification code",
-    "security code",
-];
-
-/// Whole words in a field's metadata that mark it as a code or card field.
-const SECRET_WORDS: &[&str] = &["otp", "totp", "2fa", "mfa", "cvc", "cvv", "csc", "pin"];
 
 /// Filter DOM identifiers before normalizing the snapshot for display.
 pub(crate) fn with_inspection_form_values(text: String, page_id: &PageId, encoded: &str) -> String {
@@ -162,34 +141,6 @@ fn sensitive_autocomplete(autocomplete: &str) -> bool {
             "one-time-code" | "current-password" | "new-password"
         ) || token.starts_with("cc-")
     })
-}
-
-fn names_a_secret(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
-        || lower
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| SECRET_WORDS.contains(&word))
-}
-
-/// DOM identifiers also use camel case, including acronyms like loginOTPCode.
-fn identifier_names_a_secret(identifier: &str) -> bool {
-    let mut words = String::with_capacity(identifier.len());
-    let mut chars = identifier.chars().peekable();
-    let mut previous = ' ';
-    while let Some(current) = chars.next() {
-        if current.is_ascii_uppercase()
-            && (previous.is_ascii_lowercase()
-                || previous.is_ascii_digit()
-                || (previous.is_ascii_uppercase()
-                    && chars.peek().is_some_and(char::is_ascii_lowercase)))
-        {
-            words.push(' ');
-        }
-        words.push(current);
-        previous = current;
-    }
-    names_a_secret(identifier) || names_a_secret(&words)
 }
 
 /// Twelve or more digits in a run broken only by single spaces or dashes,

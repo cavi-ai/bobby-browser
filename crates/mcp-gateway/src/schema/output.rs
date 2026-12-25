@@ -178,6 +178,7 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
                 "stoppedAt": string(1, 64),
                 "stoppedItem": {"type":"integer","minimum":0},
                 "truncated":{"const":true},
+                "pageErrorsObserved":{"type":"boolean"},
                 "detailsUri":string(1,128),
                 "detailsUnavailable":{"const":true},
                 "commandId": id(),

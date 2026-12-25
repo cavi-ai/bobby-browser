@@ -4,6 +4,7 @@
 
 - `issuePrincipal()` and `revokePrincipal()` issue and revoke scoped principals.
 - `pressKey` command and `keyPress` evidence.
+- `ExecutionPolicy` takes `headless` and `pageErrors`; `pageHealth` command and evidence and the `all` wait condition.
 
 ## 0.29.1
 

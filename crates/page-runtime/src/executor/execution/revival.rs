@@ -54,7 +54,11 @@ impl ExecutionContext<'_> {
             settings
                 .set_extension_windows_enabled(self.gate.extension_windows)
                 .await
-                .map_err(|error| ("set_extension_windows_enabled", error))
+                .map_err(|error| ("set_extension_windows_enabled", error))?;
+            settings
+                .set_page_errors_enabled(self.gate.page_errors)
+                .await
+                .map_err(|error| ("set_page_errors_enabled", error))
         }
         .await;
         // No page opens on a worker that does not carry the session's policy.

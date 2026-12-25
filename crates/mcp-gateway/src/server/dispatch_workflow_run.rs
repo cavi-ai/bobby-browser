@@ -14,7 +14,7 @@ use types::{
 use super::workflow_outcome::{Run, Stop};
 use super::*;
 use crate::schema::{MAX_WORKFLOW_LINKS, MAX_WORKFLOW_PAGES};
-use crate::tool_args::{BuiltinInputs, NamedWorkflow, WorkflowRunArgs};
+use crate::tool_args::{BuiltinInputs, NamedWorkflow, WorkflowRunArgs, WorkflowSaveArgs};
 use crate::workflows::{self, Definition, LoadFailure};
 
 /// File-workflow runs a connection keeps for `runId` reruns.
@@ -372,10 +372,17 @@ impl Server {
                         }
                         let mut found = Vec::new();
                         links_in(&snapshot, &mut found);
-                        run.record(
-                            "a11y_snapshot",
-                            json!({"status":"completed","links":found.len()}),
-                        );
+                        let evidence: Vec<_> = snapshot["evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| item["kind"] == "pageHealth")
+                            .collect();
+                        let mut result = json!({"status":"completed","links":found.len()});
+                        if !evidence.is_empty() {
+                            result["evidence"] = json!(evidence);
+                        }
+                        run.record("a11y_snapshot", result);
                         for link in found {
                             if links.len() < MAX_WORKFLOW_LINKS
                                 && !links.iter().any(|known| known.1 == link.1)
@@ -686,6 +693,72 @@ impl Server {
             .await;
         self.finish_workflow(id, &input, workflow_id, generation, file)
             .await
+    }
+
+    pub(super) async fn dispatch_workflow_save(&self, id: Value, arguments: Value) -> Value {
+        let input: WorkflowSaveArgs = match bounded_parse(arguments) {
+            Ok(input) => input,
+            Err(()) => return invalid_params_reason(id, "malformedArguments"),
+        };
+        if !workflows::valid_file_name(&input.name) {
+            return workflow_error(
+                id,
+                "workflowSave",
+                "name is lowercase letters, digits and hyphens, starting with a letter",
+            );
+        }
+        let exists = || format!("a workflow named `{}` already exists", input.name);
+        let Some(dir) = self.workflow_dirs.first() else {
+            return workflow_error(id, "workflowSave", "no workflow directory is configured");
+        };
+        if !matches!(
+            workflows::load(&self.workflow_dirs, &input.name),
+            Err(LoadFailure::NotFound)
+        ) {
+            return workflow_error(id, "workflowExists", exists());
+        }
+        let recorded = self.workflow_recorder.steps(&input.session_id);
+        let saved = match crate::workflow_save::build(
+            &input.name,
+            input.description.as_deref(),
+            &input.inputs,
+            &recorded,
+        ) {
+            Ok(saved) => saved,
+            Err(message) => return workflow_error(id, "workflowSave", message),
+        };
+        let mut bytes =
+            serde_json::to_vec_pretty(&saved.definition).expect("a JSON value serializes");
+        bytes.push(b'\n');
+        if let Err(error) = workflows::parse(&input.name, &bytes) {
+            return workflow_error(id, "workflowInvalid", error.to_string());
+        }
+        let path = dir.join(format!("{}.json", input.name));
+        let written = std::fs::create_dir_all(dir).and_then(|()| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(&bytes)
+        });
+        match written {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return workflow_error(id, "workflowExists", exists())
+            }
+            Err(error) => {
+                return workflow_error(id, "workflowSave", format!("{}: {error}", path.display()))
+            }
+        }
+        let inputs: Vec<&String> = saved.definition["inputs"]
+            .as_object()
+            .map(|inputs| inputs.keys().collect())
+            .unwrap_or_default();
+        let steps = saved.definition["steps"].as_array().map_or(0, Vec::len);
+        let value = json!({"status":"completed","workflow":input.name,
+            "path":path.display().to_string(),"steps":steps,"inputs":inputs,"skipped":saved.skipped});
+        self.tool_success(id, value).await
     }
 
     async fn finish_workflow(

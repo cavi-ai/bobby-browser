@@ -4,12 +4,19 @@
 
 ### Changed
 
+- MCP tool text is a lean copy of `structuredContent` by default; `evidenceDetail: "full"` returns the whole JSON.
 - Advertised workflow scope uses `dependentSchemas` and `dependentRequired` so a handle and explicit IDs stay mutually exclusive and the readiness battery can synthesize the read-only tools.
 - Advertised `workflowHandle` is an inline 35-character string, so `tools/list` no longer repeats a one-use `$defs/H` entry on every scoped tool.
 - `context_ask` requires `page:read` and `context:read` on MCP, HTTP, and ACP.
 
 ### Added
 
+- `executionPolicy.headless` runs a session's Chromium windowless with a disposable profile.
+- `page_health` MCP tool, `pageHealth` command and `pageHealth` evidence on action results report console errors, uncaught exceptions and failed or 4xx/5xx requests; `executionPolicy.pageErrors` records console errors on Chromium.
+- `wait_for` takes an `all` condition that holds when every listed condition holds in the same poll.
+- `workflow_save` MCP tool writes a session's completed actions as a workflow file with role targets, a `baseUrl` input and secret fields as inputs.
+- `bobby workflow run` runs a workflow in a fresh session and exits non-zero on a failed step or page error.
+- Workflow `$input` refs take a `suffix`.
 - `BOBBY_MCP_EVAL_FIXTURE=1` opens one retained workflow at MCP initialize so a read-only battery can call session and page reads against a live session.
 - `pressKey` command and `press_key` MCP tool press a named key or one character, with modifiers, and report the control that holds focus afterwards.
 - The Rust, TypeScript and Python clients issue and revoke scoped principals.

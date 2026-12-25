@@ -1050,6 +1050,32 @@
           ]
         },
         {
+          "description": "Console errors, uncaught exceptions and failed or error-status requests\nthe page produced, deduplicated with occurrence counts. Page-derived.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pageHealth"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PageHealthEntry"
+              }
+            },
+            "dropped": {
+              "description": "Distinct entries evicted once the per-page record was full.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "entries"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "kind": {
@@ -1536,6 +1562,26 @@
             "kind",
             "idleMs",
             "maxInFlight"
+          ]
+        },
+        {
+          "description": "Every listed condition holds in the same poll. Lists 1 to 16\nconditions and cannot nest.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "all"
+            },
+            "conditions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "conditions"
           ]
         }
       ]
@@ -2708,6 +2754,46 @@
       "required": [
         "latitude",
         "longitude"
+      ]
+    },
+    "PageHealthEntry": {
+      "description": "One distinct page problem and how many times it occurred.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/PageHealthKind"
+        },
+        "message": {
+          "description": "Page-derived text, at most 300 characters.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Script location or request URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "message",
+        "count"
+      ]
+    },
+    "PageHealthKind": {
+      "description": "What kind of page problem a [`PageHealthEntry`] records.",
+      "type": "string",
+      "enum": [
+        "consoleError",
+        "exception",
+        "requestFailed",
+        "httpError"
       ]
     },
     "ExecutionRecord": {

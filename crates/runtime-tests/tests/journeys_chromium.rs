@@ -19,4 +19,4 @@ macro_rules! chromium_journeys {
     )+};
 }
 
-journeys::every_journey!(chromium_journeys);
+journeys::every_journey!(chromium_journeys, e2e_app);

@@ -150,9 +150,12 @@ bobby context forget --profile <profile-id> <site>
 ```bash
 bobby workflow validate [<file>...]
 bobby workflow schema
+bobby workflow run <name|file.json> [--input KEY=VALUE]... [--input-json KEY=JSON]... [--url <url>] [--profile <id>] [--engine chromium|firefox] [--headless] [--allow-page-errors] [--json]
 ```
 
 `validate` checks the named files, or with none every file in the workflow directories, and exits non-zero when any is invalid; it takes `--config`. `schema` prints the JSON Schema of a workflow file. See [Workflow files](workflows.md).
+
+`run` starts the runtime if needed, opens a session with `pageErrors` on, runs the workflow through `workflow_run`, and closes the session. A name runs from the workflow directories; a path runs that file. It prints one line per step with any page errors under it, or the `workflow_run` result with `--json`. It exits 0 when the run completes with no page errors, 1 when a step fails or a page error is recorded (unless `--allow-page-errors`), and 2 when it cannot run. It takes `--config` and `--bootstrap-env`.
 
 ### `bobby vision`
 

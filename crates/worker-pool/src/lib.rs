@@ -20,6 +20,7 @@ pub mod keys;
 pub mod navigation_settle;
 mod network_quiet;
 mod obstruction;
+mod page_health;
 mod pointer_hit;
 pub mod policy;
 mod popup;
@@ -73,6 +74,7 @@ pub use obstruction::{
     FIREFOX_POINTER_OBSCURED, FIREFOX_POINTER_OUT_OF_BOUNDS, FRAME_OVERLAY_CLOSE_WAIT,
     FRAME_OVERLAY_PERSISTED, FRAME_OVERLAY_SCRIPT, MODAL_OBSTRUCTION,
 };
+pub use page_health::PageHealthLogs;
 pub use pointer_hit::{
     covering_element_function, element_at_point_expression, parse_pointer_hit,
     pointer_hit_function, CoveringElement, PointerHit,
@@ -316,6 +318,14 @@ pub trait WorkerFactory: Send + Sync {
     }
 
     async fn launch(&self, session_id: &SessionId) -> Result<Arc<dyn BrowserWorker>, CommandError>;
+
+    /// Launches every browser of `session_id` windowless, including after a
+    /// crash, until the session is finalized.
+    async fn require_headless(&self, _session_id: &SessionId) -> Result<(), CommandError> {
+        Err(policy_error(
+            "this browser worker cannot launch a session headless; use a Chromium session",
+        ))
+    }
 
     async fn release_session(&self, _session_id: &SessionId) {}
 
@@ -671,6 +681,11 @@ impl WorkerPool {
             .await
             .insert(session_id.clone(), preference);
         Ok(())
+    }
+
+    /// Every browser the session launches runs windowless.
+    pub async fn require_headless(&self, session_id: &SessionId) -> Result<(), CommandError> {
+        self.inner.factory.require_headless(session_id).await
     }
 
     /// Ends a session's engine binding. Separate from releasing its worker,
