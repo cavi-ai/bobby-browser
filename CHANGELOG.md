@@ -26,6 +26,9 @@
 
 ### Fixed
 
+- `intent_fill` and `intent_complete_form` return a form snapshot failure instead of continuing with an unresolved control id.
+- The Python and Rust `workflow_run` helpers accept `runId` and `from` so a stopped file workflow can resume.
+- `job_submit.payload` and `extract_structured.schema` advertise `type: object`.
 - `runtime_info` describes the runtime state it returns. `session_capabilities` advertises `sessionId` as a UUID.
 - Event retention is shared fairly between principals: a full store drops the oldest event of the principal holding the most, and a reader gets `historyLost` only when its own events were dropped.
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.

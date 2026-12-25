@@ -1877,8 +1877,8 @@ impl Server {
     }
 
     /// The closed-page rule for a direct `RuntimeInterface` call that
-    /// bypasses `submit_envelope` (`form_snapshot`, and `upload_files`'s
-    /// `controlId` lookup): `error` is what the call already failed with on
+    /// bypasses `submit_envelope` (`form_snapshot` and control-ID lookups
+    /// before mutations): `error` is what the call already failed with on
     /// the handle-resolved page. `None` for an unrelated error, a raw-id
     /// call (`handle: None`), or a handle with no opener left to fall back
     /// to -- the caller keeps its original error in every one of those
@@ -1900,6 +1900,22 @@ impl Server {
             opener_page_id: opener_page_id.clone(),
         };
         Some((opener_page_id, evidence))
+    }
+
+    /// Rebind the handle after a closed-page lookup without attempting the mutation.
+    async fn finish_control_lookup_error(
+        &self,
+        id: Value,
+        error: types::InterfaceError,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+        name: &str,
+    ) -> Value {
+        let result = self
+            .closed_page_fallback(handle, &error)
+            .map(|(_, evidence)| closed_page_prerequisite_failure(evidence))
+            .ok_or(error);
+        self.finish_tool(id, result, defaulted_handle, name).await
     }
 }
 
@@ -2245,8 +2261,8 @@ fn is_interface_page_not_open_failure(error: &types::InterfaceError) -> bool {
         && error.message == "browser command failed: browser page is not open"
 }
 
-/// `CommandOutcome::Failed`-shaped, for a prerequisite call (`upload_files`'
-/// `controlId` lookup) that hit the closed-page rule. Never retried --
+/// `CommandOutcome::Failed`-shaped, for a control-ID lookup that hit the
+/// closed-page rule. Never retried --
 /// it is a prerequisite of a mutating command -- but built with the same
 /// `code`/`message` a real closed target's `notFound` carries and the
 /// `popupClosed` evidence attached, so `tool_success`'s existing scan

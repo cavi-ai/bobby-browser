@@ -528,14 +528,28 @@ class BrowserRuntimeClient:
         workflow: str,
         inputs: Optional[Mapping[str, Any]] = None,
         options: Optional[RequestOptions] = None,
+        *,
+        workflow_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        from_step: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """``POST /v1/workflows/run`` -- run a named workflow."""
+        """``POST /v1/workflows/run`` -- run a named workflow.
+
+        ``run_id`` and ``from_step`` resume a stopped file workflow on the
+        same connection. ``from_step`` is sent as the wire field ``from``.
+        """
         body: Dict[str, Any] = {
             "sessionId": session_id,
             "pageId": page_id,
             "workflow": workflow,
             "inputs": dict(inputs or {}),
         }
+        if workflow_id is not None:
+            body["workflowId"] = workflow_id
+        if run_id is not None:
+            body["runId"] = run_id
+        if from_step is not None:
+            body["from"] = from_step
         return self._json("POST", "/v1/workflows/run", body, options, expected_status=200)
 
     def context_ask(
