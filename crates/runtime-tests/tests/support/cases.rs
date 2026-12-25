@@ -525,24 +525,43 @@ pub async fn workflow_start_reports_the_settled_page(rig: &Rig) {
 /// A page's service worker installs, and a later navigation that starts the
 /// stopped worker completes.
 pub async fn a_navigation_that_starts_a_service_worker_completes(rig: &Rig) {
-    const WORKER: &str = r#"self.addEventListener("install", () => self.skipWaiting());
+    const WORKER: &str = r#"const instance = crypto.randomUUID();
+self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
-self.addEventListener("fetch", (event) => event.respondWith(fetch(event.request)));"#;
+self.addEventListener("fetch", (event) => {
+    const path = new URL(event.request.url).pathname;
+    if (path === "/worker-instance") {
+        event.respondWith(new Response(instance));
+    } else if (path === "/next" && event.request.mode === "navigate") {
+        event.respondWith(new Response(`<!doctype html><title>Next</title>
+            <main><h1></h1></main><script>
+                const previous = sessionStorage.getItem("worker-instance");
+                document.querySelector("h1").textContent =
+                    previous && previous !== ${JSON.stringify(instance)}
+                        ? "Worker restarted" : "Worker did not restart";
+            </script>`, { headers: { "Content-Type": "text/html" } }));
+    }
+});"#;
     let host = page(
         "Host",
         r#"<p id="state">waiting</p><script>
-            navigator.serviceWorker.register("/sw.js")
-              .then(() => navigator.serviceWorker.ready)
-              .then(() => { document.getElementById("state").textContent = "ready"; })
-              .catch((error) => { document.getElementById("state").textContent = "failed: " + error; });
+            async function prepare() {
+                await navigator.serviceWorker.register("/sw.js");
+                if (!navigator.serviceWorker.controller) {
+                    await new Promise((resolve) => {
+                        navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
+                    });
+                }
+                const response = await fetch("/worker-instance");
+                if (!response.ok) throw new Error("worker instance unavailable");
+                sessionStorage.setItem("worker-instance", await response.text());
+                document.getElementById("state").textContent = "ready";
+            }
+            prepare().catch((error) => { document.getElementById("state").textContent = "failed: " + error; });
         </script>"#,
     );
     let site = FixtureSite::spawn(vec![
         ("/host", Route::Html(host)),
-        (
-            "/next",
-            Route::Html(page("Next", "<main><h1>Next</h1></main>")),
-        ),
         (
             "/sw.js",
             Route::Raw {
@@ -552,8 +571,8 @@ self.addEventListener("fetch", (event) => event.respondWith(fetch(event.request)
         ),
     ])
     .await;
-    let first = Live::open(rig, &site.url("/host")).await;
-    let ready = first
+    let live = Live::open(rig, &site.url("/host")).await;
+    let ready = live
         .call(
             "wait_for",
             json!({
@@ -565,20 +584,22 @@ self.addEventListener("fetch", (event) => event.respondWith(fetch(event.request)
         .await;
     assert_eq!(
         ready["status"], "completed",
-        "the worker never activated: {ready}"
+        "the page did not record its active worker: {ready}"
     );
-    first.close().await;
     // Chromium stops a worker after 30 s idle, so the next navigation starts it.
     tokio::time::sleep(std::time::Duration::from_secs(35)).await;
-    let second = Live::open(rig, &site.url("/next")).await;
+    let next_url = site.url("/next");
+    let navigated = live.call("navigate", json!({"url":next_url})).await;
+    assert_eq!(navigated["status"], "completed", "navigate: {navigated}");
     let mut urls = Vec::new();
-    strings_under(&second.started, "url", &mut urls);
+    strings_under(&navigated, "url", &mut urls);
     assert!(
-        urls.iter().any(|url| url.ends_with("/next")),
-        "workflow_start did not reach the worker's page: {}",
-        second.started
+        urls.contains(&next_url.as_str()),
+        "navigate did not reach the worker's page: {navigated}"
     );
-    second.close().await;
+    let observed = live.observe(json!({})).await;
+    assert_node(&observed, "heading", Some("Worker restarted"));
+    live.close().await;
 }
 
 /// Content a script inserts after load is in the first `workflow_observe`
