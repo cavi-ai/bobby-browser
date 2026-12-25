@@ -289,7 +289,7 @@ pub(crate) fn extract_structured_schema() -> (Value, Vec<&'static str>) {
             "workflowId": id(),
             "sessionId": id(),
             "pageId": id(),
-            "schema": any_value(),
+            "schema": {"type":"object"},
             "purpose": nullable(string(1, 256))
         }),
         vec!["sessionId", "pageId", "schema"],
@@ -449,7 +449,7 @@ pub(crate) fn job_submit_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
             "name": string(1, MAX_STRING_BYTES),
-            "payload": {},
+            "payload": {"type":"object"},
             "priority": {"type":"string","enum":["low","normal","high","critical"]},
             "maxRetries": {"type":"integer","minimum":0,"maximum":32},
             "timeoutMs": timeout_ms()
@@ -2395,7 +2395,7 @@ fn primitive_commands() -> Vec<Value> {
         tagged_input(
             "extractStructured",
             object(
-                json!({"schema":any_value(),"purpose":nullable(string(1, 256))}),
+                json!({"schema":{"type":"object"},"purpose":nullable(string(1, 256))}),
                 &["schema"],
             ),
         ),

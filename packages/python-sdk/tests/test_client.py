@@ -320,6 +320,40 @@ class ClientUnitTests(unittest.TestCase):
 
     # ---- idempotency-key passthrough -------------------------------------
 
+    def test_workflow_run_posts_resume_fields(self) -> None:
+        seen = {}
+
+        def handler(req: _Handler) -> None:
+            seen["path"] = req.path
+            seen["body"] = json.loads(req.read_body() or b"{}")
+            req.reply_json(200, {"status": "completed", "runId": "run-1"})
+
+        server = self._serve(handler)
+        client = BrowserRuntimeClient(server.base_url, "token")
+        client.workflow_run(
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "contact",
+            {"send": True},
+            workflow_id="00000000-0000-4000-8000-000000000003",
+            run_id="run-1",
+            from_step="send",
+        )
+
+        self.assertEqual(seen["path"], "/v1/workflows/run")
+        self.assertEqual(
+            seen["body"],
+            {
+                "sessionId": "00000000-0000-4000-8000-000000000001",
+                "pageId": "00000000-0000-4000-8000-000000000002",
+                "workflow": "contact",
+                "inputs": {"send": True},
+                "workflowId": "00000000-0000-4000-8000-000000000003",
+                "runId": "run-1",
+                "from": "send",
+            },
+        )
+
     def test_idempotency_key_passthrough_on_mutating_post(self) -> None:
         seen = {}
 

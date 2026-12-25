@@ -54,7 +54,7 @@ impl Server {
                     .map(str::to_owned);
                 if let Some(control_id) = control_id {
                     if hints_locator_empty_besides_name(&hints) {
-                        if let Ok(snapshot) = self
+                        let snapshot = match self
                             .runtime
                             .form_snapshot(
                                 context.clone(),
@@ -64,11 +64,11 @@ impl Server {
                             )
                             .await
                         {
-                            if let Some(target) =
-                                control_target_from_snapshot(&snapshot, &control_id)
-                            {
-                                apply_control_target(&mut hints, target);
-                            }
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return interface_error_response(id, error),
+                        };
+                        if let Some(target) = control_target_from_snapshot(&snapshot, &control_id) {
+                            apply_control_target(&mut hints, target);
                         }
                     }
                 }
@@ -135,7 +135,7 @@ impl Server {
                         .map(str::to_owned)
                 };
                 if fields.iter().any(|field| control_id(field).is_some()) {
-                    if let Ok(snapshot) = self
+                    let snapshot = match self
                         .runtime
                         .form_snapshot(
                             context.clone(),
@@ -145,12 +145,14 @@ impl Server {
                         )
                         .await
                     {
-                        for field in &mut fields {
-                            if let Some(target) = control_id(field)
-                                .and_then(|id| control_target_from_snapshot(&snapshot, &id))
-                            {
-                                apply_control_target(&mut field.hints, target);
-                            }
+                        Ok(snapshot) => snapshot,
+                        Err(error) => return interface_error_response(id, error),
+                    };
+                    for field in &mut fields {
+                        if let Some(target) = control_id(field)
+                            .and_then(|control| control_target_from_snapshot(&snapshot, &control))
+                        {
+                            apply_control_target(&mut field.hints, target);
                         }
                     }
                 }

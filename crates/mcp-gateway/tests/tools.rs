@@ -3773,6 +3773,97 @@ async fn intent_fill_resolves_a_bare_control_id_accessible_name_hint_to_its_targ
     );
 }
 
+// Control-id resolution snapshots the form first. A snapshot failure must
+// surface as that error, not as a later target miss on the unresolved id.
+#[tokio::test]
+async fn intent_fill_returns_form_snapshot_error_when_snapshot_fails() {
+    let live = live_server_for_control_id_resolution().await;
+    common::initialize(&live.server).await;
+    live.probe
+        .form_failures_remaining
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut next_id = 1040;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    let response = live
+        .server
+        .handle_message(request(
+            1041,
+            "tools/call",
+            json!({
+                "name":"intent_fill",
+                "arguments":{
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "purpose":"upload the signed document",
+                    "hints":{"accessibleName":"control-1"},
+                    "value":{"kind":"setFiles","paths":["/tmp/approved-upload.txt"]}
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        response.get("error").is_some(),
+        "snapshot failure must not be swallowed: {response}"
+    );
+    assert_eq!(live.form_calls(), 1, "exactly one snapshot for the call");
+    assert!(
+        live.probe
+            .last_collect_candidates_target
+            .lock()
+            .unwrap()
+            .is_none(),
+        "a failed snapshot must not dispatch the fill"
+    );
+}
+
+#[tokio::test]
+async fn intent_complete_form_returns_form_snapshot_error_when_snapshot_fails() {
+    let live = live_server_for_control_id_resolution().await;
+    common::initialize(&live.server).await;
+    live.probe
+        .form_failures_remaining
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut next_id = 1050;
+    let (session_id, page_id) = common::create_session_and_page(&live.server, &mut next_id).await;
+
+    let response = live
+        .server
+        .handle_message(request(
+            1051,
+            "tools/call",
+            json!({
+                "name":"intent_complete_form",
+                "arguments":{
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "purpose":"upload the signed document",
+                    "fields":[{
+                        "name":"control-1",
+                        "purpose":"Customer document file to upload",
+                        "value":{"kind":"setFiles","paths":["/tmp/approved-upload.txt"]}
+                    }]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        response.get("error").is_some(),
+        "snapshot failure must not be swallowed: {response}"
+    );
+    assert_eq!(live.form_calls(), 1, "exactly one snapshot for the call");
+    assert!(
+        live.probe
+            .last_collect_candidates_target
+            .lock()
+            .unwrap()
+            .is_none(),
+        "a failed snapshot must not dispatch the form fill"
+    );
+}
+
 #[tokio::test]
 async fn rejected_arguments_name_the_offending_field_and_constraint() {
     // A rejection must name the offending field in `data`; that is the only signal

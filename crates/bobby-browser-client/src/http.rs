@@ -28,6 +28,20 @@ pub const MAX_EVENT_READ_LIMIT: usize = 256;
 /// Largest event cursor the SDKs accept.
 const MAX_EVENT_CURSOR: u64 = (1 << 53) - 1;
 
+/// Body for [`BrowserRuntimeClient::workflow_run_request`].
+///
+/// `run_id` and `from` resume a stopped file workflow on the same connection.
+#[derive(Debug, Clone)]
+pub struct WorkflowRunRequest {
+    pub session_id: SessionId,
+    pub page_id: PageId,
+    pub workflow: String,
+    pub inputs: serde_json::Value,
+    pub workflow_id: Option<WorkflowId>,
+    pub run_id: Option<String>,
+    pub from: Option<String>,
+}
+
 /// Errors returned by [`BrowserRuntimeClient`].
 ///
 /// Messages are redacted so the bearer token never appears in transport,
@@ -364,22 +378,52 @@ impl BrowserRuntimeClient {
         inputs: serde_json::Value,
         options: Option<RequestOptions>,
     ) -> Result<serde_json::Value, ClientError> {
+        self.workflow_run_request(
+            &WorkflowRunRequest {
+                session_id: session_id.clone(),
+                page_id: page_id.clone(),
+                workflow: workflow.to_owned(),
+                inputs,
+                workflow_id: None,
+                run_id: None,
+                from: None,
+            },
+            options,
+        )
+        .await
+    }
+
+    /// `POST /v1/workflows/run` with optional file-workflow resume fields.
+    pub async fn workflow_run_request(
+        &self,
+        request: &WorkflowRunRequest,
+        options: Option<RequestOptions>,
+    ) -> Result<serde_json::Value, ClientError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
             session_id: &'a SessionId,
             page_id: &'a PageId,
             workflow: &'a str,
-            inputs: serde_json::Value,
+            inputs: &'a serde_json::Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            workflow_id: Option<&'a WorkflowId>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            run_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            from: Option<&'a str>,
         }
         self.json(
             Method::POST,
             "/v1/workflows/run",
             Some(Body {
-                session_id,
-                page_id,
-                workflow,
-                inputs,
+                session_id: &request.session_id,
+                page_id: &request.page_id,
+                workflow: &request.workflow,
+                inputs: &request.inputs,
+                workflow_id: request.workflow_id.as_ref(),
+                run_id: request.run_id.as_deref(),
+                from: request.from.as_deref(),
             }),
             options,
         )
@@ -1385,6 +1429,55 @@ mod tests {
             client.context_site("", None).await,
             Err(ClientError::Protocol(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn workflow_run_posts_resume_fields() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new().route(
+            "/v1/workflows/run",
+            axum::routing::post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(body).await;
+                    axum::Json(json!({ "status": "completed", "runId": "run-1" }))
+                }
+            }),
+        );
+        let client = BrowserRuntimeClient::new(spawn(app).await, "test-token").unwrap();
+        let session =
+            SessionId(uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap());
+        let page = PageId(uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap());
+        let workflow =
+            WorkflowId(uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003").unwrap());
+        client
+            .workflow_run_request(
+                &WorkflowRunRequest {
+                    session_id: session,
+                    page_id: page,
+                    workflow: "contact".into(),
+                    inputs: json!({ "send": true }),
+                    workflow_id: Some(workflow),
+                    run_id: Some("run-1".into()),
+                    from: Some("send".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "sessionId": "00000000-0000-4000-8000-000000000001",
+                "pageId": "00000000-0000-4000-8000-000000000002",
+                "workflow": "contact",
+                "inputs": { "send": true },
+                "workflowId": "00000000-0000-4000-8000-000000000003",
+                "runId": "run-1",
+                "from": "send",
+            })
+        );
     }
 
     #[tokio::test]
