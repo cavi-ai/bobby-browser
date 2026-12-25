@@ -289,7 +289,7 @@ pub(crate) fn extract_structured_schema() -> (Value, Vec<&'static str>) {
             "workflowId": id(),
             "sessionId": id(),
             "pageId": id(),
-            "schema": {"type":"object"},
+            "schema": json_schema_value(),
             "purpose": nullable(string(1, 256))
         }),
         vec!["sessionId", "pageId", "schema"],
@@ -449,7 +449,7 @@ pub(crate) fn job_submit_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
             "name": string(1, MAX_STRING_BYTES),
-            "payload": {"type":"object"},
+            "payload": {"type":["object","array","string","number","boolean","null"]},
             "priority": {"type":"string","enum":["low","normal","high","critical"]},
             "maxRetries": {"type":"integer","minimum":0,"maximum":32},
             "timeoutMs": timeout_ms()
@@ -2395,7 +2395,7 @@ fn primitive_commands() -> Vec<Value> {
         tagged_input(
             "extractStructured",
             object(
-                json!({"schema":{"type":"object"},"purpose":nullable(string(1, 256))}),
+                json!({"schema":json_schema_value(),"purpose":nullable(string(1, 256))}),
                 &["schema"],
             ),
         ),
@@ -3327,6 +3327,51 @@ mod tests {
         assert_eq!(schema["properties"]["sessionId"]["format"], "uuid");
         assert_eq!(schema["properties"]["sessionId"]["minLength"], 36);
         assert_eq!(schema["properties"]["sessionId"]["maxLength"], 36);
+    }
+
+    #[test]
+    fn job_submit_accepts_every_json_payload_type() {
+        for payload in [
+            json!({"ok": true}),
+            json!([1, 2]),
+            json!("message"),
+            json!(1),
+            json!(1.5),
+            json!(false),
+            Value::Null,
+        ] {
+            validate_tool_arguments("job_submit", &json!({"name":"echo","payload":payload}))
+                .unwrap_or_else(|error| panic!("job_submit rejected {payload}: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn extraction_tools_accept_object_and_boolean_json_schemas() {
+        let session_id = types::SessionId::new();
+        let page_id = types::PageId::new();
+        for schema in [json!({"type":"object"}), json!(true), json!(false)] {
+            validate_tool_arguments(
+                "extract_structured",
+                &json!({"sessionId":session_id,"pageId":page_id,"schema":schema}),
+            )
+            .unwrap_or_else(|error| panic!("extract_structured rejected {schema}: {error:?}"));
+            validate_tool_arguments(
+                "command_execute",
+                &json!({"envelope":{
+                    "schemaVersion":types::CommandEnvelope::SCHEMA_VERSION,
+                    "commandId":types::CommandId::new(),
+                    "workflowId":types::WorkflowId::new(),
+                    "attemptId":types::AttemptId::new(),
+                    "sessionId":session_id,
+                    "pageId":page_id,
+                    "deadline":"2030-01-01T00:00:00Z",
+                    "command":{"kind":"primitive","input":{
+                        "kind":"extractStructured","input":{"schema":schema}
+                    }}
+                }}),
+            )
+            .unwrap_or_else(|error| panic!("command_execute rejected {schema}: {error:?}"));
+        }
     }
 
     #[test]
@@ -4502,6 +4547,9 @@ fn nullable(schema: Value) -> Value {
 /// an arbitrary `serde_json::Value` produced by evaluated JavaScript.
 fn any_value() -> Value {
     json!({})
+}
+fn json_schema_value() -> Value {
+    json!({"type":["object","boolean"]})
 }
 fn finite_number() -> Value {
     json!({"type":"number","minimum":-1000000000.0,"maximum":1000000000.0})

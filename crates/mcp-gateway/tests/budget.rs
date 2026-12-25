@@ -187,7 +187,7 @@ async fn tools_list_never_exceeds_the_frame_cap() {
 }
 
 #[tokio::test]
-async fn job_submit_payload_and_extract_structured_schema_are_typed_objects() {
+async fn job_submit_payload_and_extract_structured_schema_advertise_supported_types() {
     let tools = list_tools(all_capabilities()).await;
     let job_submit = tools
         .iter()
@@ -198,12 +198,14 @@ async fn job_submit_payload_and_extract_structured_schema_are_typed_objects() {
         .find(|tool| tool["name"] == "extract_structured")
         .expect("extract_structured is advertised");
     assert_eq!(
-        job_submit["inputSchema"]["properties"]["payload"]["type"], "object",
-        "job_submit.payload must be a typed object: {job_submit}"
+        job_submit["inputSchema"]["properties"]["payload"]["type"],
+        json!(["object", "array", "string", "number", "boolean", "null"]),
+        "job_submit.payload must allow any JSON value: {job_submit}"
     );
     assert_eq!(
-        extract["inputSchema"]["properties"]["schema"]["type"], "object",
-        "extract_structured.schema must be a typed object: {extract}"
+        extract["inputSchema"]["properties"]["schema"]["type"],
+        json!(["object", "boolean"]),
+        "extract_structured.schema must allow object and boolean schemas: {extract}"
     );
 }
 

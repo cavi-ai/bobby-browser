@@ -2951,29 +2951,59 @@ async fn workflow_observe_reports_and_reads_forms_from_the_opener_after_popup_cl
 
 #[tokio::test]
 async fn upload_files_control_id_lookup_fails_with_popup_closed_evidence_and_repair() {
-    let (live, workflow_handle, _session_id, opener_page_id, popup_page_id) =
-        live_with_a_followed_popup_reported_closed().await;
-
-    let response = call_tool(
-        &live.server,
-        3,
+    assert_control_id_lookup_recovers_closed_popup(
         "upload_files",
+        json!({"controlId":"file-input-1","paths":["/tmp/example.txt"]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fill_control_id_lookup_fails_with_popup_closed_evidence_and_repair() {
+    assert_control_id_lookup_recovers_closed_popup(
+        "intent_fill",
         json!({
-            "workflowHandle": workflow_handle,
-            "controlId": "file-input-1",
-            "paths": ["/tmp/example.txt"],
+            "purpose":"enter contact name",
+            "hints":{"accessibleName":"control-1"},
+            "value":{"kind":"setText","value":"Example"}
         }),
     )
     .await;
+    assert_control_id_lookup_recovers_closed_popup(
+        "intent_complete_form",
+        json!({
+            "purpose":"fill the contact form",
+            "fields":[{
+                "name":"control-1",
+                "purpose":"contact name",
+                "value":{"kind":"setText","value":"Example"}
+            }]
+        }),
+    )
+    .await;
+}
+
+async fn assert_control_id_lookup_recovers_closed_popup(tool: &str, mut arguments: Value) {
+    let (live, workflow_handle, _session_id, opener_page_id, popup_page_id) =
+        live_with_a_followed_popup_reported_closed().await;
+
+    arguments["workflowHandle"] = json!(workflow_handle);
+    let form_calls = live.form_calls();
+    let response = call_tool(&live.server, 3, tool, arguments).await;
     let content = &response["result"]["structuredContent"];
-    assert_eq!(content["status"], "failed", "{response}");
+    assert_eq!(content["status"], "failed", "{tool}: {response}");
     assert_eq!(content["error"]["code"], "notFound", "{response}");
+    assert_eq!(
+        live.form_calls(),
+        form_calls + 1,
+        "{tool} retried the lookup"
+    );
     let popup_closed = content["evidence"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|item| item["kind"] == "popupClosed")
-        .unwrap_or_else(|| panic!("upload_files did not report popupClosed: {response}"));
+        .unwrap_or_else(|| panic!("{tool} did not report popupClosed: {response}"));
     assert_eq!(
         popup_closed["popupPageId"],
         json!(popup_page_id),
@@ -2986,7 +3016,7 @@ async fn upload_files_control_id_lookup_fails_with_popup_closed_evidence_and_rep
     );
     let repair_action = content["error"]["repair"]["action"]
         .as_str()
-        .unwrap_or_else(|| panic!("upload_files failure carried no repair: {response}"));
+        .unwrap_or_else(|| panic!("{tool} failure carried no repair: {response}"));
     assert!(
         repair_action.contains(&opener_page_id.0.to_string()),
         "repair must name the opener page id: {repair_action}"

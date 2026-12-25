@@ -65,7 +65,17 @@ impl Server {
                             .await
                         {
                             Ok(snapshot) => snapshot,
-                            Err(error) => return interface_error_response(id, error),
+                            Err(error) => {
+                                return self
+                                    .finish_control_lookup_error(
+                                        id,
+                                        error,
+                                        handle,
+                                        defaulted_handle,
+                                        call.name.as_str(),
+                                    )
+                                    .await;
+                            }
                         };
                         if let Some(target) = control_target_from_snapshot(&snapshot, &control_id) {
                             apply_control_target(&mut hints, target);
@@ -146,7 +156,17 @@ impl Server {
                         .await
                     {
                         Ok(snapshot) => snapshot,
-                        Err(error) => return interface_error_response(id, error),
+                        Err(error) => {
+                            return self
+                                .finish_control_lookup_error(
+                                    id,
+                                    error,
+                                    handle,
+                                    defaulted_handle,
+                                    call.name.as_str(),
+                                )
+                                .await;
+                        }
                     };
                     for field in &mut fields {
                         if let Some(target) = control_id(field)
