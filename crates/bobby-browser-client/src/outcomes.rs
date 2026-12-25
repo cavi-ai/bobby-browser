@@ -797,9 +797,8 @@ impl Evidence {
             }
             Self::PageHealth { entries, .. } => {
                 for entry in entries {
-                    if let Some(source) = &mut entry.source {
-                        *source = safe_url(source);
-                    }
+                    entry.message = "redacted durable diagnostic".into();
+                    entry.source = None;
                 }
             }
             Self::PopupClosed { .. } => {}
@@ -1130,4 +1129,29 @@ pub enum RuntimeError {
     Command(CommandError),
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_health_journal_keeps_counts_without_page_diagnostics() {
+        let live = Evidence::PageHealth {
+            entries: vec![PageHealthEntry {
+                kind: PageHealthKind::ConsoleError,
+                message: "synthetic message".into(),
+                source: Some("https://example.test/synthetic-path".into()),
+                count: 2,
+            }],
+            dropped: 1,
+        };
+        let safe = serde_json::to_value(live.journal_safe()).unwrap();
+        let live = serde_json::to_value(live).unwrap();
+        assert_eq!(live["entries"][0]["message"], "synthetic message");
+        assert_eq!(safe["entries"][0]["kind"], "consoleError");
+        assert_eq!(safe["entries"][0]["count"], 2);
+        assert_eq!(safe["dropped"], 1);
+        assert!(!safe.to_string().contains("synthetic"));
+    }
 }

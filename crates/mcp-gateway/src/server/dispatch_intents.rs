@@ -93,7 +93,7 @@ impl Server {
                     .await
             }
             "intent_complete_form" => {
-                let input: IntentCompleteFormArgs = match bounded_parse(call.arguments) {
+                let input: IntentCompleteFormArgs = match bounded_parse(call.arguments.clone()) {
                     Ok(input) => input,
                     Err(()) => return invalid_params_reason(id, "malformedArguments"),
                 };
@@ -177,6 +177,8 @@ impl Server {
                     .submit_envelope(context, envelope, handle, call.name.as_str())
                     .await
                     .map(|outcome| {
+                        self.workflow_recorder
+                            .record(&call.name, &call.arguments, &outcome);
                         project_complete_form_outcome(outcome, evidence_detail, &field_names)
                     });
                 let result = self

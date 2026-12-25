@@ -755,6 +755,12 @@ const SECRET_MARKERS: &[&str] = &[
     "one time",
     "verification code",
     "security code",
+    "card number",
+    "card-number",
+    "card_number",
+    "cc number",
+    "cc-number",
+    "cc_number",
 ];
 
 /// Whole words in a field's metadata that mark it as a code or card field.

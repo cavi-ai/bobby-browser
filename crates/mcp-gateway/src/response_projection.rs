@@ -87,14 +87,15 @@ fn lean_value(value: &mut Value, top: bool) {
         Value::Object(fields) => {
             fields.retain(|key, field| {
                 let key = key.as_str();
-                !((!top && empty(field))
-                    || (top && field.is_null())
-                    || (!top && NESTED_IDS.contains(&key))
-                    || (!top && key == "status" && field.as_str() == Some("completed"))
-                    || (DEFAULT_FLAGS.contains(&key) && field.as_bool() == Some(false))
-                    || (key == "verificationStatus" && field.as_str() == Some("notReported"))
-                    || (key == "postStateStatus" && field["status"] == "available")
-                    || (key == "fingerprint" && field.is_object()))
+                DATA_KEYS.contains(&key)
+                    || !((!top && empty(field))
+                        || (top && field.is_null())
+                        || (!top && NESTED_IDS.contains(&key))
+                        || (!top && key == "status" && field.as_str() == Some("completed"))
+                        || (DEFAULT_FLAGS.contains(&key) && field.as_bool() == Some(false))
+                        || (key == "verificationStatus" && field.as_str() == Some("notReported"))
+                        || (key == "postStateStatus" && field["status"] == "available")
+                        || (key == "fingerprint" && field.is_object()))
             });
             lean_node_children(fields);
             for (key, field) in fields.iter_mut() {
@@ -198,6 +199,7 @@ pub(crate) fn limit_workflow(
     let result = &mut response["result"];
     result["content"] = json!([]);
     let value = &mut result["structuredContent"];
+    value["pageErrorsObserved"] = json!(workflow_has_page_errors(value));
     value["steps"] = json!([]);
     value["truncated"] = json!(true);
     if let Some(uri) = details {
@@ -225,6 +227,35 @@ pub(crate) fn limit_workflow(
         }
     }
     apply_text(response, mode);
+}
+
+fn workflow_has_page_errors(value: &Value) -> bool {
+    if value["pageErrorsObserved"] == true {
+        return true;
+    }
+    if let Some(items) = value.as_array() {
+        return items.iter().any(workflow_has_page_errors);
+    }
+    value["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item["kind"] == "pageHealth"
+                && (item["entries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty())
+                    || item["dropped"].as_u64().is_some_and(|count| count > 0))
+        })
+        || value["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|step| workflow_has_page_errors(&step["result"]))
+        || ["postState", "observationOutcome", "navigationOutcome"]
+            .into_iter()
+            .filter_map(|key| value.get(key))
+            .any(workflow_has_page_errors)
 }
 
 pub(crate) fn compact_tool_response(response: &mut Value) {
@@ -678,6 +709,28 @@ mod agent_text_tests {
             lean["evidence"][0]["value"],
             json!({"ok":false,"missing":null,"items":[]})
         );
+        for value in [json!([]), json!({}), Value::Null] {
+            let read = json!({"status":"completed","evidence":[{"kind":"javaScriptResult","value":value}]});
+            let lean: Value = serde_json::from_str(&agent_text(&read)).unwrap();
+            assert_eq!(lean["evidence"][0].get("value"), Some(&value));
+        }
+    }
+
+    #[test]
+    fn truncation_retains_the_page_health_verdict_from_nested_steps() {
+        let healthy = json!({"status":"completed","steps":[]});
+        let unhealthy = json!({"status":"completed","steps":[{"result":[{"steps":[
+            {"result":{"evidence":[{"kind":"pageHealth","entries":[],"dropped":1}]}}
+        ]}]}]});
+        for (outcome, expected) in [(healthy, false), (unhealthy, true)] {
+            let mut reply = json!({"result":{"structuredContent":outcome,"content":[]}});
+            for _ in 0..2 {
+                limit_workflow(&mut reply, None, None);
+                let result = &reply["result"]["structuredContent"];
+                assert_eq!(result["steps"], json!([]));
+                assert_eq!(result["pageErrorsObserved"], expected);
+            }
+        }
     }
 
     #[test]

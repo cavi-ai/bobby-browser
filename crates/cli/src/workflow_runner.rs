@@ -60,7 +60,8 @@ pub(crate) async fn run(args: WorkflowRunArgs) -> Result<i32> {
         let mut gateway = Gateway::new(child)?;
         let outcome = gateway.run(&args, &name, inputs);
         gateway.close();
-        let report = Report::of(&outcome?);
+        let (outcome, navigation) = outcome?;
+        let report = Report::of(&outcome, &navigation);
         let passed = report.passed(args.allow_page_errors);
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report.outcome)?);
@@ -166,7 +167,7 @@ impl Gateway {
         Ok(result["structuredContent"].clone())
     }
 
-    fn run(&mut self, args: &WorkflowRunArgs, name: &str, inputs: Value) -> Result<Value> {
+    fn run(&mut self, args: &WorkflowRunArgs, name: &str, inputs: Value) -> Result<(Value, Value)> {
         self.call(
             "initialize",
             json!({"protocolVersion":"2025-11-25","capabilities":{},
@@ -184,7 +185,7 @@ impl Gateway {
         if let Some(url) = &args.url {
             start["url"] = json!(url);
         }
-        let started = self.tool("workflow_start", start)?;
+        let mut started = self.tool("workflow_start", start)?;
         let Some(handle) = started["workflowHandle"].as_str().map(str::to_owned) else {
             bail!("workflow_start: {}", failure(&started));
         };
@@ -194,7 +195,7 @@ impl Gateway {
         );
         self.tool("session_close", json!({"sessionId": started["sessionId"]}))
             .ok();
-        outcome
+        Ok((outcome?, started["navigationOutcome"].take()))
     }
 
     fn close(mut self) {
@@ -215,13 +216,16 @@ fn failure(result: &Value) -> String {
 struct Report {
     outcome: Value,
     lines: Vec<String>,
-    page_problems: usize,
+    page_problems: bool,
 }
 
 impl Report {
-    fn of(outcome: &Value) -> Self {
+    fn of(outcome: &Value, navigation: &Value) -> Self {
         let mut lines = Vec::new();
-        let mut page_problems = 0;
+        let mut page_problems = report_page_health(navigation, &mut lines);
+        if page_problems {
+            lines.insert(0, "workflow_start navigate".to_owned());
+        }
         for step in outcome["steps"].as_array().into_iter().flatten() {
             let id = step["id"].as_str().unwrap_or("-");
             let what = step["tool"]
@@ -246,12 +250,38 @@ impl Report {
                 "{} {id} {what}{reused}",
                 if ok { "ok" } else { "failed" }
             ));
-            let mut entries = Vec::new();
-            results
-                .iter()
-                .for_each(|result| page_health_entries(result, &mut entries));
-            for entry in entries {
-                page_problems += 1;
+            for result in results {
+                page_problems |= report_page_health(result, &mut lines);
+            }
+        }
+        if outcome["pageErrorsObserved"] == true {
+            lines.push("workflow reported page errors in truncated step details".to_owned());
+            page_problems = true;
+        } else if outcome["truncated"] == true && outcome["pageErrorsObserved"].as_bool().is_none()
+        {
+            lines.push("page health is unavailable in truncated step details".to_owned());
+            page_problems = true;
+        }
+        if let Some(stopped) = outcome["stoppedAt"].as_str() {
+            lines.push(format!("stopped at {stopped}: {}", failure(outcome)));
+        }
+        Self {
+            outcome: outcome.clone(),
+            lines,
+            page_problems,
+        }
+    }
+
+    fn passed(&self, allow_page_errors: bool) -> bool {
+        self.outcome["status"] == "completed" && (allow_page_errors || !self.page_problems)
+    }
+}
+
+fn report_page_health(value: &Value, lines: &mut Vec<String>) -> bool {
+    let previous = lines.len();
+    match value {
+        Value::Object(fields) if value["kind"] == "pageHealth" => {
+            for entry in value["entries"].as_array().into_iter().flatten() {
                 let mut line = format!(
                     "  {} {}",
                     entry["kind"].as_str().unwrap_or("pageProblem"),
@@ -265,35 +295,27 @@ impl Report {
                 }
                 lines.push(line);
             }
+            if let Some(count) = fields
+                .get("dropped")
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 0)
+            {
+                lines.push(format!("  {count} page health entries were dropped"));
+            }
         }
-        if let Some(stopped) = outcome["stoppedAt"].as_str() {
-            lines.push(format!("stopped at {stopped}: {}", failure(outcome)));
+        Value::Object(fields) => {
+            for field in fields.values() {
+                report_page_health(field, lines);
+            }
         }
-        Self {
-            outcome: outcome.clone(),
-            lines,
-            page_problems,
+        Value::Array(items) => {
+            for item in items {
+                report_page_health(item, lines);
+            }
         }
-    }
-
-    fn passed(&self, allow_page_errors: bool) -> bool {
-        self.outcome["status"] == "completed" && (allow_page_errors || self.page_problems == 0)
-    }
-}
-
-fn page_health_entries(value: &Value, found: &mut Vec<Value>) {
-    match value {
-        Value::Object(fields) if fields.get("kind") == Some(&json!("pageHealth")) => {
-            found.extend(fields["entries"].as_array().into_iter().flatten().cloned());
-        }
-        Value::Object(fields) => fields
-            .values()
-            .for_each(|field| page_health_entries(field, found)),
-        Value::Array(items) => items
-            .iter()
-            .for_each(|item| page_health_entries(item, found)),
         _ => {}
     }
+    previous != lines.len()
 }
 
 #[cfg(test)]
@@ -332,7 +354,7 @@ mod tests {
                 {"kind":"pageHealth","entries":[
                     {"kind":"httpError","message":"HTTP 404 Not Found","source":"http://app.test/api/stats","count":2}]}]}}
         ]});
-        let report = Report::of(&outcome);
+        let report = Report::of(&outcome, &Value::Null);
         assert_eq!(
             report.lines,
             [
@@ -346,11 +368,32 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_truncated_step_errors_still_fail_the_run() {
+        let navigation = json!({"status":"completed","evidence":[{"kind":"pageHealth",
+            "entries":[{"kind":"consoleError","message":"startup error"}]}]});
+        let clean =
+            json!({"status":"completed","truncated":true,"pageErrorsObserved":false,"steps":[]});
+        let report = Report::of(&clean, &navigation);
+        assert_eq!(
+            report.lines,
+            ["workflow_start navigate", "  consoleError startup error"]
+        );
+        assert!(!report.passed(false));
+        assert!(Report::of(&clean, &Value::Null).passed(false));
+
+        let mut unhealthy = clean;
+        unhealthy["pageErrorsObserved"] = json!(true);
+        let report = Report::of(&unhealthy, &Value::Null);
+        assert!(!report.passed(false));
+        assert!(report.passed(true));
+    }
+
+    #[test]
     fn a_stopped_run_names_the_failed_step() {
         let outcome = json!({"status":"failed","workflow":"signIn","stoppedAt":"submit",
             "error":{"code":"waitConditionTimedOut","message":"wait condition was not satisfied within 5000ms"},
             "steps":[{"id":"submit","tool":"intent_submit_and_verify","result":{"status":"failed"}}]});
-        let report = Report::of(&outcome);
+        let report = Report::of(&outcome, &Value::Null);
         assert_eq!(
             report.lines,
             [

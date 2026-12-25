@@ -372,10 +372,17 @@ impl Server {
                         }
                         let mut found = Vec::new();
                         links_in(&snapshot, &mut found);
-                        run.record(
-                            "a11y_snapshot",
-                            json!({"status":"completed","links":found.len()}),
-                        );
+                        let evidence: Vec<_> = snapshot["evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| item["kind"] == "pageHealth")
+                            .collect();
+                        let mut result = json!({"status":"completed","links":found.len()});
+                        if !evidence.is_empty() {
+                            result["evidence"] = json!(evidence);
+                        }
+                        run.record("a11y_snapshot", result);
                         for link in found {
                             if links.len() < MAX_WORKFLOW_LINKS
                                 && !links.iter().any(|known| known.1 == link.1)

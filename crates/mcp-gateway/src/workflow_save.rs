@@ -40,17 +40,19 @@ const MAX_SESSIONS: usize = 64;
 /// A workflow file holds at most this many steps.
 const MAX_STEPS: usize = 32;
 
-/// Whether a call of `tool` can become a saved step.
+/// Whether to record from the dispatch result. Complete form records its raw
+/// evidence before the successful result is compacted.
 pub(crate) fn records(tool: &str) -> bool {
-    tool == "workflow_start" || REPLAYED.contains(&tool)
+    tool == "workflow_start" || (tool != "intent_complete_form" && REPLAYED.contains(&tool))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Recorded {
     tool: String,
     args: Value,
-    /// The role, accessible name and ordinal the call's target resolved to.
-    resolved: Option<Value>,
+    unresolved_ref: bool,
+    sensitive_target: bool,
+    sensitive_fields: Vec<bool>,
 }
 
 /// Completed replayable calls per session, oldest session evicted first.
@@ -73,17 +75,41 @@ impl Recorder {
             let step = Recorded {
                 tool: "navigate".to_owned(),
                 args: json!({"url": url}),
-                resolved: None,
+                unresolved_ref: false,
+                sensitive_target: false,
+                sensitive_fields: Vec::new(),
             };
             (session, step)
         } else if REPLAYED.contains(&tool) {
             let Some(session) = args["sessionId"].as_str() else {
                 return;
             };
+            let evidence = result["evidence"].as_array().map_or(&[][..], Vec::as_slice);
+            let mut args = args.clone();
+            let unresolved_ref = !retarget(&mut args, evidence);
+            let sensitive_target = evidence.iter().any(sensitive_evidence)
+                || (tool == "type_text"
+                    && !evidence.iter().any(|item| {
+                        item["kind"] == "resolution"
+                            && item["fingerprint"]["stableAttributes"]["type"].is_string()
+                    }));
+            let sensitive_fields = if tool == "intent_complete_form" {
+                evidence
+                    .split(|item| {
+                        item["kind"] == "configuration" && item["name"] == "completeFormField"
+                    })
+                    .skip(1)
+                    .map(|items| items.iter().any(sensitive_evidence))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let step = Recorded {
                 tool: tool.to_owned(),
-                args: args.clone(),
-                resolved: resolution(result),
+                args,
+                unresolved_ref,
+                sensitive_target,
+                sensitive_fields,
             };
             (session, step)
         } else {
@@ -129,32 +155,40 @@ impl Recorder {
     }
 }
 
-fn resolution(value: &Value) -> Option<Value> {
-    match value {
-        Value::Object(fields) if fields.get("kind") == Some(&json!("resolution")) => {
-            let named = |role: &Value, name: &Value| {
-                let role = role.as_str().filter(|role| !role.is_empty())?;
-                let name = name.as_str().filter(|name| !name.is_empty())?;
-                Some(json!({"role": role, "accessibleName": name}))
-            };
-            let target = fields.get("target").unwrap_or(&Value::Null);
-            let fingerprint = fields.get("fingerprint").unwrap_or(&Value::Null);
-            let mut resolved = named(&target["role"], &target["accessibleName"])
-                .or_else(|| named(&fingerprint["role"], &fingerprint["name"]))?;
-            if let Some(ordinal) = target.get("ordinal").filter(|ordinal| !ordinal.is_null()) {
-                resolved["ordinal"] = ordinal.clone();
-            }
-            Some(resolved)
-        }
-        Value::Object(fields) => fields.values().find_map(resolution),
-        Value::Array(items) => items.iter().find_map(resolution),
-        _ => None,
+fn resolution(item: &Value) -> Option<Value> {
+    let (target, fingerprint) = match item["kind"].as_str()? {
+        "resolution" => (&item["target"], &item["fingerprint"]),
+        "controlAction" => (&item["action"]["target"], &Value::Null),
+        _ => return None,
+    };
+    let named = |role: &Value, name: &Value| {
+        let role = role.as_str().filter(|role| !role.is_empty())?;
+        let name = name.as_str().filter(|name| !name.is_empty())?;
+        Some(json!({"role": role, "accessibleName": name}))
+    };
+    if fingerprint["frame"].is_string()
+        && !target["framePath"]
+            .as_array()
+            .is_some_and(|path| !path.is_empty())
+    {
+        return None;
     }
+    let mut resolved = named(&target["role"], &target["accessibleName"])
+        .or_else(|| named(&fingerprint["role"], &fingerprint["name"]))?;
+    if let Some(ordinal) = target.get("ordinal").filter(|ordinal| !ordinal.is_null()) {
+        resolved["ordinal"] = ordinal.clone();
+    }
+    for key in ["framePath", "shadowPath"] {
+        if let Some(path) = target[key].as_array().filter(|path| !path.is_empty()) {
+            resolved[key] = json!(path);
+        }
+    }
+    Some(resolved)
 }
 
 pub(crate) struct Saved {
     pub(crate) definition: Value,
-    /// Steps left out because their target has no role and name to replay.
+    /// Steps left out because a snapshot ref has no replayable target.
     pub(crate) skipped: Vec<Value>,
 }
 
@@ -177,22 +211,26 @@ pub(crate) fn build(
         .find(|step| step.tool == "navigate")
         .and_then(|step| step.args["url"].as_str())
         .and_then(origin);
-    let mut inputs = Map::new();
+    let mut inputs: Map<String, Value> = named
+        .iter()
+        .map(|(name, value)| (name.clone(), json!({"type":json_type(value)})))
+        .collect();
     let mut secrets = Vec::new();
     let mut skipped = Vec::new();
     let mut steps = Vec::new();
     for step in recorded {
         let mut args = step.args.clone();
+        if step.unresolved_ref {
+            hide_secrets(step, &mut args, named, &mut Map::new(), &mut secrets);
+            skipped.push(json!({"tool": step.tool, "reason": "its snapshot ref could not be converted to a replayable target"}));
+            continue;
+        }
         if let Some(fields) = args.as_object_mut() {
             for key in DROPPED_ARGS {
                 fields.remove(*key);
             }
         }
-        if !retarget(&mut args, step.resolved.as_ref()) {
-            skipped.push(json!({"tool": step.tool, "reason": "its snapshot ref resolved to no role and accessible name"}));
-            continue;
-        }
-        hide_secrets(&step.tool, &mut args, &mut inputs, &mut secrets);
+        hide_secrets(step, &mut args, named, &mut inputs, &mut secrets);
         steps.push((step.tool.clone(), args));
     }
     if steps.is_empty() {
@@ -203,11 +241,9 @@ pub(crate) fn build(
             || value
                 .as_str()
                 .is_some_and(|text| secrets.iter().any(|secret| secret == text));
-        let mut declared = json!({"type": json_type(value)});
         if !secret {
-            declared["default"] = value.clone();
+            inputs[input]["default"] = value.clone();
         }
-        inputs.insert(input.clone(), declared);
     }
     let base_url = base_url.filter(|_| !inputs.contains_key("baseUrl"));
     let mut rebased = false;
@@ -243,35 +279,75 @@ pub(crate) fn build(
     })
 }
 
-/// A snapshot ref names an element of one snapshot, so it becomes the role,
-/// name and ordinal it resolved to; false when there is none. Selectors the
-/// caller wrote are kept as written.
-fn retarget(args: &mut Value, resolved: Option<&Value>) -> bool {
-    let Some(target) = args.get_mut("target") else {
-        return true;
-    };
-    if target.get("snapshotRef").is_none_or(Value::is_null) {
-        return true;
+/// Use the observed target or wait condition with its original scope. Refuse
+/// other refs rather than matching them to unrelated evidence.
+fn retarget(args: &mut Value, evidence: &[Value]) -> bool {
+    if let Some(target) = args
+        .get_mut("target")
+        .filter(|target| target["snapshotRef"].is_string())
+    {
+        let Some(resolved) = evidence.iter().find_map(resolution) else {
+            return false;
+        };
+        *target = resolved;
     }
-    let Some(resolved) = resolved else {
-        return false;
-    };
-    *target = resolved.clone();
-    true
+    if let Some(condition) = args
+        .get_mut("condition")
+        .filter(|value| has_snapshot_ref(value))
+    {
+        let Some(observed) = evidence.iter().find(|item| item["kind"] == "wait") else {
+            return false;
+        };
+        if !observed["condition"].is_object() {
+            return false;
+        }
+        *condition = observed["condition"].clone();
+    }
+    !has_snapshot_ref(args)
+}
+
+fn has_snapshot_ref(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.get("snapshotRef").is_some_and(Value::is_string)
+                || fields.values().any(has_snapshot_ref)
+        }
+        Value::Array(items) => items.iter().any(has_snapshot_ref),
+        _ => false,
+    }
+}
+
+fn sensitive_evidence(item: &Value) -> bool {
+    match item["kind"].as_str() {
+        Some("resolution") => {
+            sensitive_metadata(&item["target"])
+                || types::identifier_names_a_secret(
+                    item["fingerprint"]["name"].as_str().unwrap_or_default(),
+                )
+                || sensitive_attributes(&item["fingerprint"]["stableAttributes"])
+        }
+        Some("controlAction") => {
+            item["action"]["state"]["kind"] == "redacted"
+                || sensitive_metadata(&item["action"]["target"])
+        }
+        _ => false,
+    }
 }
 
 fn hide_secrets(
-    tool: &str,
+    step: &Recorded,
     args: &mut Value,
+    named: &Map<String, Value>,
     inputs: &mut Map<String, Value>,
     secrets: &mut Vec<String>,
 ) {
-    if tool == "intent_enter_code" {
+    if step.tool == "intent_enter_code" {
         if let Some(code) = args.get_mut("code") {
-            hide(code, "code", inputs, secrets);
+            hide(code, "code", named, inputs, secrets);
         }
     }
-    let label = [args.get("target"), args.get("hints")]
+    let targets = [args.get("target"), args.get("hints")];
+    let label = targets
         .into_iter()
         .flatten()
         .map(labels)
@@ -282,21 +358,43 @@ fn hide_secrets(
         )
         .collect::<Vec<_>>()
         .join(" ");
-    if types::identifier_names_a_secret(&label) {
-        if let Some(value) = args.get_mut("value") {
-            hide(value, &label, inputs, secrets);
+    let sensitive = step.sensitive_target
+        || types::identifier_names_a_secret(&label)
+        || targets.into_iter().flatten().any(sensitive_metadata)
+        || args["selector"]
+            .as_str()
+            .is_some_and(types::identifier_names_a_secret);
+    if sensitive {
+        let key = if step.tool == "control_action" {
+            "action"
+        } else {
+            "value"
+        };
+        if let Some(value) = args.get_mut(key) {
+            let label = if label.is_empty() {
+                "typed value"
+            } else {
+                &label
+            };
+            hide(value, label, named, inputs, secrets);
         }
     }
-    for field in args
+    let shared_hints = args["hints"].clone();
+    for (index, field) in args
         .get_mut("fields")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
+        .enumerate()
     {
         let label = labels(field);
-        if types::identifier_names_a_secret(&label) {
+        if sensitive_metadata(field)
+            || sensitive_metadata(&field["hints"])
+            || sensitive_metadata(&shared_hints)
+            || step.sensitive_fields.get(index) == Some(&true)
+        {
             if let Some(value) = field.get_mut("value") {
-                hide(value, &label, inputs, secrets);
+                hide(value, &label, named, inputs, secrets);
             }
         }
     }
@@ -304,17 +402,42 @@ fn hide_secrets(
 
 /// The names a target, hints or form field gives its control.
 fn labels(value: &Value) -> String {
-    ["accessibleName", "label", "name", "purpose", "testId"]
-        .iter()
-        .filter_map(|key| value.get(*key).and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
+    [
+        "accessibleName",
+        "label",
+        "name",
+        "purpose",
+        "testId",
+        "css",
+    ]
+    .iter()
+    .filter_map(|key| value.get(*key).and_then(Value::as_str))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+fn sensitive_metadata(value: &Value) -> bool {
+    types::identifier_names_a_secret(&labels(value)) || sensitive_attributes(&value["attributes"])
+}
+
+fn sensitive_attributes(attributes: &Value) -> bool {
+    ["type", "id", "name", "placeholder", "aria-label"]
+        .into_iter()
+        .filter_map(|key| attributes[key].as_str())
+        .any(types::identifier_names_a_secret)
+        || attributes["autocomplete"].as_str().is_some_and(|value| {
+            value.split_ascii_whitespace().any(|token| {
+                let token = token.to_ascii_lowercase();
+                token.starts_with("cc-") || types::identifier_names_a_secret(&token)
+            })
+        })
 }
 
 /// Replaces a secret string, or the `value` of a form field value object.
 fn hide(
     value: &mut Value,
     label: &str,
+    named: &Map<String, Value>,
     inputs: &mut Map<String, Value>,
     secrets: &mut Vec<String>,
 ) {
@@ -329,7 +452,10 @@ fn hide(
         return;
     };
     secrets.push(text.to_owned());
-    let name = input_name(label, inputs);
+    let name = named
+        .iter()
+        .find(|(_, value)| value.as_str() == Some(text))
+        .map_or_else(|| input_name(label, inputs), |(name, _)| name.clone());
     inputs.insert(
         name.clone(),
         json!({"type":"string","description":"Typed into a secret field; never saved."}),
@@ -526,7 +652,7 @@ mod tests {
         assert_eq!(
             saved.skipped,
             [
-                json!({"tool":"control_action","reason":"its snapshot ref resolved to no role and accessible name"})
+                json!({"tool":"control_action","reason":"its snapshot ref could not be converted to a replayable target"})
             ]
         );
         assert_eq!(
@@ -565,5 +691,79 @@ mod tests {
         assert!(build("x", None, &Map::new(), &recorder.steps("s1")).is_err());
         recorder.forget("s1");
         assert!(recorder.steps("s1").is_empty());
+    }
+
+    #[test]
+    fn a_save_requires_inputs_for_unclassified_typing_and_sensitive_form_controls() {
+        let recorder = Recorder::default();
+        recorder.record(
+            "type_text",
+            &json!({"sessionId":"s1","selector":"#field","value":"synthetic-password"}),
+            &json!({"status":"completed","evidence":[{"kind":"resolution","target":{"css":"#field"}}]}),
+        );
+        recorder.record(
+            "intent_complete_form",
+            &json!({"sessionId":"s1","fields":[
+                {"name":"Card number","value":{"kind":"setText","value":"synthetic-card"}},
+                {"name":"Unlabeled","value":{"kind":"setText","value":"synthetic-code"}},
+                {"name":"City","value":{"kind":"setText","value":"Paris"}}]}),
+            &json!({"status":"completed","evidence":[
+                {"kind":"configuration","name":"completeFormField","value":"Card number"},
+                {"kind":"configuration","name":"completeFormField","value":"Unlabeled"},
+                {"kind":"resolution","fingerprint":{"stableAttributes":{"autocomplete":"one-time-code"}}},
+                {"kind":"configuration","name":"completeFormField","value":"City"}]}),
+        );
+        let named = json!({"card":"synthetic-card","typedValue":"Paris"});
+        let saved = build(
+            "pay",
+            None,
+            named.as_object().unwrap(),
+            &recorded(&recorder),
+        )
+        .unwrap();
+        let definition = saved.definition;
+        assert_eq!(
+            definition["steps"][0]["args"]["value"],
+            json!({"$input":"typedValue2"})
+        );
+        assert_eq!(definition["inputs"]["typedValue"]["default"], "Paris");
+        for name in ["typedValue2", "card", "unlabeled"] {
+            assert_eq!(definition["inputs"][name]["type"], "string");
+            assert!(definition["inputs"][name].get("default").is_none());
+        }
+        assert!(!definition.to_string().contains("synthetic-"));
+        crate::workflows::parse("pay", definition.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn snapshot_targets_keep_scope_and_waits_use_the_observed_condition() {
+        let recorder = Recorder::default();
+        let scope = json!([{"role":"iframe","accessibleName":"Payment","ordinal":0}]);
+        let target = json!({"role":"button","accessibleName":"Continue","framePath":scope});
+        recorder.record(
+            "control_action",
+            &json!({"sessionId":"s1","target":{"snapshotRef":"e1"},"action":{"kind":"activate"}}),
+            &json!({"status":"completed","evidence":[{"kind":"controlAction","action":{"target":target}}]}),
+        );
+        let condition = json!({"kind":"all","conditions":[
+            {"kind":"element","target":target,"state":"visible"},
+            {"kind":"element","target":{"role":"textbox","accessibleName":"Email"},"state":"enabled"}]});
+        recorder.record(
+            "wait_for",
+            &json!({"sessionId":"s1","condition":{"kind":"all","conditions":[
+                {"kind":"element","target":{"snapshotRef":"e1"},"state":"visible"},
+                {"kind":"element","target":{"snapshotRef":"e2"},"state":"enabled"}]},"timeoutMs":100}),
+            &json!({"status":"completed","evidence":[{"kind":"wait","condition":condition}]}),
+        );
+        recorder.record(
+            "intent_follow",
+            &json!({"sessionId":"s1","hints":{"snapshotRef":"e1"}}),
+            &json!({"status":"completed"}),
+        );
+        let saved = build("scoped", None, &Map::new(), &recorded(&recorder)).unwrap();
+        assert_eq!(saved.definition["steps"][0]["args"]["target"], target);
+        assert_eq!(saved.definition["steps"][1]["args"]["condition"], condition);
+        assert_eq!(saved.skipped.len(), 1);
+        assert!(!saved.definition.to_string().contains("snapshotRef"));
     }
 }
