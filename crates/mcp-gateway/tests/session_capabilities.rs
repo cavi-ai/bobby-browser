@@ -21,8 +21,8 @@ fn listed_session_id_schema(tools: &Value) -> &Value {
         .unwrap()
         .iter()
         .find(|tool| tool["name"] == "session_capabilities")
-        .unwrap_or_else(|| panic!("session_capabilities advertised: {tools}"))["inputSchema"]
-        ["properties"]["sessionId"]
+        .expect("tools/list should advertise session_capabilities")["inputSchema"]["properties"]
+        ["sessionId"]
 }
 
 #[tokio::test]
@@ -121,7 +121,7 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
     .await;
     let session = listed["result"]["structuredContent"]["sessions"][0]["id"]
         .as_str()
-        .unwrap_or_else(|| panic!("eval fixture session: {listed}"))
+        .expect("session_list should return the fixture ID")
         .to_owned();
 
     let tools = rpc(&live.server, 3, "tools/list", json!({})).await;
@@ -131,8 +131,11 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         .and_then(|examples| examples.first())
         .and_then(Value::as_str)
         .or_else(|| schema["default"].as_str())
-        .unwrap_or_else(|| panic!("fixture sessionId example: {schema}"));
-    assert_eq!(advertised, session, "{schema}");
+        .expect("sessionId should have a fixture example or default");
+    assert!(
+        advertised == session,
+        "the advertised ID should match the fixture ID"
+    );
 
     let response = rpc(
         &live.server,
@@ -141,10 +144,13 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         json!({"name":"session_capabilities","arguments":{"sessionId": advertised}}),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
-    assert_eq!(
-        response["result"]["structuredContent"]["sessionId"], session,
-        "{response}"
+    assert!(
+        response.get("error").is_none(),
+        "session_capabilities should succeed"
+    );
+    assert!(
+        response["result"]["structuredContent"]["sessionId"] == session,
+        "session_capabilities should return the fixture ID"
     );
 
     let other_connection = Server::new(Arc::new(AuthenticatedRuntime::new(
@@ -159,14 +165,23 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         json!({"name":"session_close","arguments":{"sessionId":session}}),
     )
     .await;
-    assert_eq!(
-        closed["result"]["structuredContent"]["closed"], true,
-        "{closed}"
+    assert!(
+        closed["result"]["structuredContent"]["closed"].as_bool() == Some(true),
+        "the other connection should close the fixture"
     );
 
     let tools = rpc(&live.server, 5, "tools/list", json!({})).await;
     let schema = listed_session_id_schema(&tools);
-    assert_eq!(schema["format"], "uuid", "{schema}");
-    assert!(schema.get("default").is_none(), "{schema}");
-    assert!(schema.get("examples").is_none(), "{schema}");
+    assert!(
+        schema["format"] == "uuid",
+        "sessionId should keep its UUID format"
+    );
+    assert!(
+        schema.get("default").is_none(),
+        "sessionId should drop its fixture default"
+    );
+    assert!(
+        schema.get("examples").is_none(),
+        "sessionId should drop its fixture example"
+    );
 }
