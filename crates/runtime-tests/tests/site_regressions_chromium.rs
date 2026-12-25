@@ -47,6 +47,7 @@ cases::every_case!(
     a_dialog_wait_allows_the_click_that_opens_it,
     a_collect_links_workflow_reads_every_page,
     intent_extract_reads_href_and_attributes,
+    a_navigation_that_starts_a_service_worker_completes,
 );
 
 #[tokio::test(flavor = "multi_thread")]

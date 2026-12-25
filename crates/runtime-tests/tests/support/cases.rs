@@ -522,6 +522,65 @@ pub async fn workflow_start_reports_the_settled_page(rig: &Rig) {
     live.close().await;
 }
 
+/// A page's service worker installs, and a later navigation that starts the
+/// stopped worker completes.
+pub async fn a_navigation_that_starts_a_service_worker_completes(rig: &Rig) {
+    const WORKER: &str = r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", (event) => event.respondWith(fetch(event.request)));"#;
+    let host = page(
+        "Host",
+        r#"<p id="state">waiting</p><script>
+            navigator.serviceWorker.register("/sw.js")
+              .then(() => navigator.serviceWorker.ready)
+              .then(() => { document.getElementById("state").textContent = "ready"; })
+              .catch((error) => { document.getElementById("state").textContent = "failed: " + error; });
+        </script>"#,
+    );
+    let site = FixtureSite::spawn(vec![
+        ("/host", Route::Html(host)),
+        (
+            "/next",
+            Route::Html(page("Next", "<main><h1>Next</h1></main>")),
+        ),
+        (
+            "/sw.js",
+            Route::Raw {
+                content_type: "text/javascript",
+                body: WORKER.into(),
+            },
+        ),
+    ])
+    .await;
+    let first = Live::open(rig, &site.url("/host")).await;
+    let ready = first
+        .call(
+            "wait_for",
+            json!({
+                "condition":{"kind":"text","target":{"css":"#state"},
+                             "matcher":{"kind":"exact","value":"ready"}},
+                "timeoutMs":10000
+            }),
+        )
+        .await;
+    assert_eq!(
+        ready["status"], "completed",
+        "the worker never activated: {ready}"
+    );
+    first.close().await;
+    // Chromium stops a worker after 30 s idle, so the next navigation starts it.
+    tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+    let second = Live::open(rig, &site.url("/next")).await;
+    let mut urls = Vec::new();
+    strings_under(&second.started, "url", &mut urls);
+    assert!(
+        urls.iter().any(|url| url.ends_with("/next")),
+        "workflow_start did not reach the worker's page: {}",
+        second.started
+    );
+    second.close().await;
+}
+
 /// Content a script inserts after load is in the first `workflow_observe`
 /// after `navigate`.
 pub async fn observe_after_navigate_includes_late_content(rig: &Rig) {

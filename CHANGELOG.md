@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- Chromium navigations to a page a service worker controls no longer stall before the page loads.
 - `intent_fill` and `intent_complete_form` return a form snapshot failure instead of continuing with an unresolved control id.
 - The Python and Rust `workflow_run` helpers accept `runId` and `from` so a stopped file workflow can resume.
 - `job_submit.payload` and `extract_structured.schema` advertise `type: object`.
