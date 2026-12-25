@@ -940,54 +940,155 @@ impl CommandJournal for LiveJournal {
 }
 
 pub async fn live_server(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, false, 0, false, false, false).await
+    live_server_with_modes(handle, LiveServerModes::succeed()).await
+}
+
+pub async fn live_server_eval_fixture(handle: CapabilityHandle) -> LiveServer {
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            eval_fixture: true,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_adaptive_server(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, false, 0, false, false, true).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            adaptive_http: true,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_restarting_accessibility(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, false, 0, true, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            restart_accessibility: true,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_failing_navigation_interface(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, false, 0, false, true, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            fail_navigation_interface: true,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_blocking_open(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Block, false, 0, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            open_mode: LiveOpenMode::Block,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_failing_open(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Fail, false, 0, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            open_mode: LiveOpenMode::Fail,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_failing_open_and_delete_once(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Fail, false, 1, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            open_mode: LiveOpenMode::Fail,
+            delete_failures: 1,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_blocking_delete(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, true, 0, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            block_delete: true,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_failing_delete_once(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, false, 1, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            delete_failures: 1,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
 pub async fn live_server_blocking_failing_delete_once(handle: CapabilityHandle) -> LiveServer {
-    live_server_with_modes(handle, LiveOpenMode::Succeed, true, 1, false, false, false).await
+    live_server_with_modes(
+        handle,
+        LiveServerModes {
+            block_delete: true,
+            delete_failures: 1,
+            ..LiveServerModes::succeed()
+        },
+    )
+    .await
 }
 
-async fn live_server_with_modes(
-    handle: CapabilityHandle,
+struct LiveServerModes {
     open_mode: LiveOpenMode,
     block_delete: bool,
     delete_failures: usize,
     restart_accessibility: bool,
     fail_navigation_interface: bool,
     adaptive_http: bool,
-) -> LiveServer {
+    eval_fixture: bool,
+}
+
+impl LiveServerModes {
+    fn succeed() -> Self {
+        Self {
+            open_mode: LiveOpenMode::Succeed,
+            block_delete: false,
+            delete_failures: 0,
+            restart_accessibility: false,
+            fail_navigation_interface: false,
+            adaptive_http: false,
+            eval_fixture: false,
+        }
+    }
+}
+
+async fn live_server_with_modes(handle: CapabilityHandle, modes: LiveServerModes) -> LiveServer {
+    let LiveServerModes {
+        open_mode,
+        block_delete,
+        delete_failures,
+        restart_accessibility,
+        fail_navigation_interface,
+        adaptive_http,
+        eval_fixture,
+    } = modes;
     let root = tempfile::tempdir().expect("harness tempdir");
     let journal = Arc::new(LiveJournal {
         inner: JsonlJournal::open(root.path().join("journal.jsonl"))
@@ -1088,12 +1189,15 @@ async fn live_server_with_modes(
     } else {
         authenticated
     };
-    let server = Arc::new(Server::for_interface(
-        interface,
-        handle.clone(),
-        EventStore::new(16_384),
-        resources,
-    ));
+    let server = Arc::new(
+        Server::for_interface(
+            interface,
+            handle.clone(),
+            EventStore::new(16_384),
+            resources,
+        )
+        .with_eval_fixture(eval_fixture),
+    );
     LiveServer {
         server,
         journal,
