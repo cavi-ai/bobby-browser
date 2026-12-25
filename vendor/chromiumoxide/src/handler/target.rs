@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chromiumoxide_cdp::cdp::browser_protocol::target::DetachFromTargetParams;
 use futures::channel::oneshot::Sender;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
@@ -12,7 +11,10 @@ use chromiumoxide_cdp::cdp::CdpEventMessage;
 use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams};
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
-    target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
+    target::{
+        AttachToTargetParams, FilterEntry, SessionId, SetAutoAttachParams, TargetFilter, TargetId,
+        TargetInfo,
+    },
 };
 use chromiumoxide_cdp::cdp::events::CdpEvent;
 use chromiumoxide_types::{Command, Method, Request, Response};
@@ -278,18 +280,6 @@ impl Target {
                         method: runtime_cmd.identifier(),
                         session_id: Some(ev.session_id.clone().into()),
                         params: serde_json::to_value(runtime_cmd).unwrap(),
-                    }));
-                }
-
-                if "service_worker" == &ev.target_info.r#type {
-                    let detach_command = DetachFromTargetParams::builder()
-                        .session_id(ev.session_id.clone())
-                        .build();
-
-                    self.queued_events.push_back(TargetEvent::Request(Request {
-                        method: detach_command.identifier(),
-                        session_id: self.session_id.clone().map(Into::into),
-                        params: serde_json::to_value(detach_command).unwrap(),
                     }));
                 }
             }
@@ -585,10 +575,19 @@ impl Target {
     }
 
     pub(crate) fn page_init_commands(timeout: Duration) -> CommandChain {
+        // Service workers stay unattached: one paused here and detached before
+        // its resume lands never starts, and every navigation it controls stalls.
+        let skip = |kind: &str| FilterEntry::builder().r#type(kind).exclude(true).build();
         let attach = SetAutoAttachParams::builder()
             .flatten(true)
             .auto_attach(true)
             .wait_for_debugger_on_start(true)
+            .filter(TargetFilter::new(vec![
+                skip("service_worker"),
+                skip("browser"),
+                skip("tab"),
+                FilterEntry::default(),
+            ]))
             .build()
             .unwrap();
         // Performance and Log stay off: each enabled domain makes the page
