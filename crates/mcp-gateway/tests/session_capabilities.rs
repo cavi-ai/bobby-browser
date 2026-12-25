@@ -1,3 +1,5 @@
+mod common;
+
 use interface_core::AuthorityStore;
 use jiff::SignedDuration as Duration;
 use mcp_gateway::Server;
@@ -11,6 +13,16 @@ async fn rpc(server: &Server, id: u64, method: &str, params: Value) -> Value {
         .handle_message(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
         .await
         .unwrap()
+}
+
+fn listed_session_id_schema(tools: &Value) -> &Value {
+    &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "session_capabilities")
+        .expect("tools/list should advertise session_capabilities")["inputSchema"]["properties"]
+        ["sessionId"]
 }
 
 #[tokio::test]
@@ -79,4 +91,97 @@ async fn session_capabilities_is_a_read_only_tool_with_a_validated_output() {
     assert!(listed["result"]["structuredContent"]["sessions"][0]
         .get("features")
         .is_none());
+}
+
+// mcpeval synthesizes sessionId from the advertised schema. After the eval
+// fixture opens a live session, tools/list must name that session so a
+// schema-built session_capabilities call succeeds.
+#[tokio::test]
+async fn eval_fixture_session_capabilities_uses_the_live_session() {
+    let authority = AuthorityStore::in_memory();
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid::Uuid::new_v4()),
+            Capability::ALL.to_vec(),
+            types::WireTimestamp::now() + Duration::from_mins(5),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let handle = authority.verify(&token).await.unwrap();
+    let live = common::live_server_eval_fixture(handle).await;
+    common::initialize(&live.server).await;
+
+    let listed = rpc(
+        &live.server,
+        2,
+        "tools/call",
+        json!({"name":"session_list","arguments":{}}),
+    )
+    .await;
+    let session = listed["result"]["structuredContent"]["sessions"][0]["id"]
+        .as_str()
+        .expect("session_list should return the fixture ID")
+        .to_owned();
+
+    let tools = rpc(&live.server, 3, "tools/list", json!({})).await;
+    let schema = listed_session_id_schema(&tools);
+    let advertised = schema["examples"]
+        .as_array()
+        .and_then(|examples| examples.first())
+        .and_then(Value::as_str)
+        .or_else(|| schema["default"].as_str())
+        .expect("sessionId should have a fixture example or default");
+    assert!(
+        advertised == session,
+        "the advertised ID should match the fixture ID"
+    );
+
+    let response = rpc(
+        &live.server,
+        4,
+        "tools/call",
+        json!({"name":"session_capabilities","arguments":{"sessionId": advertised}}),
+    )
+    .await;
+    assert!(
+        response.get("error").is_none(),
+        "session_capabilities should succeed"
+    );
+    assert!(
+        response["result"]["structuredContent"]["sessionId"] == session,
+        "session_capabilities should return the fixture ID"
+    );
+
+    let other_connection = Server::new(Arc::new(AuthenticatedRuntime::new(
+        live.runtime.clone(),
+        live.handle.clone(),
+    )));
+    common::initialize(&other_connection).await;
+    let closed = rpc(
+        &other_connection,
+        2,
+        "tools/call",
+        json!({"name":"session_close","arguments":{"sessionId":session}}),
+    )
+    .await;
+    assert!(
+        closed["result"]["structuredContent"]["closed"].as_bool() == Some(true),
+        "the other connection should close the fixture"
+    );
+
+    let tools = rpc(&live.server, 5, "tools/list", json!({})).await;
+    let schema = listed_session_id_schema(&tools);
+    assert!(
+        schema["format"] == "uuid",
+        "sessionId should keep its UUID format"
+    );
+    assert!(
+        schema.get("default").is_none(),
+        "sessionId should drop its fixture default"
+    );
+    assert!(
+        schema.get("examples").is_none(),
+        "sessionId should drop its fixture example"
+    );
 }

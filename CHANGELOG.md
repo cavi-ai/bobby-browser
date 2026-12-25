@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- Eval-fixture `tools/list` advertises the live session on `session_capabilities`, so a schema-built read-only call inspects that session.
 - `intent_fill` and `intent_complete_form` return a form snapshot failure instead of continuing with an unresolved control id.
 - The Python and Rust `workflow_run` helpers accept `runId` and `from` so a stopped file workflow can resume.
 - `job_submit.payload` and `extract_structured.schema` advertise `type: object`.

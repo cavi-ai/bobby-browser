@@ -35,7 +35,8 @@ use crate::protocol::{
 use crate::resources::{static_resource_body, static_resources};
 use crate::schema::{
     advertised_tool_output_schema, advertised_tool_schema_for_capabilities,
-    apply_runtime_tool_limits, validate_tool_arguments, MAX_RECOVERABLE_WORKFLOWS,
+    apply_runtime_tool_limits, bind_eval_fixture_session_id, validate_tool_arguments,
+    MAX_RECOVERABLE_WORKFLOWS,
 };
 use crate::tool_args::*;
 use crate::workflow_handles::{WorkflowHandleError, WorkflowHandles};
@@ -654,7 +655,7 @@ impl Server {
         match method {
             "ping" if empty_object(&params) => self.authenticated_empty(id, json!({})),
             "ping" => error(id, INVALID_PARAMS, "Invalid params", None),
-            "tools/list" => self.list_tools(id, params),
+            "tools/list" => self.list_tools(id, params).await,
             "tools/call" => {
                 self.call_tool(id, params, self.operational_metrics.as_ref())
                     .await
@@ -884,7 +885,7 @@ impl Server {
         changed
     }
 
-    fn list_tools(&self, id: Value, params: Value) -> Value {
+    async fn list_tools(&self, id: Value, params: Value) -> Value {
         let context = self.request_context();
         if let Err(interface_error) = self.authorization.validate(&context) {
             return interface_error_response(id, interface_error);
@@ -899,6 +900,10 @@ impl Server {
                 None,
             )
             .capabilities;
+        let fixture_session = match &*self.lifecycle.lock().await {
+            Lifecycle::Ready { fixture } => fixture.clone(),
+            _ => None,
+        };
         let mut tools = Vec::new();
         let mut descriptors = crate::catalog::DESCRIPTORS.iter().collect::<Vec<_>>();
         descriptors.sort_by_key(|tool| tool.catalog_order);
@@ -923,6 +928,20 @@ impl Server {
                     self.resources.max_download_bytes(),
                     self.resources.downloads_root(),
                 );
+                if let Some(session) = fixture_session
+                    .as_ref()
+                    .filter(|_| name == "session_capabilities")
+                {
+                    // Other connections can close the fixture without updating this lifecycle.
+                    let session_exists = self
+                        .runtime
+                        .list_sessions(context.clone())
+                        .await
+                        .is_ok_and(|sessions| sessions.iter().any(|state| &state.id == session));
+                    if session_exists {
+                        bind_eval_fixture_session_id(&mut input_schema, session);
+                    }
+                }
                 tools.push(json!({
                     "name": name,
                     "title": tool_title(name),
