@@ -307,3 +307,106 @@ pub(super) fn names_credential_field(value: &str) -> bool {
     .iter()
     .any(|marker| lower.contains(marker))
 }
+
+/// Page text the companion must not forward: disclosed secret material, or
+/// markup that was supposed to be sanitized away. A word like "password" is
+/// not a disclosure; a password FIELD's value is withheld at the control
+/// level by the content script.
+pub(super) fn unsafe_observation_text(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    worker_pool::secret_material::contains_secret_material(value)
+        || ["<script", " onclick=", " onload="]
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+pub(super) fn safe_frame_candidate_metadata(value: &str) -> bool {
+    if matches!(
+        value,
+        "Password"
+            | "Authentication code"
+            | "Card details"
+            | "Card number"
+            | "Expiry"
+            | "CVC"
+            | "3-D Secure challenge"
+            | "Challenge code"
+    ) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    !unsafe_observation_text(value)
+        && !((lower.contains("card")
+            || lower.contains("cvc")
+            || lower.contains("cvv")
+            || lower.contains("otp")
+            || lower.contains("expiry")
+            || lower.contains("code"))
+            && value.chars().filter(char::is_ascii_digit).count() >= 3)
+        && value
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .all(|token| token.len() < 32)
+        && value.chars().filter(char::is_ascii_digit).count() < 12
+}
+
+pub(super) fn sensitive_frame_inspection_target(target: &TargetSpec, selector: &str) -> bool {
+    let sensitive = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        inspect::names_credential_field(value)
+            || [
+                "authentication",
+                "card",
+                "cvc",
+                "cvv",
+                "otp",
+                "expiry",
+                "challenge code",
+                "verification code",
+                "security code",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    };
+    [
+        Some(selector),
+        target.css.as_deref(),
+        target.test_id.as_deref(),
+        target.accessible_name.as_deref(),
+        target.label.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(sensitive)
+        || target
+            .attributes
+            .iter()
+            .any(|(name, value)| sensitive(name) || sensitive(value))
+}
+
+pub(super) fn is_framed_form_control_selector(selector: &str) -> bool {
+    let last = selector.rsplit('>').next().unwrap_or(selector).trim_start();
+    ["input", "textarea", "select"].into_iter().any(|tag| {
+        last.strip_prefix(tag).is_some_and(|rest| {
+            rest.is_empty() || matches!(rest.as_bytes()[0], b':' | b'[' | b'.' | b'#' | b' ')
+        })
+    })
+}
+
+pub(super) fn nonempty_field(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+pub(super) fn is_text_only_inspect_target(target: &types::TargetSpec) -> bool {
+    target.text.is_some()
+        && nonempty_field(&target.css).is_none()
+        && nonempty_field(&target.test_id).is_none()
+        && nonempty_field(&target.role).is_none()
+        && nonempty_field(&target.accessible_name).is_none()
+        && nonempty_field(&target.label).is_none()
+        && target.attributes.is_empty()
+        && target.frame_path.is_empty()
+        && target.shadow_path.is_empty()
+}
