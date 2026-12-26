@@ -1405,9 +1405,8 @@ fn interface_failure_outcome(
         command_id,
         error: types::CommandError {
             code: command_error_code(error.code),
-            // Job outcomes surface over MCP, so the message follows the same
-            // redaction rule as interface_error_response: only allowlisted
-            // operator diagnostics cross verbatim.
+            // Navigation runs after session creation. Only launch diagnostics
+            // from this path cross the MCP boundary verbatim.
             message: super::browser_launch_diagnostic(&error.message)
                 .unwrap_or_else(|| "runtime interface request failed".into()),
             layer: types::ErrorLayer::Interface,

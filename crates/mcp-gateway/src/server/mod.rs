@@ -58,10 +58,9 @@ tokio::task_local! {
 }
 
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
-/// Only the error text starting at this marker may cross the MCP boundary
-/// verbatim: it is written by the runtime as an operator-actionable diagnostic
-/// and contains no secrets. Everything else is redacted to the canonical code.
+/// Marks an operator-actionable browser launch diagnostic.
 pub(crate) const BROWSER_LAUNCH_DIAGNOSTIC_PREFIX: &str = "browser launch failed:";
+const HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX: &str = "executionPolicy.headless refused:";
 
 /// Extract the allowlisted browser-launch diagnostic from an interface error
 /// message. The marker is not always at index 0: `map_runtime_error` wraps the
@@ -73,6 +72,19 @@ pub(crate) fn browser_launch_diagnostic(message: &str) -> Option<String> {
     message
         .find(BROWSER_LAUNCH_DIAGNOSTIC_PREFIX)
         .map(|index| message[index..].to_owned())
+}
+
+/// Session validation writes this diagnostic at the start of the runtime detail.
+/// Browser command errors can carry page text and use a different wrapper.
+fn headless_refusal_diagnostic(error: &types::InterfaceError) -> Option<String> {
+    if error.code != types::InterfaceErrorCode::InvalidRequest {
+        return None;
+    }
+    error
+        .message
+        .strip_prefix("runtime request is invalid: ")
+        .filter(|detail| detail.starts_with(HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX))
+        .map(str::to_owned)
 }
 const MAX_PENDING_CANCELLATIONS: usize = 1024;
 /// How many notification frames `serve` may have queued for the writer before it
@@ -2564,11 +2576,14 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
     };
     // MCP clients are external agents: the message may carry secrets, so only
     // an allowlisted, operator-actionable diagnostic crosses this boundary.
-    let safe_diagnostic = browser_launch_diagnostic(&interface_error.message);
+    let launch_diagnostic = browser_launch_diagnostic(&interface_error.message);
+    let launch_failed = launch_diagnostic.is_some();
+    let safe_diagnostic =
+        launch_diagnostic.or_else(|| headless_refusal_diagnostic(&interface_error));
     interface_error.message = "runtime interface request failed".to_owned();
     let repair = if interface_error.reconciliation_required {
         crate::repair::unresolved_outcome_repair()
-    } else if safe_diagnostic.is_some() {
+    } else if launch_failed {
         crate::repair::browser_launch_repair()
     } else {
         crate::repair::repair_for_code(&code)
@@ -3347,6 +3362,67 @@ mod tests {
         let message = response["error"]["message"].as_str().unwrap();
         assert!(!message.contains(secret), "{message}");
         assert!(!response.to_string().contains(secret));
+    }
+
+    #[test]
+    fn headless_refusal_crosses_the_boundary_with_the_argument_repair() {
+        let refusal = "executionPolicy.headless refused: a headless session needs a disposable \
+                       Chromium profile; this runtime serves a durable profile in a visible browser";
+        let response = interface_error_response(
+            json!(13),
+            types::InterfaceError {
+                code: types::InterfaceErrorCode::InvalidRequest,
+                layer: types::ErrorLayer::Interface,
+                message: format!("runtime request is invalid: {refusal}"),
+                correlation_id: types::CorrelationId::new(),
+                command_id: None,
+                retryable: false,
+                retry_after_ms: None,
+                reconciliation_required: false,
+                required_capability: None,
+            },
+        );
+        assert_eq!(response["error"]["data"]["diagnostic"], json!(refusal));
+        let message = response["error"]["message"].as_str().expect("message");
+        assert!(message.contains("disposable Chromium profile"), "{message}");
+        assert!(message.contains("Fix the named argument"), "{message}");
+    }
+
+    #[test]
+    fn headless_refusal_marker_in_unrelated_details_is_redacted() {
+        let secret = "private-diagnostic";
+        let refusal = format!("{HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX} {secret}");
+        for (code, message) in [
+            (
+                types::InterfaceErrorCode::BrowserCommandFailed,
+                format!("browser command failed: {refusal}"),
+            ),
+            (
+                types::InterfaceErrorCode::BrowserCommandFailed,
+                format!("runtime request is invalid: {refusal}"),
+            ),
+            (
+                types::InterfaceErrorCode::InvalidRequest,
+                format!("runtime request is invalid: unexpected argument: {refusal}"),
+            ),
+        ] {
+            let response = interface_error_response(
+                json!(14),
+                types::InterfaceError {
+                    code,
+                    layer: types::ErrorLayer::Interface,
+                    message,
+                    correlation_id: types::CorrelationId::new(),
+                    command_id: None,
+                    retryable: false,
+                    retry_after_ms: None,
+                    reconciliation_required: false,
+                    required_capability: None,
+                },
+            );
+            assert!(response["error"]["data"].get("diagnostic").is_none());
+            assert!(!response.to_string().contains(secret));
+        }
     }
 
     #[test]

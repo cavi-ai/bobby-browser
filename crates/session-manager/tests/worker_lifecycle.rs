@@ -388,3 +388,92 @@ async fn a_launch_deadline_keeps_the_allowlisted_launch_diagnostic() {
         "browser launch failed: BiDi connection deadline exceeded"
     );
 }
+
+#[tokio::test]
+async fn a_headless_refusal_keeps_the_allowlisted_policy_diagnostic() {
+    let selector = Arc::new(BrowserWorkerSelector::new(
+        vec![engine_registration("chromium", BrowserEngine::Chromium)],
+        RequiredCapabilities::default(),
+    ));
+    let pool = Arc::new(WorkerPool::new(
+        8,
+        Arc::new(SelectedWorkerFactory::new(
+            selector,
+            EnginePreference::ManagedChromium,
+        )),
+    ));
+    let manager = SessionManager::new(pool);
+    let error = manager
+        .create(CreateSessionRequest {
+            profile: "default".into(),
+            proxy: None,
+            execution_policy: ExecutionPolicy {
+                headless: true,
+                ..Default::default()
+            },
+            zigzagzig: false,
+        })
+        .await
+        .expect_err("a worker that cannot run headless refuses the session");
+    let RuntimeError::InvalidRequest(message) = error else {
+        panic!("expected InvalidRequest, got {error:?}");
+    };
+    assert_eq!(
+        message,
+        "executionPolicy.headless refused: this browser worker cannot launch a session headless; \
+         use a Chromium session"
+    );
+}
+
+#[tokio::test]
+async fn headless_refusals_during_engine_selection_keep_the_policy_diagnostic() {
+    let selector = Arc::new(BrowserWorkerSelector::new(
+        vec![engine_registration("firefox", BrowserEngine::Firefox)],
+        RequiredCapabilities::default(),
+    ));
+    let pool = Arc::new(WorkerPool::new(
+        8,
+        Arc::new(SelectedWorkerFactory::new(
+            selector,
+            EnginePreference::for_engine(SkillBrowserEngine::Firefox),
+        )),
+    ));
+    let manager = SessionManager::new(pool.clone());
+    for (engine, diagnostic) in [
+        (
+            Some(SkillBrowserEngine::Firefox),
+            "executionPolicy.headless refused: executionPolicy.headless runs the session on \
+             Chromium; drop engine firefox or headless",
+        ),
+        (
+            None,
+            "executionPolicy.headless refused: executionPolicy.engine Chromium is not available \
+             in this runtime; run `bobby engine` to see the engines it can use",
+        ),
+        (
+            Some(SkillBrowserEngine::Chromium),
+            "executionPolicy.headless refused: executionPolicy.engine Chromium is not available \
+             in this runtime; run `bobby engine` to see the engines it can use",
+        ),
+    ] {
+        let error = manager
+            .create(CreateSessionRequest {
+                profile: "default".into(),
+                proxy: None,
+                execution_policy: ExecutionPolicy {
+                    engine,
+                    headless: true,
+                    ..Default::default()
+                },
+                zigzagzig: false,
+            })
+            .await
+            .expect_err("headless requires an available Chromium engine");
+        assert!(
+            matches!(&error, RuntimeError::InvalidRequest(message) if message == diagnostic),
+            "{error:?}"
+        );
+    }
+    assert!(manager.list().await.is_empty());
+    assert_eq!(pool.active_workers().await, 0);
+}
