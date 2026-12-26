@@ -6373,6 +6373,60 @@ async fn navigation_settle_ignores_repeated_text_content_churn() {
 
 #[tokio::test]
 #[ignore = "requires installed Chrome or Chromium"]
+async fn navigation_settle_preserves_title_and_late_content_updates() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker, page) = text_fixture(root.path(), "").await;
+    let settle = worker_pool::navigation_settle::navigation_settle_expression(
+        2_000,
+        "data:text/html,",
+        false,
+    );
+    // Start each sequence and its probe in the same browser task so delays
+    // are relative to the quiet window, independent of navigation latency.
+    for (script, expected_title) in [
+        (
+            r#"document.title = '100';
+            setTimeout(() => { document.title = '101'; }, 50);
+            setTimeout(() => { document.title = '102'; }, 200);
+            setTimeout(() => { document.title = '103'; }, 425);"#,
+            "103",
+        ),
+        (
+            r#"document.title = 'Starting';
+            const status = document.createElement('span');
+            status.textContent = '0';
+            document.body.append(status);
+            setTimeout(() => { status.textContent = '1'; }, 50);
+            setTimeout(() => { document.body.append(document.createElement('h1')); }, 100);
+            setTimeout(() => { status.textContent = 'Loading results'; }, 350);
+            setTimeout(() => { document.title = 'Results'; }, 500);"#,
+            "Results",
+        ),
+    ] {
+        let evidence = worker_pool::javascript_or_default(worker.javascript())
+            .evaluate_javascript(
+                &page,
+                &EvaluateJavaScriptCommand {
+                    expression: format!("(() => {{ {script}\nreturn {settle}; }})()"),
+                    timeout_ms: 5_000,
+                    await_promise: true,
+                },
+            )
+            .await
+            .unwrap();
+        let [Evidence::JavaScriptResult { value, .. }] = evidence.as_slice() else {
+            panic!("expected the settle result, got {evidence:?}");
+        };
+        let result =
+            worker_pool::navigation_settle::parse_settled(value.as_str().unwrap()).unwrap();
+        assert!(result.quiet);
+        assert_eq!(result.page.1, expected_title);
+    }
+    worker.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chrome or Chromium"]
 async fn disposable_profile_removed_on_close_and_preserved_on_terminate() {
     let root = tempfile::tempdir().unwrap();
     let profiles_dir = root.path().join("profiles");
