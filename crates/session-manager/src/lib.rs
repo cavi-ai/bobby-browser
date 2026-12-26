@@ -233,7 +233,11 @@ impl SessionManager {
             if session.execution_policy.headless {
                 if let Err(error) = workers.require_headless(&session.id).await {
                     workers.forget_session_engine(&session.id).await;
-                    return Err(RuntimeError::InvalidRequest(error.message));
+                    // The MCP gateway passes this lead and the refusal after it to the agent.
+                    return Err(RuntimeError::InvalidRequest(format!(
+                        "executionPolicy.headless refused: {}",
+                        error.message
+                    )));
                 }
             }
             if let Err(error) = workers.lease(session.id.clone()).await {

@@ -58,10 +58,12 @@ tokio::task_local! {
 }
 
 const MAX_RESOURCE_ENCODED_BYTES: usize = 768 * 1024;
-/// Only the error text starting at this marker may cross the MCP boundary
-/// verbatim: it is written by the runtime as an operator-actionable diagnostic
-/// and contains no secrets. Everything else is redacted to the canonical code.
+/// Only error text starting at this marker or `HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX`
+/// may cross the MCP boundary verbatim: the runtime writes both as actionable
+/// diagnostics with no secrets. Everything else is redacted to the canonical code.
 pub(crate) const BROWSER_LAUNCH_DIAGNOSTIC_PREFIX: &str = "browser launch failed:";
+/// Leads a headless refusal; the text after it names the policy that blocked the session.
+pub(crate) const HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX: &str = "executionPolicy.headless refused:";
 
 /// Extract the allowlisted browser-launch diagnostic from an interface error
 /// message. The marker is not always at index 0: `map_runtime_error` wraps the
@@ -73,6 +75,15 @@ pub(crate) fn browser_launch_diagnostic(message: &str) -> Option<String> {
     message
         .find(BROWSER_LAUNCH_DIAGNOSTIC_PREFIX)
         .map(|index| message[index..].to_owned())
+}
+
+/// Any allowlisted diagnostic in an interface error message, from its marker on.
+pub(crate) fn allowlisted_diagnostic(message: &str) -> Option<String> {
+    browser_launch_diagnostic(message).or_else(|| {
+        message
+            .find(HEADLESS_REFUSAL_DIAGNOSTIC_PREFIX)
+            .map(|index| message[index..].to_owned())
+    })
 }
 const MAX_PENDING_CANCELLATIONS: usize = 1024;
 /// How many notification frames `serve` may have queued for the writer before it
@@ -2564,11 +2575,12 @@ fn interface_error_response(id: Value, mut interface_error: types::InterfaceErro
     };
     // MCP clients are external agents: the message may carry secrets, so only
     // an allowlisted, operator-actionable diagnostic crosses this boundary.
-    let safe_diagnostic = browser_launch_diagnostic(&interface_error.message);
+    let launch_failed = browser_launch_diagnostic(&interface_error.message).is_some();
+    let safe_diagnostic = allowlisted_diagnostic(&interface_error.message);
     interface_error.message = "runtime interface request failed".to_owned();
     let repair = if interface_error.reconciliation_required {
         crate::repair::unresolved_outcome_repair()
-    } else if safe_diagnostic.is_some() {
+    } else if launch_failed {
         crate::repair::browser_launch_repair()
     } else {
         crate::repair::repair_for_code(&code)
@@ -3347,6 +3359,30 @@ mod tests {
         let message = response["error"]["message"].as_str().unwrap();
         assert!(!message.contains(secret), "{message}");
         assert!(!response.to_string().contains(secret));
+    }
+
+    #[test]
+    fn headless_refusal_crosses_the_boundary_with_the_argument_repair() {
+        let refusal = "executionPolicy.headless refused: a headless session needs a disposable \
+                       Chromium profile; this runtime serves a durable profile in a visible browser";
+        let response = interface_error_response(
+            json!(13),
+            types::InterfaceError {
+                code: types::InterfaceErrorCode::InvalidRequest,
+                layer: types::ErrorLayer::Interface,
+                message: format!("runtime request is invalid: {refusal}"),
+                correlation_id: types::CorrelationId::new(),
+                command_id: None,
+                retryable: false,
+                retry_after_ms: None,
+                reconciliation_required: false,
+                required_capability: None,
+            },
+        );
+        assert_eq!(response["error"]["data"]["diagnostic"], json!(refusal));
+        let message = response["error"]["message"].as_str().expect("message");
+        assert!(message.contains("disposable Chromium profile"), "{message}");
+        assert!(message.contains("Fix the named argument"), "{message}");
     }
 
     #[test]

@@ -388,3 +388,39 @@ async fn a_launch_deadline_keeps_the_allowlisted_launch_diagnostic() {
         "browser launch failed: BiDi connection deadline exceeded"
     );
 }
+
+#[tokio::test]
+async fn a_headless_refusal_keeps_the_allowlisted_policy_diagnostic() {
+    let selector = Arc::new(BrowserWorkerSelector::new(
+        vec![engine_registration("chromium", BrowserEngine::Chromium)],
+        RequiredCapabilities::default(),
+    ));
+    let pool = Arc::new(WorkerPool::new(
+        8,
+        Arc::new(SelectedWorkerFactory::new(
+            selector,
+            EnginePreference::ManagedChromium,
+        )),
+    ));
+    let manager = SessionManager::new(pool);
+    let error = manager
+        .create(CreateSessionRequest {
+            profile: "default".into(),
+            proxy: None,
+            execution_policy: ExecutionPolicy {
+                headless: true,
+                ..Default::default()
+            },
+            zigzagzig: false,
+        })
+        .await
+        .expect_err("a worker that cannot run headless refuses the session");
+    let RuntimeError::InvalidRequest(message) = error else {
+        panic!("expected InvalidRequest, got {error:?}");
+    };
+    assert_eq!(
+        message,
+        "executionPolicy.headless refused: this browser worker cannot launch a session headless; \
+         use a Chromium session"
+    );
+}
