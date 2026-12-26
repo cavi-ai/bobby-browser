@@ -206,8 +206,16 @@ impl SessionManager {
         };
         if let Some(workers) = &self.workers {
             let policy = &session.execution_policy;
+            let engine_policy_error = |detail: String| {
+                // The MCP gateway recognizes this lead on headless session refusals.
+                RuntimeError::InvalidRequest(if policy.headless {
+                    format!("executionPolicy.headless refused: {detail}")
+                } else {
+                    detail
+                })
+            };
             if policy.headless && policy.engine == Some(types::SkillBrowserEngine::Firefox) {
-                return Err(RuntimeError::InvalidRequest(
+                return Err(engine_policy_error(
                     "executionPolicy.headless runs the session on Chromium; drop engine firefox \
                      or headless"
                         .into(),
@@ -224,20 +232,16 @@ impl SessionManager {
                     .pin_session_engine(&session.id, chosen.preference)
                     .await
                     .map_err(|_| {
-                        RuntimeError::InvalidRequest(format!(
+                        engine_policy_error(format!(
                             "executionPolicy.engine {engine:?} is not available in this runtime; \
                              run `bobby engine` to see the engines it can use"
                         ))
                     })?;
             }
-            if session.execution_policy.headless {
+            if policy.headless {
                 if let Err(error) = workers.require_headless(&session.id).await {
                     workers.forget_session_engine(&session.id).await;
-                    // The MCP gateway passes this lead and the refusal after it to the agent.
-                    return Err(RuntimeError::InvalidRequest(format!(
-                        "executionPolicy.headless refused: {}",
-                        error.message
-                    )));
+                    return Err(engine_policy_error(error.message));
                 }
             }
             if let Err(error) = workers.lease(session.id.clone()).await {
