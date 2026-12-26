@@ -74,6 +74,14 @@ impl RuntimeInterface for CountingRuntime {
         self.inner.runtime_info(ctx).await
     }
 
+    async fn authorize_operation(
+        &self,
+        ctx: RequestContext,
+        operation: types::InterfaceOperation,
+    ) -> InterfaceResult<()> {
+        self.inner.authorize_operation(ctx, operation).await
+    }
+
     async fn list_sessions(&self, ctx: RequestContext) -> InterfaceResult<Vec<SessionState>> {
         self.count();
         self.inner.list_sessions(ctx).await
