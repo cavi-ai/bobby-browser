@@ -4,14 +4,16 @@ use std::sync::{
 };
 
 use interface_core::{
-    Authority, AuthorityStore, AuthorizationGuard, SessionOwnershipAuthority,
-    SessionOwnershipRecordError, SessionOwnershipRegistry,
+    Authority, AuthorityStore, AuthorizationGuard, InterfaceResult, RuntimeInterface,
+    SessionOwnershipAuthority, SessionOwnershipRecordError, SessionOwnershipRegistry,
 };
 use jiff::SignedDuration as Duration;
 use sha2::{Digest, Sha256};
 use types::{
-    AttemptId, Capability, CommandEnvelope, CommandId, CommandOutcome, InterfaceErrorCode,
-    InterfaceOperation, PrincipalId, RequestContext, RuntimeCommand, SessionId, WorkflowId,
+    AttemptId, Capability, CommandEnvelope, CommandId, CommandOutcome, CreateSessionRequest,
+    Evidence, InterfaceErrorCode, InterfaceOperation, OpenPageRequest, PageState, PrincipalId,
+    RecoveryDecision, RequestContext, RuntimeCommand, RuntimeInfo, SessionId, SessionState,
+    WorkflowCheckpoint, WorkflowId,
 };
 use uuid::uuid;
 
@@ -475,4 +477,98 @@ fn trusted_session_ownership_recorder_is_bounded_and_cannot_rebind() {
         Err(SessionOwnershipRecordError::CapacityExhausted)
     );
     assert!(registry.owns_session(&owner, &session_id));
+}
+
+struct DefaultAuthorizeRuntime;
+
+#[async_trait::async_trait]
+impl RuntimeInterface for DefaultAuthorizeRuntime {
+    async fn runtime_info(&self, _: RequestContext) -> InterfaceResult<RuntimeInfo> {
+        unreachable!()
+    }
+
+    async fn list_sessions(&self, _: RequestContext) -> InterfaceResult<Vec<SessionState>> {
+        unreachable!()
+    }
+
+    async fn delete_session(&self, _: RequestContext, _: SessionId) -> InterfaceResult<()> {
+        unreachable!()
+    }
+
+    async fn create_session(
+        &self,
+        _: RequestContext,
+        _: CreateSessionRequest,
+    ) -> InterfaceResult<SessionState> {
+        unreachable!()
+    }
+
+    async fn open_page(&self, _: RequestContext, _: OpenPageRequest) -> InterfaceResult<PageState> {
+        unreachable!()
+    }
+
+    async fn submit(
+        &self,
+        _: RequestContext,
+        _: CommandEnvelope,
+    ) -> InterfaceResult<CommandOutcome> {
+        unreachable!()
+    }
+
+    async fn checkpoint(
+        &self,
+        _: RequestContext,
+        _: WorkflowCheckpoint,
+        _: Vec<Evidence>,
+    ) -> InterfaceResult<WorkflowCheckpoint> {
+        unreachable!()
+    }
+
+    async fn resolve_command_evidence(
+        &self,
+        _: RequestContext,
+        _: Vec<CommandId>,
+    ) -> InterfaceResult<Vec<Evidence>> {
+        unreachable!()
+    }
+
+    async fn recover(&self, _: RequestContext, _: WorkflowId) -> InterfaceResult<RecoveryDecision> {
+        unreachable!()
+    }
+
+    async fn recovery_status(
+        &self,
+        _: RequestContext,
+        _: WorkflowId,
+    ) -> InterfaceResult<types::RecoveryStatus> {
+        unreachable!()
+    }
+
+    async fn submit_with_auto_checkpoint(
+        &self,
+        _: RequestContext,
+        _: CommandEnvelope,
+    ) -> InterfaceResult<(CommandOutcome, Option<types::CheckpointId>)> {
+        unreachable!()
+    }
+
+    async fn workflows_for_session(
+        &self,
+        _: RequestContext,
+        _: SessionId,
+        _: usize,
+    ) -> InterfaceResult<Vec<WorkflowId>> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn default_authorize_operation_denies_submit_command() {
+    let runtime = DefaultAuthorizeRuntime;
+    let context = RequestContext::new_for_test(principal(), [Capability::BrowserMutate], expiry());
+    let error = runtime
+        .authorize_operation(context, InterfaceOperation::SubmitCommand)
+        .await
+        .expect_err("an implementor that does not override authorize_operation must deny");
+    assert_eq!(error.code, InterfaceErrorCode::UnsupportedOperation);
 }

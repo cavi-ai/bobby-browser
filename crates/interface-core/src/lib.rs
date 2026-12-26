@@ -73,10 +73,20 @@ pub trait RuntimeInterface: Send + Sync {
     /// operation whose capability differs from the method that serves it.
     async fn authorize_operation(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _operation: InterfaceOperation,
     ) -> InterfaceResult<()> {
-        Ok(())
+        Err(InterfaceError {
+            code: types::InterfaceErrorCode::UnsupportedOperation,
+            layer: types::ErrorLayer::Interface,
+            message: "operation authorization is not supported".into(),
+            correlation_id: ctx.correlation_id,
+            command_id: None,
+            retryable: false,
+            retry_after_ms: None,
+            reconciliation_required: false,
+            required_capability: None,
+        })
     }
 
     /// The remembered structure of one site in the persisted context graph.
