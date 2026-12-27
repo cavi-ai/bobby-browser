@@ -2411,7 +2411,17 @@ impl ChromiumWorker {
         let task = tokio::spawn(async move {
             let mut urls: HashMap<String, String> = HashMap::new();
             loop {
+                // Biased: a request's URL is read before its response or failure,
+                // which the browser always sends after it on another listener.
                 let (kind, message, source) = tokio::select! {
+                    biased;
+                    Some(event) = requests.next() => {
+                        if urls.len() >= 1024 {
+                            urls.clear();
+                        }
+                        urls.insert(event.request_id.inner().to_owned(), event.request.url.clone());
+                        continue;
+                    }
                     Some(event) = console.next() => {
                         if !matches!(event.r#type, ConsoleApiCalledType::Error | ConsoleApiCalledType::Assert) {
                             continue;
@@ -2434,13 +2444,6 @@ impl ChromiumWorker {
                             .map_or_else(|| details.text.clone(), str::to_owned);
                         let source = details.url.as_ref().map(|url| format!("{url}:{}", details.line_number + 1));
                         (PageHealthKind::Exception, message, source)
-                    }
-                    Some(event) = requests.next() => {
-                        if urls.len() >= 1024 {
-                            urls.clear();
-                        }
-                        urls.insert(event.request_id.inner().to_owned(), event.request.url.clone());
-                        continue;
                     }
                     Some(event) = responses.next() => {
                         urls.remove(event.request_id.inner());

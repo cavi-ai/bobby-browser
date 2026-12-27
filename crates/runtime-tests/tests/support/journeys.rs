@@ -770,7 +770,9 @@ pub async fn e2e_app(rig: &Rig, _dirs: &Dirs) {
         "Atlas",
         r#"<main><h1>Atlas</h1><p id="status">Status: Active</p>
           <button type="button" onclick="document.getElementById('status').textContent = 'Status: Archived'">Archive project</button>
-        </main>"#,
+        </main><script>
+          for (let i = 0; i < 300; i++) fetch("chrome-extension://invalid/").catch(() => {});
+        </script>"#,
     );
     let site = FixtureSite::spawn(vec![
         ("/login", Route::Html(login)),
@@ -893,6 +895,13 @@ pub async fn e2e_app(rig: &Rig, _dirs: &Dirs) {
     assert!(
         entries.iter().any(|entry| entry["kind"] == "exception"),
         "the exception is recorded: {entries:?}"
+    );
+    assert!(
+        entries.iter().all(|entry| entry["source"]
+            .as_str()
+            .map_or(entry["kind"] != "requestFailed", |s| !s
+                .starts_with("chrome-extension:"))),
+        "extension probes and sourceless failures stay out of page health: {entries:?}"
     );
     live.close().await;
 }
