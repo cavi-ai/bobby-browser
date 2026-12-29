@@ -5,6 +5,7 @@
 ### Changed
 
 - MCP tool text is a lean copy of `structuredContent` by default; `evidenceDetail: "full"` returns the whole JSON.
+- MCP tool text shortens plain snapshot targets to `name`, flattens empty wrappers and removes repeated labels. Only nested snapshots shorten long link URLs. `a11y_snapshot` keeps full URLs.
 - Advertised workflow scope uses `dependentSchemas` and `dependentRequired` so a handle and explicit IDs stay mutually exclusive and the readiness battery can synthesize the read-only tools.
 - Advertised `workflowHandle` is an inline 35-character string, so `tools/list` no longer repeats a one-use `$defs/H` entry on every scoped tool.
 - `context_ask` requires `page:read` and `context:read` on MCP, HTTP, and ACP.

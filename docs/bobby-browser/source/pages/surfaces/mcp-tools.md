@@ -17,6 +17,13 @@ target fingerprints; page and caller data such as `value`, `extracted` and
 repair. A tool that takes `evidenceDetail: "full"` returns the whole JSON in its
 text.
 
+In accessibility snapshots, the text replaces a target that repeats the node's
+role and accessible name with `name`. Use `{role, accessibleName}` or
+`snapshotRef` to target it. The text omits repeated labels and flattens wrappers
+that carry no other information. In nested snapshots such as `postState`, link
+URLs longer than 120 characters end in `…`. Use `a11y_snapshot` or read
+`structuredContent` for the full URL.
+
 Clients that consume `structuredContent` can drop the text. Check
 `initialize.result.capabilities.experimental` for `cavi-ai.xyz/structuredOnly`,
 then send `"_meta":{"cavi-ai.xyz/structuredOnly":true}` alongside `name` and
