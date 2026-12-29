@@ -68,7 +68,9 @@ const DEFAULT_FLAGS: [&str; 6] = [
     "bestMatchAuthorized",
 ];
 /// Unnamed accessibility containers whose children stand for them.
-const WRAPPER_ROLES: [&str; 3] = ["generic", "none", "LabelText"];
+const WRAPPER_ROLES: [&str; 4] = ["generic", "none", "LabelText", "paragraph"];
+/// Link URLs past this length are clipped; actions target the node, not its URL.
+const MAX_LINK_URL_CHARS: usize = 120;
 
 fn empty(value: &Value) -> bool {
     value.is_null()
@@ -111,15 +113,31 @@ fn lean_value(value: &mut Value, top: bool) {
     }
 }
 
-/// Hoists unnamed wrappers and drops static text that repeats its parent's
-/// name or value, or a sibling control's accessible name.
+/// Writes a plain target as the node's name, clips long link URLs, hoists
+/// unnamed wrappers and drops empty static text or text that repeats the
+/// node's name or value, or a sibling control's accessible name.
 fn lean_node_children(node: &mut serde_json::Map<String, Value>) {
     if !node.contains_key("role") {
         return;
     }
+    fold_plain_target(node);
+    if node.get("role").and_then(Value::as_str) == Some("link") {
+        if let Some(Value::String(url)) = node.get_mut("url") {
+            if let Some((end, _)) = url.char_indices().nth(MAX_LINK_URL_CHARS) {
+                url.truncate(end);
+                url.push('…');
+            }
+        }
+    }
     let mut repeated: Vec<String> = ["name", "value"]
         .iter()
         .filter_map(|key| node.get(*key).and_then(Value::as_str).map(str::to_owned))
+        .chain(
+            node.get("target")
+                .and_then(|target| target.get("accessibleName"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
         .collect();
     let Some(Value::Array(children)) = node.get_mut("children") else {
         return;
@@ -138,9 +156,35 @@ fn lean_node_children(node: &mut serde_json::Map<String, Value>) {
             && child.get("children").is_none()
             && child["name"]
                 .as_str()
-                .is_some_and(|name| repeated.iter().any(|text| text == name)))
+                .is_none_or(|name| repeated.iter().any(|text| text == name)))
     });
     *children = flat;
+}
+
+/// A target that only repeats the node's role and accessible name is written
+/// as `name`: `{role, accessibleName: name}` or the `snapshotRef` still targets it.
+fn fold_plain_target(node: &mut serde_json::Map<String, Value>) {
+    if node.contains_key("name") {
+        return;
+    }
+    let Some(Value::Object(target)) = node.get("target") else {
+        return;
+    };
+    let Some(name) = target.get("accessibleName").and_then(Value::as_str) else {
+        return;
+    };
+    if target.len() != 2 || target.get("role") != node.get("role") {
+        return;
+    }
+    let name = Value::from(name);
+    let entries = std::mem::take(node);
+    for (key, value) in entries {
+        if key == "target" {
+            node.insert("name".into(), name.clone());
+        } else {
+            node.insert(key, value);
+        }
+    }
 }
 
 fn flatten_wrapper(child: Value, out: &mut Vec<Value>) {
@@ -629,7 +673,10 @@ mod agent_text_tests {
                   {"role":"LabelText","children":[{"role":"StaticText","name":"Notes"},{"role":"textbox","snapshotRef":"e3","target":{"role":"textbox","accessibleName":"Notes"},"value":"draft","required":false,"readOnly":false,"invalid":false,"children":[{"role":"StaticText","name":"draft"}]}]},
                   {"role":"checkbox","snapshotRef":"e4","target":{"role":"checkbox","accessibleName":"Pinned"},"checked":false},
                   {"role":"paragraph","children":[{"role":"StaticText","name":"Status: Active"}]},
-                  {"role":"button","snapshotRef":"e9","target":{"role":"button","accessibleName":"Archive project"},"invalid":false}]}]}],"truncated":false,"pageDerived":true},
+                  {"role":"button","snapshotRef":"e9","target":{"role":"button","accessibleName":"Archive project"},"invalid":false},
+                  {"role":"StaticText"},
+                  {"role":"link","snapshotRef":"e10","target":{"role":"link","accessibleName":"Open report"},"url":(format!("https://example.test/report?ref={}", "x".repeat(150))),"children":[{"role":"paragraph","children":[{"role":"StaticText","name":"Open report"}]}]},
+                  {"role":"button","snapshotRef":"e11","target":{"role":"button","accessibleName":"Edit","ordinal":1}}]}]}],"truncated":false,"pageDerived":true},
                 {"kind":"pageGeneration","pageId":"64946d46-71d9-41fb-8f76-64765a14d563","generation":4}],
               "verificationStatus":"notReported","workflowId":"d41f8910-22ac-47f4-acc2-36666aa94bbb","attemptId":"7c9bd01e-0a74-449e-8a3e-36c15ce73c0f"},
             "formSnapshot":null,"pageDerived":true},"postStateStatus":{"status":"available"}})
@@ -672,21 +719,45 @@ mod agent_text_tests {
             .collect();
         assert_eq!(
             roles,
-            ["heading", "textbox", "checkbox", "paragraph", "button"],
-            "{main}"
+            [
+                "heading",
+                "textbox",
+                "checkbox",
+                "StaticText",
+                "button",
+                "link",
+                "button"
+            ],
+            "unnamed paragraphs and empty text fold away: {main}"
         );
         assert_eq!(
-            main[1]["target"],
-            json!({"role":"textbox","accessibleName":"Notes"})
-        );
-        assert_eq!(main[1]["value"], "draft");
-        assert!(
-            main[1].get("children").is_none(),
-            "value text is not repeated: {}",
-            main[1]
+            main[1],
+            json!({"role":"textbox","snapshotRef":"e3","name":"Notes","value":"draft"}),
+            "a plain target is written as the name and value text is not repeated"
         );
         assert_eq!(main[2]["checked"], false, "control state survives");
-        assert_eq!(main[3]["children"][0]["name"], "Status: Active");
+        assert_eq!(
+            main[3],
+            json!({"role":"StaticText","name":"Status: Active"})
+        );
+        assert_eq!(main[5]["name"], "Open report");
+        assert!(
+            main[5].get("children").is_none(),
+            "text repeating the link's name is dropped: {}",
+            main[5]
+        );
+        let url = main[5]["url"].as_str().unwrap();
+        assert!(
+            url.starts_with("https://example.test/report?ref=x")
+                && url.ends_with('…')
+                && url.chars().count() == MAX_LINK_URL_CHARS + 1,
+            "{url}"
+        );
+        assert_eq!(
+            main[6]["target"],
+            json!({"role":"button","accessibleName":"Edit","ordinal":1}),
+            "a target with an ordinal stays whole"
+        );
         assert_eq!(
             lean["evidence"][0]["condition"]["target"],
             json!({"css":"#status"})
