@@ -81,7 +81,7 @@ Before starting that Firefox workflow, require `firefox-background-attachment` i
 
 | Key | Default | Meaning |
 |---|---|---|
-| `journal_path` | `./data/storage/commands.jsonl` | Command journal. At 64 MiB it rolls into `<journal_path>.segment-N` files with `.index` sidecars; startup scans only the active file. Each record names the version that wrote it in `bobbyVersion`. A release-profile build from a git checkout adds its commit, as in `0.29.1+04ee23ce1342`, and `-dirty` if it had uncommitted source changes. A record without the field was written by a version that did not record it. |
+| `journal_path` | `./data/storage/commands.jsonl` | Command journal. At 64 MiB it rolls into `<journal_path>.segment-N` files with `.index` sidecars; startup scans only the active file. Each record names the version that wrote it in `bobbyVersion`. A release-profile build from a git checkout adds its commit, as in `{{PRODUCT_VERSION}}+04ee23ce1342`, and `-dirty` if it had uncommitted source changes. A record without the field was written by a version that did not record it. |
 | `scheduler_journal_path` | `./data/storage/scheduler-jobs.jsonl` | Job journal |
 | `checkpoints_dir` | `./data/storage/checkpoints` | Checkpoints |
 | `authority_path` | `./data/storage/authority.json` | Authority records |
