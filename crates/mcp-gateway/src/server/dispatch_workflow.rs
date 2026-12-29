@@ -112,8 +112,9 @@ impl Server {
                     Ok(input) => input,
                     Err(()) => return invalid_params_reason(id, "malformedArguments"),
                 };
-                // Exactly one key. Both would be two different questions in one
-                // call, neither is not a question at all; the JSON Schema
+                // Exactly one key; a call with neither arrives here already bound
+                // to the connection's one live workflow. Both would be two
+                // different questions in one call; the JSON Schema
                 // subset this validator implements cannot say so, and a silent
                 // precedence rule would answer a question the caller did not
                 // ask.

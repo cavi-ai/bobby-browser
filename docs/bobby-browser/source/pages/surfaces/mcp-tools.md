@@ -268,7 +268,7 @@ An invalid call returns `-32602` with `data.reason`:
 | `unknownWorkflowHandle` | Handle is malformed, unknown, evicted or from an earlier connection |
 | `hintsPerField` | `intent_complete_form`: top-level `hints` needs exactly one field without its own `hints` |
 | `controlIdNotFound` | `upload_files`: `controlId` is not on the current form snapshot |
-| `exactlyOneOfWorkflowIdOrSessionId` | `recovery_status` needs exactly one of the two |
+| `exactlyOneOfWorkflowIdOrSessionId` | `recovery_status` got both keys, or neither with no single live workflow |
 
 Tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) let hosts gate calls. `intent_submit_and_verify`, `intent_follow`, `session_close`, `page_close` and `cookie_delete` are marked destructive.
 

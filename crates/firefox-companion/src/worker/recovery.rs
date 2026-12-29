@@ -214,7 +214,7 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         _target: &FormControlTarget,
         _before: &FormControl,
         paths: &[String],
-    ) -> Result<(), CommandError> {
+    ) -> Result<Evidence, CommandError> {
         worker_pool::InputEngine::upload_files(
             self,
             page_id,
@@ -224,8 +224,16 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
                 paths: paths.to_vec(),
             },
         )
-        .await?;
-        Ok(())
+        .await?
+        .into_iter()
+        .find(|item| matches!(item, Evidence::Upload { .. }))
+        .ok_or_else(|| {
+            driver_error(
+                ErrorCode::BrowserCommandFailed,
+                "upload returned no file evidence",
+                false,
+            )
+        })
     }
 
     async fn clear(

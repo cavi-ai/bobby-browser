@@ -125,6 +125,7 @@ pub trait ControlActionAdapter: Send + Sync {
         kind: FormControlKind,
     ) -> Result<Option<Vec<String>>, CommandError>;
 
+    /// Returns the upload evidence: opaque sources and content digests.
     async fn set_files(
         &self,
         page_id: &PageId,
@@ -132,7 +133,7 @@ pub trait ControlActionAdapter: Send + Sync {
         target: &FormControlTarget,
         before: &FormControl,
         paths: &[String],
-    ) -> Result<(), CommandError>;
+    ) -> Result<Evidence, CommandError>;
 
     async fn clear(
         &self,
@@ -215,6 +216,7 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     adapter.before_primitive(&prepared).await?;
 
     let mut committed: Option<Vec<String>> = None;
+    let mut upload = None;
     match &command.action {
         ControlAction::SetText { value, clear_first } => {
             adapter
@@ -251,9 +253,11 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                 .await?;
         }
         ControlAction::SetFiles { paths } => {
-            adapter
-                .set_files(page_id, &prepared, &command.target, &before_control, paths)
-                .await?;
+            upload = Some(
+                adapter
+                    .set_files(page_id, &prepared, &command.target, &before_control, paths)
+                    .await?,
+            );
         }
         ControlAction::Clear => {
             adapter
@@ -393,7 +397,9 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
         Err(error) => return Err(error),
     };
     action.revealed_controls = revealed_controls(&before, after);
-    Ok(adapter.decorate(vec![Evidence::ControlAction { action }]))
+    let mut evidence = vec![Evidence::ControlAction { action }];
+    evidence.extend(upload);
+    Ok(adapter.decorate(evidence))
 }
 
 async fn read_after<A: ControlActionAdapter + ?Sized>(
@@ -718,11 +724,15 @@ mod tests {
             _: &(),
             _: &FormControlTarget,
             _: &FormControl,
-            _: &[String],
-        ) -> Result<(), CommandError> {
+            paths: &[String],
+        ) -> Result<Evidence, CommandError> {
             self.calls.lock().expect("calls").push("upload");
             self.dispatched.store(true, Ordering::SeqCst);
-            Ok(())
+            Ok(Evidence::Upload {
+                selector: String::new(),
+                paths: crate::upload::opaque_upload_paths(paths),
+                sha256: Vec::new(),
+            })
         }
 
         async fn clear(
@@ -838,6 +848,12 @@ mod tests {
         assert_eq!(
             adapter.calls.lock().expect("calls").as_slice(),
             ["resolve-hidden", "upload"]
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|item| matches!(item, Evidence::Upload { .. })),
+            "a file fill returns its upload evidence"
         );
         assert_eq!(evidence_of(evidence).state, adapter.after);
     }

@@ -29,6 +29,7 @@ config.workspace = true
 artifact-store.workspace = true
 page-runtime.workspace = true
 firefox-companion.workspace = true
+worker-pool.workspace = true
 async-trait.workspace = true
 task-scheduler.workspace = true
 network-engine.workspace = true

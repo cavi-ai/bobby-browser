@@ -210,7 +210,8 @@ pub(crate) fn build(
         .iter()
         .find(|step| step.tool == "navigate")
         .and_then(|step| step.args["url"].as_str())
-        .and_then(origin);
+        .and_then(origin)
+        .filter(|origin| !origin.contains('@'));
     let mut inputs: Map<String, Value> = named
         .iter()
         .map(|(name, value)| (name.clone(), json!({"type":json_type(value)})))
@@ -343,7 +344,7 @@ fn hide_secrets(
 ) {
     if step.tool == "intent_enter_code" {
         if let Some(code) = args.get_mut("code") {
-            hide(code, "code", named, inputs, secrets);
+            hide(code, "code", TYPED_SECRET, named, inputs, secrets);
         }
     }
     let targets = [args.get("target"), args.get("hints")];
@@ -376,7 +377,7 @@ fn hide_secrets(
             } else {
                 &label
             };
-            hide(value, label, named, inputs, secrets);
+            hide(value, label, TYPED_SECRET, named, inputs, secrets);
         }
     }
     let shared_hints = args["hints"].clone();
@@ -394,10 +395,33 @@ fn hide_secrets(
             || step.sensitive_fields.get(index) == Some(&true)
         {
             if let Some(value) = field.get_mut("value") {
-                hide(value, &label, named, inputs, secrets);
+                hide(value, &label, TYPED_SECRET, named, inputs, secrets);
             }
         }
     }
+    walk(args, &mut |value| {
+        if !value.as_str().is_some_and(credential_url) {
+            return false;
+        }
+        hide(value, "url", URL_SECRET, named, inputs, secrets);
+        true
+    });
+}
+
+/// Whether an absolute URL holds a password in its authority or discloses a
+/// secret in its path, query or fragment.
+fn credential_url(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    authority
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+        || worker_pool::secret_material::contains_secret_material(text)
 }
 
 /// The names a target, hints or form field gives its control.
@@ -433,10 +457,15 @@ fn sensitive_attributes(attributes: &Value) -> bool {
         })
 }
 
-/// Replaces a secret string, or the `value` of a form field value object.
+const TYPED_SECRET: &str = "Typed into a secret field; never saved.";
+const URL_SECRET: &str = "A URL that carries a credential; never saved.";
+
+/// Replaces a secret string, or the `value` of a form field value object,
+/// with an input that has no default and carries `description`.
 fn hide(
     value: &mut Value,
     label: &str,
+    description: &str,
     named: &Map<String, Value>,
     inputs: &mut Map<String, Value>,
     secrets: &mut Vec<String>,
@@ -458,7 +487,7 @@ fn hide(
         .map_or_else(|| input_name(label, inputs), |(name, _)| name.clone());
     inputs.insert(
         name.clone(),
-        json!({"type":"string","description":"Typed into a secret field; never saved."}),
+        json!({"type":"string","description":description}),
     );
     *value = json!({"$input": name});
 }
@@ -672,6 +701,48 @@ mod tests {
                         "target":{"role":"button","accessibleName":"Join","ordinal":1},"action":{"kind":"activate"}}},
                     {"id":"waitFor5","tool":"wait_for","args":{"condition":{"kind":"urlContains",
                         "value":{"$input":"baseUrl","suffix":"/welcome"}}}}]})
+        );
+        crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_url_that_carries_a_credential_is_saved_as_an_input_with_no_default() {
+        let recorder = Recorder::default();
+        let ok = json!({"status":"completed","sessionId":"s1"});
+        recorder.record(
+            "workflow_start",
+            &json!({"url":"http://127.0.0.1:4100/join?token=tok-4f9a2c71"}),
+            &ok,
+        );
+        recorder.record(
+            "navigate",
+            &json!({"sessionId":"s1","url":"http://ada:hunter2-local@127.0.0.1:4100/files"}),
+            &ok,
+        );
+        recorder.record(
+            "navigate",
+            &json!({"sessionId":"s1","url":"http://127.0.0.1:4100/home?tab=token"}),
+            &ok,
+        );
+
+        let saved = build("join", None, &Map::new(), &recorded(&recorder)).unwrap();
+
+        let text = saved.definition.to_string();
+        assert!(
+            !text.contains("tok-4f9a2c71") && !text.contains("hunter2-local"),
+            "{text}"
+        );
+        assert_eq!(
+            saved.definition,
+            json!({"name":"join",
+                "inputs":{
+                    "url":{"type":"string","description":URL_SECRET},
+                    "url2":{"type":"string","description":URL_SECRET},
+                    "baseUrl":{"type":"string","default":"http://127.0.0.1:4100"}},
+                "steps":[
+                    {"id":"navigate1","tool":"navigate","args":{"url":{"$input":"url"}}},
+                    {"id":"navigate2","tool":"navigate","args":{"url":{"$input":"url2"}}},
+                    {"id":"navigate3","tool":"navigate","args":{"url":{"$input":"baseUrl","suffix":"/home?tab=token"}}}]})
         );
         crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
     }

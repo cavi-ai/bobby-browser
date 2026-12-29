@@ -845,14 +845,23 @@ fn build_advertised_tool_schema(name: &str) -> Value {
         schema["examples"] = json!([example]);
     }
     compact_advertised_schema(&mut schema);
-    if name == "session_capabilities" {
+    if matches!(name, "wait_for" | "intent_wait_for_state") {
+        schema["properties"]["condition"]["examples"] =
+            json!([{"kind":"document","ready":"interactive"}]);
+    }
+    if requires_session_uuid(name) {
         restore_advertised_session_id(&mut schema);
     }
     describe_parameters(name, &mut schema);
     schema
 }
 
-/// Names the live eval-fixture session on `session_capabilities` so a
+/// Read-only tools that take a bare session id and no workflow handle.
+pub(crate) fn requires_session_uuid(name: &str) -> bool {
+    matches!(name, "session_capabilities" | "page_list")
+}
+
+/// Names the live eval-fixture session on the session-id tools so a
 /// schema-built read-only call inspects that session instead of a nil UUID.
 pub(crate) fn bind_eval_fixture_session_id(schema: &mut Value, session: &types::SessionId) {
     let Some(property) = schema
@@ -868,8 +877,8 @@ pub(crate) fn bind_eval_fixture_session_id(schema: &mut Value, session: &types::
     property.insert("examples".to_owned(), json!([id]));
 }
 
-/// Compaction collapses UUID ids to a bare string. `session_capabilities` is
-/// the read-only tool whose synthesized call is otherwise rejected.
+/// Compaction collapses UUID ids to a bare string, which the session-id
+/// tools would advertise and then reject.
 fn restore_advertised_session_id(schema: &mut Value) {
     let Some(property) = schema
         .get_mut("properties")
@@ -1405,7 +1414,7 @@ fn advertised_wait_condition() -> Value {
             .collect();
         requirements.push(format!("{kind}:{}", required.join(",")));
     }
-    json!({"type":"object",
+    json!({"type":"object","required":["kind"],
         "description":format!("Required per kind: {}; matcher={{kind:exact|contains|regex,value:string}}.", requirements.join("; "))})
 }
 
@@ -3399,11 +3408,37 @@ mod tests {
     use crate::workflow_handles::WORKFLOW_SCOPE_TOOLS;
 
     #[test]
-    fn advertised_session_capabilities_session_id_is_a_uuid() {
-        let schema = advertised_tool_schema("session_capabilities");
-        assert_eq!(schema["properties"]["sessionId"]["format"], "uuid");
-        assert_eq!(schema["properties"]["sessionId"]["minLength"], 36);
-        assert_eq!(schema["properties"]["sessionId"]["maxLength"], 36);
+    fn advertised_session_id_tools_require_a_uuid() {
+        for name in ["session_capabilities", "page_list"] {
+            let schema = advertised_tool_schema(name);
+            assert_eq!(
+                schema["properties"]["sessionId"]["format"], "uuid",
+                "{name}"
+            );
+            assert_eq!(schema["properties"]["sessionId"]["minLength"], 36, "{name}");
+            assert_eq!(schema["properties"]["sessionId"]["maxLength"], 36, "{name}");
+        }
+    }
+
+    #[test]
+    fn advertised_wait_tools_reject_an_empty_condition_and_show_a_valid_call() {
+        for name in ["wait_for", "intent_wait_for_state"] {
+            let schema = advertised_tool_schema(name);
+            assert!(
+                validate_document(&schema, &json!({"condition":{},"timeoutMs":1})).is_err(),
+                "{name} advertises an empty condition"
+            );
+            let condition = &schema["properties"]["condition"]["examples"][0];
+            let call = json!({"condition": condition, "timeoutMs": 1});
+            validate_document(&schema, &call)
+                .unwrap_or_else(|error| panic!("{name} example: {error:?}"));
+            let mut scoped = call;
+            scoped["sessionId"] = json!("10000000-0000-4000-8000-000000000001");
+            scoped["pageId"] = json!("10000000-0000-4000-8000-000000000002");
+            scoped["workflowId"] = json!("10000000-0000-4000-8000-000000000003");
+            validate_tool_arguments(name, &scoped)
+                .unwrap_or_else(|error| panic!("{name} rejects its example: {error:?}"));
+        }
     }
 
     #[test]
