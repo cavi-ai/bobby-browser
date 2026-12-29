@@ -10,31 +10,20 @@ use super::*;
 pub(super) struct ToolCallProbe {
     tool: Option<String>,
     started: Instant,
-    /// Whether the call asks site memory where a control is.
-    asks_memory: bool,
+    lookup_hit: OnceLock<bool>,
+    schema_pointer: OnceLock<String>,
     /// The session the call resolved to, set once its arguments are normalized.
     session: OnceLock<types::SessionId>,
 }
 
 impl ToolCallProbe {
-    pub(super) fn new(params: &Value, capabilities: &types::CapabilitySet) -> Self {
+    pub(super) fn new(params: &Value) -> Self {
         let name = params.get("name").and_then(Value::as_str);
-        let has_goal = params
-            .pointer("/arguments/goal")
-            .and_then(Value::as_str)
-            .is_some_and(|goal| !goal.is_empty());
         Self {
             tool: name.filter(|name| is_word(name)).map(str::to_owned),
             started: Instant::now(),
-            asks_memory: match name {
-                Some("context_ask" | "context_neighbors") => true,
-                Some("workflow_observe") => {
-                    has_goal
-                        && capabilities.contains(types::Capability::PageRead)
-                        && capabilities.contains(types::Capability::ContextRead)
-                }
-                _ => false,
-            },
+            lookup_hit: OnceLock::new(),
+            schema_pointer: OnceLock::new(),
             session: OnceLock::new(),
         }
     }
@@ -45,21 +34,35 @@ impl ToolCallProbe {
         }
     }
 
-    /// The record for `response`, exactly as the client receives it.
+    pub(super) fn schema_violation(&self, violation: &crate::schema::SchemaViolation) {
+        let _ = self
+            .schema_pointer
+            .set(generalized_pointer(violation.journal_pointer()));
+    }
+
+    pub(super) fn memory_lookup(&self, hit: bool) {
+        let _ = self.lookup_hit.set(hit);
+    }
+
+    /// Status and size come from the wire response. IDs and lookups come from
+    /// the dispatched outcome, which may be too large for the transport.
     pub(super) fn finish(
         self,
         connection_id: &str,
         response: &Value,
+        outcome: &Value,
     ) -> workflow_journal::ToolCall {
         let result = &response["result"];
-        let outcome = &result["structuredContent"];
+        let wire_outcome = &result["structuredContent"];
         let mut constraint = None;
         let mut pointer = None;
         let (status, reason) = match response.get("error") {
             Some(error) if error["code"] == REQUEST_CANCELLED => ("cancelled".to_owned(), None),
             Some(error) => {
                 constraint = word(&error["data"]["constraint"]);
-                pointer = error["data"]["pointer"].as_str().map(generalized_pointer);
+                if error["data"]["reason"] == "schemaViolation" {
+                    pointer = self.schema_pointer.into_inner();
+                }
                 let reason = [
                     &error["data"]["reason"],
                     &error["data"]["interfaceError"]["code"],
@@ -77,7 +80,7 @@ impl ToolCallProbe {
                 ("rejected".to_owned(), Some(reason))
             }
             None => {
-                let status = word(&outcome["status"]).unwrap_or_else(|| {
+                let status = word(&wire_outcome["status"]).unwrap_or_else(|| {
                     if result["isError"] == true {
                         "failed".to_owned()
                     } else {
@@ -86,12 +89,21 @@ impl ToolCallProbe {
                 });
                 (
                     status,
-                    word(&outcome["error"]["code"]).or_else(|| word(&outcome["reason"])),
+                    word(&wire_outcome["error"]["code"]).or_else(|| word(&wire_outcome["reason"])),
                 )
             }
         };
-        let answered = status == "completed";
-        let hit = outcome["hit"] == true || outcome["source"] == "retained";
+        let lookup = self
+            .lookup_hit
+            .into_inner()
+            .or_else(|| match self.tool.as_deref() {
+                Some("context_ask" | "context_neighbors") => outcome["hit"].as_bool(),
+                _ => None,
+            });
+        let command_id = match self.tool.as_deref() {
+            Some("workflow_observe") => &outcome["observationOutcome"]["commandId"],
+            _ => &outcome["commandId"],
+        };
         workflow_journal::ToolCall {
             tool: self.tool,
             connection_id: connection_id.to_owned(),
@@ -99,16 +111,12 @@ impl ToolCallProbe {
                 .session
                 .into_inner()
                 .or_else(|| parse_id(outcome["sessionId"].as_str()?).map(types::SessionId)),
-            command_id: outcome["commandId"]
-                .as_str()
-                .and_then(parse_id)
-                .map(types::CommandId),
+            command_id: command_id.as_str().and_then(parse_id).map(types::CommandId),
             status,
             reason,
             pointer,
             constraint,
-            lookup: (self.asks_memory && answered)
-                .then(|| if hit { "hit" } else { "miss" }.to_owned()),
+            lookup: lookup.map(|hit| if hit { "hit" } else { "miss" }.to_owned()),
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             result_bytes: crate::response_projection::serialized_bytes(
                 response.get("error").unwrap_or(result),
@@ -168,15 +176,29 @@ mod tests {
     use super::*;
 
     fn finish(params: Value, response: Value) -> workflow_journal::ToolCall {
-        ToolCallProbe::new(&params, &types::CapabilitySet::new(types::Capability::ALL))
-            .finish("connection", &response)
+        finish_probe(ToolCallProbe::new(&params), &response)
+    }
+
+    fn finish_probe(probe: ToolCallProbe, response: &Value) -> workflow_journal::ToolCall {
+        probe.finish(
+            "connection",
+            response,
+            &response["result"]["structuredContent"],
+        )
     }
 
     #[test]
     fn a_rejection_keeps_the_reason_and_place_but_no_value() {
-        let call = finish(
-            json!({"name":"intent_complete_form","arguments":{"fields":[{"value":"hunter2"}]}}),
-            json!({"error":{"code":INVALID_PARAMS,"message":"hunter2","data":{
+        let probe = ToolCallProbe::new(
+            &json!({"name":"intent_complete_form","arguments":{"fields":[{"value":"hunter2"}]}}),
+        );
+        probe.schema_violation(&crate::schema::SchemaViolation::at(
+            "/fields/12/hints",
+            "required",
+        ));
+        let call = finish_probe(
+            probe,
+            &json!({"error":{"code":INVALID_PARAMS,"message":"hunter2","data":{
                 "reason":"schemaViolation","pointer":"/fields/12/hints","constraint":"required"
             }}}),
         );
@@ -236,11 +258,15 @@ mod tests {
         let retained =
             json!({"result":{"structuredContent":{"status":"completed","source":"retained"}}});
         let observe = json!({"name":"workflow_observe","arguments":{"goal":"Work email"}});
+        let missed = ToolCallProbe::new(&observe);
+        missed.memory_lookup(false);
+        let found = ToolCallProbe::new(&observe);
+        found.memory_lookup(true);
+        assert_eq!(finish_probe(missed, &live).lookup.as_deref(), Some("miss"));
         assert_eq!(
-            finish(observe.clone(), live.clone()).lookup.as_deref(),
-            Some("miss")
+            finish_probe(found, &retained).lookup.as_deref(),
+            Some("hit")
         );
-        assert_eq!(finish(observe, retained).lookup.as_deref(), Some("hit"));
         assert_eq!(
             finish(json!({"name":"workflow_observe"}), live).lookup,
             None

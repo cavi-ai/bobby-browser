@@ -4635,17 +4635,16 @@ fn positive_number() -> Value {
     json!({"type":"number","exclusiveMinimum":0.0,"maximum":1000000000.0})
 }
 
-/// Why a tool argument was rejected, and where. `pointer` is a JSON Pointer into the
-/// arguments; `constraint` names the keyword that failed. Neither ever carries the
-/// offending value, so this leaks no more than the published schema.
+/// The failed constraint and its location in the arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SchemaViolation {
     pub(crate) pointer: String,
     pub(crate) constraint: &'static str,
+    redacted_pointer: Option<String>,
 }
 
 impl SchemaViolation {
-    fn at(pointer: &str, constraint: &'static str) -> Self {
+    pub(crate) fn at(pointer: &str, constraint: &'static str) -> Self {
         Self {
             pointer: if pointer.is_empty() {
                 "/".to_owned()
@@ -4653,7 +4652,24 @@ impl SchemaViolation {
                 pointer.to_owned()
             },
             constraint,
+            redacted_pointer: None,
         }
+    }
+
+    pub(crate) fn journal_pointer(&self) -> &str {
+        self.redacted_pointer.as_deref().unwrap_or(&self.pointer)
+    }
+
+    fn redact_child_key(mut self, parent: &str) -> Self {
+        let pointer = self
+            .redacted_pointer
+            .get_or_insert_with(|| self.pointer.clone());
+        let start = parent.len() + 1;
+        let end = pointer[start..]
+            .find('/')
+            .map_or(pointer.len(), |offset| start + offset);
+        pointer.replace_range(start..end, "?");
+        self
     }
 }
 
@@ -5112,10 +5128,10 @@ fn validate_object(
         for key in values.keys() {
             let name = Value::String(key.clone());
             if validate_at(root, property_names, &name, depth, pointer).is_err() {
-                return Err(SchemaViolation::at(
-                    &push_pointer(pointer, key),
-                    "propertyNames",
-                ));
+                return Err(
+                    SchemaViolation::at(&push_pointer(pointer, key), "propertyNames")
+                        .redact_child_key(pointer),
+                );
             }
         }
     }
@@ -5133,10 +5149,12 @@ fn validate_object(
         } else {
             match schema.get("additionalProperties") {
                 Some(Value::Bool(false)) => {
-                    return Err(SchemaViolation::at(&child, "additionalProperties"))
+                    return Err(SchemaViolation::at(&child, "additionalProperties")
+                        .redact_child_key(pointer));
                 }
                 Some(additional) if additional.is_object() => {
-                    validate_at(root, additional, value, depth, &child)?;
+                    validate_at(root, additional, value, depth, &child)
+                        .map_err(|violation| violation.redact_child_key(pointer))?;
                 }
                 _ => {}
             }

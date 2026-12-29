@@ -454,13 +454,15 @@ impl Server {
     }
 
     pub async fn handle_message(&self, message: Value) -> Option<Value> {
-        self.handle_message_with_text_default(message, false).await
+        self.handle_message_with_text_default(message, false, false)
+            .await
     }
 
     async fn handle_message_with_text_default(
         &self,
         message: Value,
         compact_default: bool,
+        stdio: bool,
     ) -> Option<Value> {
         let Some(object) = message.as_object() else {
             return Some(error(Value::Null, INVALID_REQUEST, "Invalid Request", None));
@@ -491,6 +493,35 @@ impl Server {
             return id.map(|id| error(id, INVALID_REQUEST, "Invalid Request", None));
         }
         let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+        let probe = (method == "tools/call" && id.is_some())
+            .then(|| tool_call_journal::ToolCallProbe::new(&params));
+        let response = self
+            .handle_request(id, method, params, compact_default, probe.as_ref())
+            .await?;
+        if let Some(probe) = probe {
+            let fallback = (stdio
+                && crate::response_projection::exceeds(&response, MAX_FRAME_BYTES))
+            .then(|| oversized_response(&response));
+            self.runtime
+                .record_tool_call(probe.finish(
+                    &self.connection_id,
+                    fallback.as_ref().unwrap_or(&response),
+                    &response["result"]["structuredContent"],
+                ))
+                .await;
+            return Some(fallback.unwrap_or(response));
+        }
+        Some(response)
+    }
+
+    async fn handle_request(
+        &self,
+        id: Option<Value>,
+        method: &str,
+        params: Value,
+        compact_default: bool,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
+    ) -> Option<Value> {
         let mut lifecycle = self.lifecycle.lock().await;
 
         if method == "initialize" {
@@ -644,12 +675,9 @@ impl Server {
                 TextMode::Agent
             }
         });
-        let probe = (method == "tools/call").then(|| {
-            tool_call_journal::ToolCallProbe::new(&params, &self.request_context().capabilities)
-        });
         let mut response = tokio::select! {
             biased;
-            response = self.dispatch_request(id.clone(), method, params, probe.as_ref()) => response,
+            response = self.dispatch_request(id.clone(), method, params, probe) => response,
             () = cancelled.notified() => error(
                 id,
                 REQUEST_CANCELLED,
@@ -662,11 +690,6 @@ impl Server {
         if is_workflow && crate::response_projection::exceeds(&response, MAX_FRAME_BYTES) {
             let details = self.workflow_details_uri(&response["result"]["structuredContent"]);
             crate::response_projection::limit_workflow(&mut response, details, tool_text);
-        }
-        if let Some(probe) = probe {
-            self.runtime
-                .record_tool_call(probe.finish(&self.connection_id, &response))
-                .await;
         }
         Some(response)
     }
@@ -840,7 +863,7 @@ impl Server {
                                             [COMPACT_TOOL_TEXT_EXTENSION]
                                             .is_object();
                                     let response = self
-                                        .handle_message_with_text_default(message, compact_tool_text)
+                                        .handle_message_with_text_default(message, compact_tool_text, true)
                                         .await;
                                     if initializing && response.as_ref().is_some_and(|r| r.get("result").is_some()) {
                                         compact_tool_text = compact_requested;
@@ -851,7 +874,7 @@ impl Server {
                                     let output = output.clone();
                                     pending.push(Box::pin(async move {
                                         let response = self
-                                            .handle_message_with_text_default(message, compact_tool_text)
+                                            .handle_message_with_text_default(message, compact_tool_text, true)
                                             .await;
                                         write_response(&output, response).await
                                     }));
@@ -1208,6 +1231,9 @@ impl Server {
         // tolerated `None` would un-gate any tool someone forgets to map.
         if call.name == "toolset_select" {
             if let Err(violation) = validate_tool_arguments(&call.name, &call.arguments) {
+                if let Some(probe) = probe {
+                    probe.schema_violation(&violation);
+                }
                 return invalid_params(
                     id,
                     &call.name,
@@ -1265,9 +1291,17 @@ impl Server {
             }
         };
         if let Some(probe) = probe {
-            probe.resolved_session(call.arguments.get("sessionId").and_then(Value::as_str));
+            let session = if call.name == "command_execute" {
+                call.arguments.pointer("/envelope/sessionId")
+            } else {
+                call.arguments.get("sessionId")
+            };
+            probe.resolved_session(session.and_then(Value::as_str));
         }
         if let Err(violation) = validate_tool_arguments(&call.name, &call.arguments) {
+            if let Some(probe) = probe {
+                probe.schema_violation(&violation);
+            }
             return invalid_params(
                 id,
                 &call.name,
@@ -1298,7 +1332,7 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut response = self
-            .dispatch_named_tool(id, call, context, handle, defaulted_handle)
+            .dispatch_named_tool(id, call, context, handle, defaulted_handle, probe)
             .await;
         if tool_name == "session_close" {
             if let Some(session) = &session_arg {
@@ -2989,6 +3023,29 @@ where
     }
 }
 
+fn oversized_response(response: &Value) -> Value {
+    let fallback_id = response
+        .get("id")
+        .filter(|id| serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= MAX_REQUEST_ID_BYTES))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let fallback = error(
+        fallback_id,
+        INTERNAL_ERROR,
+        "Internal error",
+        Some(json!({
+            "reason":"resultTooLarge",
+            "maxBytes":MAX_FRAME_BYTES,
+            "repair":crate::repair::result_too_large_repair()
+        })),
+    );
+    if crate::response_projection::exceeds(&fallback, MAX_FRAME_BYTES) {
+        error(Value::Null, INTERNAL_ERROR, "Internal error", None)
+    } else {
+        fallback
+    }
+}
+
 async fn write_response<W>(output: &Mutex<W>, response: Option<Value>) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -3000,30 +3057,7 @@ where
     let serialized = if serialized.len() <= MAX_FRAME_BYTES {
         serialized
     } else {
-        let fallback_id = response
-            .get("id")
-            .filter(|id| {
-                serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= MAX_REQUEST_ID_BYTES)
-            })
-            .cloned()
-            .unwrap_or(Value::Null);
-        let fallback = serde_json::to_vec(&error(
-            fallback_id,
-            INTERNAL_ERROR,
-            "Internal error",
-            Some(json!({
-                "reason":"resultTooLarge",
-                "maxBytes":MAX_FRAME_BYTES,
-                "repair":crate::repair::result_too_large_repair()
-            })),
-        ))
-        .map_err(io::Error::other)?;
-        if fallback.len() <= MAX_FRAME_BYTES {
-            fallback
-        } else {
-            serde_json::to_vec(&error(Value::Null, INTERNAL_ERROR, "Internal error", None))
-                .map_err(io::Error::other)?
-        }
+        serde_json::to_vec(&oversized_response(&response)).map_err(io::Error::other)?
     };
     let mut output = output.lock().await;
     output.write_all(&serialized).await?;
@@ -3527,10 +3561,7 @@ mod tests {
             json!(3),
             "click",
             &json!({}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/target".to_owned(),
-                constraint: "required",
-            }),
+            Some(crate::schema::SchemaViolation::at("/target", "required")),
             0,
         );
         assert_eq!(
@@ -3563,10 +3594,7 @@ mod tests {
                     json!(4),
                     tool,
                     &json!({}),
-                    Some(crate::schema::SchemaViolation {
-                        pointer: "/".to_owned(),
-                        constraint: "required",
-                    }),
+                    Some(crate::schema::SchemaViolation::at("/", "required")),
                     0,
                 );
                 let example = &response["error"]["data"]["repair"]["example"];
@@ -3587,10 +3615,10 @@ mod tests {
             json!(7),
             "click",
             &json!({}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/noSuchProperty".to_owned(),
-                constraint: "oneOf",
-            }),
+            Some(crate::schema::SchemaViolation::at(
+                "/noSuchProperty",
+                "oneOf",
+            )),
             0,
         );
         let message = response["error"]["message"].as_str().expect("message");
@@ -3611,10 +3639,7 @@ mod tests {
             json!(5),
             "click",
             &json!({"pageId": "018f0000-0000-7000-8000-000000000009"}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/sessionId".to_owned(),
-                constraint: "required",
-            }),
+            Some(crate::schema::SchemaViolation::at("/sessionId", "required")),
             0,
         );
         let action = response["error"]["data"]["repair"]["action"]
@@ -3633,10 +3658,7 @@ mod tests {
             json!(6),
             "intent_complete_form",
             &json!({"purpose": "fill", "fields": []}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/sessionId".to_owned(),
-                constraint: "required",
-            }),
+            Some(crate::schema::SchemaViolation::at("/sessionId", "required")),
             2,
         );
         assert_eq!(
@@ -3674,10 +3696,10 @@ mod tests {
             json!(7),
             "intent_complete_form",
             &json!({"purpose":"fill","fields":[{"name":"email","purpose":"email","value":{"value":"a@b.test"}}]}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/fields/0/value".to_owned(),
-                constraint: "oneOf",
-            }),
+            Some(crate::schema::SchemaViolation::at(
+                "/fields/0/value",
+                "oneOf",
+            )),
             0,
         );
         let message = response["error"]["message"]
@@ -3696,10 +3718,7 @@ mod tests {
             json!(8),
             "click",
             &json!({}),
-            Some(crate::schema::SchemaViolation {
-                pointer: "/target".to_owned(),
-                constraint: "required",
-            }),
+            Some(crate::schema::SchemaViolation::at("/target", "required")),
             0,
         );
         assert_eq!(
