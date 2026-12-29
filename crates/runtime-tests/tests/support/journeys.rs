@@ -770,7 +770,9 @@ pub async fn e2e_app(rig: &Rig, _dirs: &Dirs) {
         "Atlas",
         r#"<main><h1>Atlas</h1><p id="status">Status: Active</p>
           <button type="button" onclick="document.getElementById('status').textContent = 'Status: Archived'">Archive project</button>
-        </main>"#,
+        </main><script>
+          for (let i = 0; i < 300; i++) fetch("chrome-extension://invalid/").catch(() => {});
+        </script>"#,
     );
     let site = FixtureSite::spawn(vec![
         ("/login", Route::Html(login)),
@@ -894,7 +896,103 @@ pub async fn e2e_app(rig: &Rig, _dirs: &Dirs) {
         entries.iter().any(|entry| entry["kind"] == "exception"),
         "the exception is recorded: {entries:?}"
     );
+    assert!(
+        entries.iter().all(|entry| entry["source"]
+            .as_str()
+            .map_or(entry["kind"] != "requestFailed", |s| !s
+                .starts_with("chrome-extension:"))),
+        "extension probes and sourceless failures stay out of page health: {entries:?}"
+    );
     live.close().await;
+}
+
+pub async fn e2e_app_request_failures(rig: &Rig) {
+    use axum::body::{Body, Bytes};
+    use axum::response::{Html, Response};
+    use axum::routing::get;
+    use axum::Router;
+    use futures_util::{stream, StreamExt};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let headers_received = Arc::new(Notify::new());
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><p id="status">Loading</p><script>
+                    const probes = Array.from({ length: 1200 }, (_, i) =>
+                      fetch("chrome-extension://invalid/" + i).catch(() => {}));
+                    const failure = fetch("/partial").then(async response => {
+                      await fetch("/received");
+                      return response.text().then(
+                        () => "Unexpected body",
+                        () => "Failed after HTTP " + response.status
+                      );
+                    });
+                    Promise.all([...probes, failure]).then(results => {
+                      document.getElementById("status").textContent = results.at(-1);
+                    });
+                    </script>"#,
+                )
+            }),
+        )
+        .route(
+            "/partial",
+            get({
+                let headers_received = Arc::clone(&headers_received);
+                move || async move {
+                    let body = stream::iter([Ok(Bytes::from_static(b"short"))]).chain(
+                        stream::once(async move {
+                            headers_received.notified().await;
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                        }),
+                    );
+                    Response::builder()
+                        .header("content-type", "text/plain")
+                        .header("x-content-type-options", "nosniff")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/received",
+            get(move || async move {
+                headers_received.notify_one();
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let started = rig
+        .tool("workflow_start", json!({"profile":"page-health","url":url}))
+        .await;
+    let live = Live::started(rig, started);
+    let done = live
+        .call(
+            "wait_for",
+            json!({
+                "condition": {"kind":"text","target":{"css":"#status"},
+                              "matcher":{"kind":"exact","value":"Failed after HTTP 200"}},
+                "timeoutMs": 5000
+            }),
+        )
+        .await;
+    assert_completed(&done, "wait for probes and the interrupted response");
+    let health = live.call("page_health", json!({})).await;
+    assert_completed(&health, "read page health");
+    let entries = page_health_entries(&health);
+    let failures: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "requestFailed")
+        .collect();
+    assert_eq!(failures.len(), 1, "only the HTTP body failed: {entries:?}");
+    assert_eq!(failures[0]["source"], format!("{url}/partial"));
+    assert_eq!(failures[0]["count"], 1);
+    live.close().await;
+    server.abort();
 }
 
 fn page_health_entries(outcome: &Value) -> Vec<Value> {

@@ -16,6 +16,7 @@ use chromiumoxide_types::MethodId;
 pub struct EventListeners {
     /// Tracks the listeners for each event identified by the key
     listeners: HashMap<MethodId, Vec<EventListener>>,
+    ordered: HashMap<MethodId, Vec<UnboundedSender<Arc<dyn Event>>>>,
 }
 
 impl EventListeners {
@@ -34,13 +35,34 @@ impl EventListeners {
         });
     }
 
+    pub(crate) fn add_ordered_listener(
+        &mut self,
+        methods: Vec<MethodId>,
+        listener: UnboundedSender<Arc<dyn Event>>,
+    ) {
+        for method in methods {
+            let subscriptions = self.ordered.entry(method).or_default();
+            subscriptions.retain(|sub| !sub.is_closed());
+            subscriptions.push(listener.clone());
+        }
+    }
+
     /// Queue in a event that should be send to all listeners
     pub fn start_send<T: Event>(&mut self, event: T) {
-        if let Some(subscriptions) = self.listeners.get_mut(&T::method_id()) {
+        let method = T::method_id();
+        let subscriptions = self.listeners.get_mut(&method);
+        let ordered = self.ordered.get_mut(&method);
+        if subscriptions.is_some() || ordered.is_some() {
             let event: Arc<dyn Event> = Arc::new(event);
-            subscriptions
-                .iter_mut()
-                .for_each(|sub| sub.start_send(Arc::clone(&event)));
+            if let Some(subscriptions) = ordered {
+                // A shared channel receives events before the per-method queues drain.
+                subscriptions.retain(|sub| sub.unbounded_send(Arc::clone(&event)).is_ok());
+            }
+            if let Some(subscriptions) = subscriptions {
+                subscriptions
+                    .iter_mut()
+                    .for_each(|sub| sub.start_send(Arc::clone(&event)));
+            }
         }
     }
 

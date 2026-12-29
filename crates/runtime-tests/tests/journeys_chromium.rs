@@ -20,3 +20,9 @@ macro_rules! chromium_journeys {
 }
 
 journeys::every_journey!(chromium_journeys, e2e_app);
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Chrome or Chromium"]
+async fn e2e_app_request_failures() {
+    journeys::e2e_app_request_failures(&Rig::chromium().await).await;
+}

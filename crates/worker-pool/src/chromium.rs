@@ -2384,81 +2384,105 @@ impl ChromiumWorker {
     /// errors (see `set_runtime_events`); network problems always do.
     async fn watch_page_health(&self, page_id: &PageId, page: &Page) {
         use chromiumoxide::cdp::browser_protocol::network::{
-            EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+            EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
+            EventResponseReceived, RequestId,
         };
         use chromiumoxide::cdp::js_protocol::runtime::{
             ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown,
         };
+        use chromiumoxide::MethodType;
         use types::PageHealthKind;
-        let (
-            Ok(mut console),
-            Ok(mut exceptions),
-            Ok(mut requests),
-            Ok(mut responses),
-            Ok(mut failures),
-        ) = (
-            page.event_listener::<EventConsoleApiCalled>().await,
-            page.event_listener::<EventExceptionThrown>().await,
-            page.event_listener::<EventRequestWillBeSent>().await,
-            page.event_listener::<EventResponseReceived>().await,
-            page.event_listener::<EventLoadingFailed>().await,
-        )
+
+        let Ok(mut events) = page
+            .ordered_event_listener(vec![
+                EventRequestWillBeSent::method_id(),
+                EventResponseReceived::method_id(),
+                EventLoadingFinished::method_id(),
+                EventLoadingFailed::method_id(),
+                EventConsoleApiCalled::method_id(),
+                EventExceptionThrown::method_id(),
+            ])
+            .await
         else {
             return;
         };
         let logs = Arc::downgrade(&self.page_health);
         let key = page_id.clone();
         let task = tokio::spawn(async move {
-            let mut urls: HashMap<String, String> = HashMap::new();
-            loop {
-                let (kind, message, source) = tokio::select! {
-                    Some(event) = console.next() => {
-                        if !matches!(event.r#type, ConsoleApiCalledType::Error | ConsoleApiCalledType::Assert) {
-                            continue;
-                        }
-                        let message = event.args.iter().map(|arg| match &arg.value {
-                            Some(serde_json::Value::String(text)) => text.clone(),
-                            Some(value) => value.to_string(),
-                            None => arg.description.as_deref().and_then(|text| text.lines().next()).unwrap_or_default().to_owned(),
-                        }).collect::<Vec<_>>().join(" ");
-                        let source = event.stack_trace.as_ref()
-                            .and_then(|trace| trace.call_frames.first())
-                            .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1));
-                        (PageHealthKind::ConsoleError, message, source)
-                    }
-                    Some(event) = exceptions.next() => {
-                        let details = &event.exception_details;
-                        let message = details.exception.as_ref()
-                            .and_then(|exception| exception.description.as_deref())
-                            .and_then(|text| text.lines().next())
-                            .map_or_else(|| details.text.clone(), str::to_owned);
-                        let source = details.url.as_ref().map(|url| format!("{url}:{}", details.line_number + 1));
-                        (PageHealthKind::Exception, message, source)
-                    }
-                    Some(event) = requests.next() => {
-                        if urls.len() >= 1024 {
-                            urls.clear();
-                        }
-                        urls.insert(event.request_id.inner().to_owned(), event.request.url.clone());
+            let mut urls: HashMap<RequestId, String> = HashMap::new();
+            while let Some(event) = events.next().await {
+                let event = event.as_any();
+                let (kind, message, source) =
+                    if let Some(event) = event.downcast_ref::<EventRequestWillBeSent>() {
+                        urls.insert(event.request_id.clone(), event.request.url.clone());
                         continue;
-                    }
-                    Some(event) = responses.next() => {
-                        urls.remove(event.request_id.inner());
-                        if event.response.status < 400 {
-                            continue;
-                        }
-                        let message = format!("HTTP {} {}", event.response.status, event.response.status_text);
-                        (PageHealthKind::HttpError, message, Some(event.response.url.clone()))
-                    }
-                    Some(event) = failures.next() => {
-                        let url = urls.remove(event.request_id.inner());
+                    } else if let Some(event) = event.downcast_ref::<EventLoadingFinished>() {
+                        urls.remove(&event.request_id);
+                        continue;
+                    } else if let Some(event) = event.downcast_ref::<EventLoadingFailed>() {
+                        let url = urls.remove(&event.request_id);
                         if event.canceled == Some(true) {
                             continue;
                         }
                         (PageHealthKind::RequestFailed, event.error_text.clone(), url)
-                    }
-                    else => break,
-                };
+                    } else if let Some(event) = event.downcast_ref::<EventResponseReceived>() {
+                        // A response can still fail while its body is loading.
+                        if event.response.status < 400 {
+                            continue;
+                        }
+                        let message = format!(
+                            "HTTP {} {}",
+                            event.response.status, event.response.status_text
+                        );
+                        (
+                            PageHealthKind::HttpError,
+                            message,
+                            Some(event.response.url.clone()),
+                        )
+                    } else if let Some(event) = event.downcast_ref::<EventConsoleApiCalled>() {
+                        if !matches!(
+                            event.r#type,
+                            ConsoleApiCalledType::Error | ConsoleApiCalledType::Assert
+                        ) {
+                            continue;
+                        }
+                        let message = event
+                            .args
+                            .iter()
+                            .map(|arg| match &arg.value {
+                                Some(serde_json::Value::String(text)) => text.clone(),
+                                Some(value) => value.to_string(),
+                                None => arg
+                                    .description
+                                    .as_deref()
+                                    .and_then(|text| text.lines().next())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let source = event
+                            .stack_trace
+                            .as_ref()
+                            .and_then(|trace| trace.call_frames.first())
+                            .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1));
+                        (PageHealthKind::ConsoleError, message, source)
+                    } else if let Some(event) = event.downcast_ref::<EventExceptionThrown>() {
+                        let details = &event.exception_details;
+                        let message = details
+                            .exception
+                            .as_ref()
+                            .and_then(|exception| exception.description.as_deref())
+                            .and_then(|text| text.lines().next())
+                            .map_or_else(|| details.text.clone(), str::to_owned);
+                        let source = details
+                            .url
+                            .as_ref()
+                            .map(|url| format!("{url}:{}", details.line_number + 1));
+                        (PageHealthKind::Exception, message, source)
+                    } else {
+                        continue;
+                    };
                 let Some(logs) = logs.upgrade() else { break };
                 logs.record(&key, kind, &message, source.as_deref());
             }

@@ -7,6 +7,13 @@ use types::{PageHealthEntry, PageHealthKind};
 const MAX_ENTRIES: usize = 64;
 const MAX_MESSAGE_CHARS: usize = 300;
 const MAX_SOURCE_CHARS: usize = 2048;
+/// Pages probe for installed extensions by fetching their resources; those
+/// requests fail by the hundred and say nothing about the page.
+const EXTENSION_SCHEMES: [&str; 3] = [
+    "chrome-extension:",
+    "moz-extension:",
+    "safari-web-extension:",
+];
 
 /// Bounded per-page record of console errors, uncaught exceptions and failed
 /// requests. Repeats of one problem raise its count instead of adding entries.
@@ -56,6 +63,16 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 
     pub fn record(&self, key: &K, kind: PageHealthKind, message: &str, source: Option<&str>) {
+        if matches!(
+            kind,
+            PageHealthKind::RequestFailed | PageHealthKind::HttpError
+        ) && source.is_some_and(|source| {
+            EXTENSION_SCHEMES
+                .iter()
+                .any(|scheme| source.trim_start().starts_with(scheme))
+        }) {
+            return;
+        }
         let message = clip(message.trim(), MAX_MESSAGE_CHARS);
         let source = source
             .map(str::trim)

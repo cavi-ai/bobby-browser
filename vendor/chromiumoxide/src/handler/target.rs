@@ -3,11 +3,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot::Sender;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
 
-use chromiumoxide_cdp::cdp::CdpEventMessage;
 use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams};
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
@@ -17,7 +17,8 @@ use chromiumoxide_cdp::cdp::browser_protocol::{
     },
 };
 use chromiumoxide_cdp::cdp::events::CdpEvent;
-use chromiumoxide_types::{Command, Method, Request, Response};
+use chromiumoxide_cdp::cdp::{CdpEventMessage, Event};
+use chromiumoxide_types::{Command, Method, MethodId, Request, Response};
 
 use crate::auth::Credentials;
 use crate::cdp::browser_protocol::target::CloseTargetParams;
@@ -489,6 +490,9 @@ impl Target {
                             // register a new listener
                             self.event_listeners.add_listener(req);
                         }
+                        TargetMessage::AddOrderedEventListener(methods, listener) => {
+                            self.event_listeners.add_ordered_listener(methods, listener);
+                        }
                         TargetMessage::GetExecutionContext(ctx) => {
                             let GetExecutionContext {
                                 dom_world,
@@ -867,6 +871,7 @@ pub enum TargetMessage {
     /// A request to submit a new listener that gets notified with every
     /// received event
     AddEventListener(EventListenerRequest),
+    AddOrderedEventListener(Vec<MethodId>, UnboundedSender<Arc<dyn Event>>),
     /// Get the `ExecutionContext` if available
     GetExecutionContext(GetExecutionContext),
     /// Cache an `ExecutionContext` resolved on demand
