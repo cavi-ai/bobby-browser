@@ -227,6 +227,23 @@ pub(crate) fn exceeds(value: &Value, budget: usize) -> bool {
     !write_limited(value, budget, std::io::sink())
 }
 
+/// Serialized size of `value`, without building the text.
+pub(crate) fn serialized_bytes(value: &Value) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("counting writes cannot fail");
+    count.0
+}
+
 pub(crate) fn limited_json(value: &Value, budget: usize) -> Option<String> {
     let mut bytes = Vec::new();
     write_limited(value, budget, &mut bytes)

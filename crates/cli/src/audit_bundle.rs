@@ -494,6 +494,7 @@ mod tests {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
             bobby_version: None,
+            tool_call: None,
             command_id: command.clone(),
             phase,
             envelope,

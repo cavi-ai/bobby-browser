@@ -38,6 +38,7 @@ async fn building_with_a_journal_named_sessions_preserves_command_history() {
             sequence: 0,
             recorded_at: WireTimestamp::now(),
             bobby_version: None,
+            tool_call: None,
             command_id: command_id.clone(),
             phase: CommandPhase::Accepted,
             envelope: None,

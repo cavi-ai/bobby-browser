@@ -585,6 +585,7 @@ impl Server {
                 json!("eval-fixture"),
                 json!({"name":"workflow_start","arguments":{}}),
                 None,
+                None,
             )
             .await;
         let outcome = &response["result"]["structuredContent"];

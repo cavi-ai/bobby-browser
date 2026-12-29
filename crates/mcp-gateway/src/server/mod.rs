@@ -50,6 +50,7 @@ mod dispatch_page_ops;
 mod dispatch_primitives;
 mod dispatch_workflow;
 mod dispatch_workflow_run;
+mod tool_call_journal;
 mod tool_dispatch;
 mod workflow_outcome;
 
@@ -284,6 +285,8 @@ pub struct Server {
     /// Sessions this connection opened and has not closed; `serve` closes
     /// them when the connection ends.
     sessions: Arc<connection_sessions::ConnectionSessions>,
+    /// Names this connection in the tool calls it journals.
+    connection_id: String,
     /// Boundary submits that completed per (workflow, control) within the
     /// current handle generation: (workflowId, controlIdentity) ->
     /// [(generation, commandId)]. The control identity is the caller's
@@ -360,6 +363,7 @@ impl Server {
             workflow_handles: Arc::new(WorkflowHandles::new()),
             caller_keys: std::sync::Mutex::default(),
             sessions: Arc::default(),
+            connection_id: uuid::Uuid::new_v4().to_string(),
             boundary_executions: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             toolset: std::sync::Mutex::new(crate::toolset::Toolset::from_env().unwrap_or_default()),
@@ -640,9 +644,12 @@ impl Server {
                 TextMode::Agent
             }
         });
+        let probe = (method == "tools/call").then(|| {
+            tool_call_journal::ToolCallProbe::new(&params, &self.request_context().capabilities)
+        });
         let mut response = tokio::select! {
             biased;
-            response = self.dispatch_request(id.clone(), method, params) => response,
+            response = self.dispatch_request(id.clone(), method, params, probe.as_ref()) => response,
             () = cancelled.notified() => error(
                 id,
                 REQUEST_CANCELLED,
@@ -656,10 +663,21 @@ impl Server {
             let details = self.workflow_details_uri(&response["result"]["structuredContent"]);
             crate::response_projection::limit_workflow(&mut response, details, tool_text);
         }
+        if let Some(probe) = probe {
+            self.runtime
+                .record_tool_call(probe.finish(&self.connection_id, &response))
+                .await;
+        }
         Some(response)
     }
 
-    async fn dispatch_request(&self, id: Value, method: &str, params: Value) -> Value {
+    async fn dispatch_request(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
+    ) -> Value {
         let context = self.request_context();
         if let Err(interface_error) = self.authorization.validate(&context) {
             return interface_error_response(id, interface_error);
@@ -669,7 +687,7 @@ impl Server {
             "ping" => error(id, INVALID_PARAMS, "Invalid params", None),
             "tools/list" => self.list_tools(id, params).await,
             "tools/call" => {
-                self.call_tool(id, params, self.operational_metrics.as_ref())
+                self.call_tool(id, params, self.operational_metrics.as_ref(), probe)
                     .await
             }
             "resources/list" => self.list_resources(id, params).await,
@@ -1165,11 +1183,13 @@ impl Server {
         response
     }
 
+    /// `metrics` and `probe` are `None` for a call the gateway makes itself.
     async fn call_tool(
         &self,
         id: Value,
         params: Value,
         metrics: Option<&observability::OperationalMetrics>,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
     ) -> Value {
         let context = self.request_context();
         if let Err(interface_error) = self.authorization.validate(&context) {
@@ -1244,6 +1264,9 @@ impl Server {
                 return invalid_params_reason(id, "unknownWorkflowHandle")
             }
         };
+        if let Some(probe) = probe {
+            probe.resolved_session(call.arguments.get("sessionId").and_then(Value::as_str));
+        }
         if let Err(violation) = validate_tool_arguments(&call.name, &call.arguments) {
             return invalid_params(
                 id,

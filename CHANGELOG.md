@@ -25,6 +25,7 @@
 - `POST /v1/workflows/run` and matching TypeScript, Python, and Rust SDK helpers run named workflows.
 - Accessibility snapshots emit `snapshotRef` values that `target.snapshotRef` can reuse.
 - Command journal records carry `bobbyVersion`, the version that wrote them, with the commit in release-profile builds from a checkout. Records without it predate this release and stay readable.
+- The command journal keeps one `toolCall` record per MCP tool call, including rejected calls, site memory lookups and `toolset_select`, with its duration and result size but no arguments or page content.
 
 ### Fixed
 

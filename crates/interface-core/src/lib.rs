@@ -89,6 +89,11 @@ pub trait RuntimeInterface: Send + Sync {
         })
     }
 
+    /// Journals a finished MCP tool call, including one refused before it ran.
+    /// The caller already has its answer, so a failed write is logged, not
+    /// returned. A runtime without a journal records nothing.
+    async fn record_tool_call(&self, _call: workflow_journal::ToolCall) {}
+
     /// The remembered structure of one site in the persisted context graph.
     /// `Ok(None)` for an unknown site. Gated on `context:read`.
     async fn context_site(

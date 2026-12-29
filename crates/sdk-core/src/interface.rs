@@ -671,6 +671,10 @@ impl RuntimeInterface for AuthenticatedRuntime {
             .map_err(|error| map_runtime_error(&ctx, error))
     }
 
+    async fn record_tool_call(&self, call: workflow_journal::ToolCall) {
+        self.inner.pages.record_tool_call(call).await;
+    }
+
     async fn context_ask(
         &self,
         ctx: RequestContext,

@@ -220,7 +220,7 @@ impl Server {
         let response = HTTP_WORKFLOW_CONTEXT
             .scope(
                 context,
-                self.call_tool(Value::Null, params, self.operational_metrics.as_ref()),
+                self.call_tool(Value::Null, params, self.operational_metrics.as_ref(), None),
             )
             .await;
         if let Some(mut error) = response
@@ -294,7 +294,7 @@ impl Server {
     /// A named return type keeps the recursion through `call_tool` from
     /// making its future's `Send` depend on itself.
     fn call_step(&self, id: Value, params: Value) -> Boxed<'_> {
-        Box::pin(self.call_tool(id, params, None))
+        Box::pin(self.call_tool(id, params, None, None))
     }
 
     async fn builtin_step(
