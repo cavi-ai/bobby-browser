@@ -724,6 +724,7 @@ impl SkillRecoveryCoordinator {
             .append(JournalRecord {
                 sequence: 0,
                 recorded_at: types::WireTimestamp::now(),
+                bobby_version: None,
                 command_id: envelope.command_id.clone(),
                 phase: CommandPhase::Recovering,
                 envelope: None,
@@ -744,6 +745,7 @@ impl SkillRecoveryCoordinator {
             .append(JournalRecord {
                 sequence: 0,
                 recorded_at: types::WireTimestamp::now(),
+                bobby_version: None,
                 command_id: envelope.command_id.clone(),
                 phase,
                 envelope: None,

@@ -2794,6 +2794,7 @@ async fn recovery_never_replays_a_durable_prepared_download() {
         records: vec![JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: CommandPhase::ResultPrepared,
             envelope: None,
@@ -2882,6 +2883,7 @@ async fn recovery_finalizes_a_durable_staged_download_before_reconciliation() {
         JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: CommandPhase::Accepted,
             envelope: Some(command.journal_safe()),
@@ -2891,6 +2893,7 @@ async fn recovery_finalizes_a_durable_staged_download_before_reconciliation() {
         JournalRecord {
             sequence: 1,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: CommandPhase::ResultPrepared,
             envelope: None,
@@ -3942,6 +3945,7 @@ async fn archived_history_never_authorizes_recovery_evidence_or_session_ownershi
             .append(JournalRecord {
                 sequence: 0,
                 recorded_at: types::WireTimestamp::now(),
+                bobby_version: None,
                 command_id: id.clone(),
                 phase: if completed {
                     CommandPhase::Completed
@@ -3991,6 +3995,7 @@ async fn archived_history_never_authorizes_recovery_evidence_or_session_ownershi
             .append(JournalRecord {
                 sequence: 0,
                 recorded_at: types::WireTimestamp::now(),
+                bobby_version: None,
                 command_id: fresh.clone(),
                 phase: CommandPhase::Accepted,
                 envelope: None,

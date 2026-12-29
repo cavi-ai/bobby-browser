@@ -493,6 +493,7 @@ mod tests {
         JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command.clone(),
             phase,
             envelope,

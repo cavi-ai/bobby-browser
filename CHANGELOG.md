@@ -24,6 +24,7 @@
 - The Rust client reads events after a cursor with `events` and returns a cursor gap as `ClientError::EventGap`.
 - `POST /v1/workflows/run` and matching TypeScript, Python, and Rust SDK helpers run named workflows.
 - Accessibility snapshots emit `snapshotRef` values that `target.snapshotRef` can reuse.
+- Command journal records carry `bobbyVersion`, the version that wrote them, with the commit in release-profile builds from a checkout. Records without it predate this release and stay readable.
 
 ### Fixed
 
