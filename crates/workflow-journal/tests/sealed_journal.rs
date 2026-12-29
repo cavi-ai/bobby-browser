@@ -330,7 +330,7 @@ async fn appended_records_carry_the_running_version_and_earlier_ones_stay_unknow
     claimed.bobby_version = Some("0.0.0-claimed".into());
     journal.append(claimed).await.unwrap();
 
-    let expected = [None, Some(env!("CARGO_PKG_VERSION"))];
+    let expected = [None, Some(env!("BOBBY_BUILD_VERSION"))];
     let scan = journal.history(id).await.unwrap();
     assert_eq!(scan.incompatible_records, 0);
     let versions: Vec<_> = scan

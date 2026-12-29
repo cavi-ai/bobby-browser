@@ -135,7 +135,7 @@ async fn storage_bounds_append_rejection_preserves_bytes_and_sequence() {
     let path = dir.path().join("commands.jsonl");
     let id = CommandId::new();
     let mut first = record(&id, CommandPhase::Accepted);
-    first.bobby_version = Some(env!("CARGO_PKG_VERSION").into());
+    first.bobby_version = Some(env!("BOBBY_BUILD_VERSION").into());
     let limit = serde_json::to_vec(&first).unwrap().len() + 1;
     let journal = JsonlJournal::open_with_max_record_bytes(&path, limit)
         .await
