@@ -17,6 +17,7 @@ fn record(command_id: &CommandId, phase: CommandPhase) -> JournalRecord {
     JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
+        bobby_version: None,
         command_id: command_id.clone(),
         phase,
         envelope: None,
@@ -133,7 +134,8 @@ async fn storage_bounds_append_rejection_preserves_bytes_and_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("commands.jsonl");
     let id = CommandId::new();
-    let first = record(&id, CommandPhase::Accepted);
+    let mut first = record(&id, CommandPhase::Accepted);
+    first.bobby_version = Some(env!("CARGO_PKG_VERSION").into());
     let limit = serde_json::to_vec(&first).unwrap().len() + 1;
     let journal = JsonlJournal::open_with_max_record_bytes(&path, limit)
         .await

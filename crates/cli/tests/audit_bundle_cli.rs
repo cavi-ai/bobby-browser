@@ -47,6 +47,7 @@ async fn audit_export_and_verify_through_the_cli() {
         .append(JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command.clone(),
             phase: CommandPhase::Executing,
             envelope: Some(CommandEnvelope {

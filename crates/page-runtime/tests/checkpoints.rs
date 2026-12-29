@@ -526,6 +526,7 @@ async fn evidence_for_command_returns_the_terminal_outcome_evidence() {
         .append(workflow_journal::JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Completed,
             envelope: None,
@@ -587,6 +588,7 @@ async fn command_session_returns_the_envelope_session_for_a_recorded_command() {
         .append(workflow_journal::JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Accepted,
             envelope: Some(envelope),
@@ -599,6 +601,7 @@ async fn command_session_returns_the_envelope_session_for_a_recorded_command() {
         .append(workflow_journal::JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Completed,
             envelope: None,

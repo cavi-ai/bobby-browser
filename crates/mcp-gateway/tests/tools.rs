@@ -1262,6 +1262,7 @@ async fn checkpoint_save_resolves_javascript_and_actionable_accessibility_eviden
         .append(JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Accepted,
             envelope: Some(CommandEnvelope {
@@ -1285,6 +1286,7 @@ async fn checkpoint_save_resolves_javascript_and_actionable_accessibility_eviden
         .append(JournalRecord {
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Completed,
             envelope: None,

@@ -86,6 +86,10 @@ pub trait CommandJournal: Send + Sync {
 pub struct JournalRecord {
     pub sequence: u64,
     pub recorded_at: types::WireTimestamp,
+    /// Bobby version that wrote this record, set by the journal on append.
+    /// `None` is a record from before versions were recorded: version unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bobby_version: Option<String>,
     pub command_id: CommandId,
     pub phase: CommandPhase,
     pub envelope: Option<CommandEnvelope>,
@@ -610,6 +614,7 @@ impl JsonlJournal {
                 continue;
             };
             record.sequence = next_sequence;
+            record.bobby_version = Some(env!("CARGO_PKG_VERSION").to_owned());
             let line = match self.encode_line(&record, &last_digest) {
                 Ok(line) => line,
                 Err(error) => {

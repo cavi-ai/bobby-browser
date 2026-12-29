@@ -8,6 +8,7 @@ fn typed_record(command_id: &CommandId, value: &str) -> JournalRecord {
     JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
+        bobby_version: None,
         command_id: command_id.clone(),
         phase: CommandPhase::Accepted,
         envelope: Some(CommandEnvelope {
@@ -311,4 +312,43 @@ async fn sealed_journal_archives_a_line_copied_from_another_journal() {
     let scan = reopened.history(foreign).await.unwrap();
     assert!(scan.records.is_empty());
     assert!(scan.incompatible_records > 0);
+}
+
+#[tokio::test]
+async fn appended_records_carry_the_running_version_and_earlier_ones_stay_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let id = CommandId::new();
+    let unversioned = format!(
+        "{{\"sequence\":0,\"recordedAt\":\"2026-07-22T16:31:49Z\",\"commandId\":\"{}\",\"phase\":\"accepted\",\"envelope\":null,\"outcome\":null}}\n",
+        id.0
+    );
+    std::fs::write(&path, &unversioned).unwrap();
+
+    let journal = JsonlJournal::open_sealed(&path, key(1)).await.unwrap();
+    let mut claimed = typed_record(&id, "value");
+    claimed.bobby_version = Some("0.0.0-claimed".into());
+    journal.append(claimed).await.unwrap();
+
+    let expected = [None, Some(env!("CARGO_PKG_VERSION"))];
+    let scan = journal.history(id).await.unwrap();
+    assert_eq!(scan.incompatible_records, 0);
+    let versions: Vec<_> = scan
+        .records
+        .iter()
+        .map(|record| record.bobby_version.as_deref())
+        .collect();
+    assert_eq!(versions, expected);
+
+    let trusted = workflow_journal::read_trusted_records(&path, Some(&key(1))).unwrap();
+    assert_eq!(trusted[0].0, unversioned.as_bytes());
+    let lines: Vec<serde_json::Value> = trusted
+        .iter()
+        .map(|(line, _)| serde_json::from_slice(line).unwrap())
+        .collect();
+    let versions: Vec<_> = lines
+        .iter()
+        .map(|line| line.get("bobbyVersion").map(|v| v.as_str().unwrap()))
+        .collect();
+    assert_eq!(versions, expected);
 }

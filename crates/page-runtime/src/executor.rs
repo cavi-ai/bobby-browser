@@ -890,6 +890,7 @@ fn record(
     JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
+        bobby_version: None,
         command_id: envelope.command_id.clone(),
         phase,
         envelope: stored_envelope,
@@ -902,6 +903,7 @@ fn prepared_record(envelope: &CommandEnvelope, prepared_result: PreparedResult) 
     JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
+        bobby_version: None,
         command_id: envelope.command_id.clone(),
         phase: CommandPhase::ResultPrepared,
         envelope: None,
