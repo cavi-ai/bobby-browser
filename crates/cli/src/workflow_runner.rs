@@ -1,10 +1,10 @@
 //! `bobby workflow run`: run one workflow in a fresh session through the stdio
 //! MCP gateway and print a line per step. Exit 0 passed, 1 failed, 2 could not run.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::Child;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -122,18 +122,33 @@ fn parse_inputs(text: &[String], json_values: &[String]) -> Result<Value> {
 
 struct Gateway {
     child: Child,
-    stdin: ChildStdin,
-    lines: Receiver<std::io::Result<String>>,
+    writes: Sender<GatewayWrite>,
+    lines: Receiver<io::Result<String>>,
     next_id: u64,
     timeout: Duration,
     unresponsive: bool,
 }
 
+struct GatewayWrite {
+    message: Value,
+    completion: Sender<io::Result<()>>,
+}
+
 impl Gateway {
-    /// `timeout` bounds the wait for each reply.
+    /// `timeout` bounds sending each request and waiting for its reply.
     fn new(mut child: Child, timeout: Duration) -> Result<Self> {
-        let stdin = child.stdin.take().context("gateway stdin is not piped")?;
+        let mut stdin = child.stdin.take().context("gateway stdin is not piped")?;
         let stdout = child.stdout.take().context("gateway stdout is not piped")?;
+        let (writes, requests) = mpsc::channel::<GatewayWrite>();
+        std::thread::spawn(move || {
+            for request in requests {
+                let result = writeln!(stdin, "{}", request.message).and_then(|()| stdin.flush());
+                let failed = result.is_err();
+                if request.completion.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
         let (sender, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -144,7 +159,7 @@ impl Gateway {
         });
         Ok(Self {
             child,
-            stdin,
+            writes,
             lines,
             next_id: 0,
             timeout,
@@ -152,30 +167,53 @@ impl Gateway {
         })
     }
 
-    fn send(&mut self, message: &Value) -> Result<()> {
-        writeln!(self.stdin, "{message}")?;
-        self.stdin.flush()?;
-        Ok(())
+    fn send(&mut self, method: &str, started: Instant, message: Value) -> Result<()> {
+        let (completion, written) = mpsc::channel();
+        self.writes
+            .send(GatewayWrite {
+                message,
+                completion,
+            })
+            .map_err(|_| anyhow!("the gateway exited"))?;
+        let result = written.recv_timeout(self.timeout.saturating_sub(started.elapsed()));
+        self.receive(method, result)
+    }
+
+    fn receive<T>(
+        &mut self,
+        method: &str,
+        result: Result<io::Result<T>, RecvTimeoutError>,
+    ) -> Result<T> {
+        match result {
+            Ok(result) => Ok(result?),
+            Err(RecvTimeoutError::Disconnected) => bail!("the gateway exited"),
+            Err(RecvTimeoutError::Timeout) => {
+                self.unresponsive = true;
+                bail!(
+                    "{method}: the gateway did not answer within {:?}",
+                    self.timeout
+                );
+            }
+        }
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        let deadline = Instant::now() + self.timeout;
+        let started = Instant::now();
+        self.send(
+            method,
+            started,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )?;
         loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let line = match self.lines.recv_timeout(wait) {
-                Ok(line) => line?,
-                Err(RecvTimeoutError::Disconnected) => bail!("the gateway exited"),
-                Err(RecvTimeoutError::Timeout) => {
-                    self.unresponsive = true;
-                    bail!(
-                        "{method}: the gateway did not answer within {:?}",
-                        self.timeout
-                    );
-                }
+            let wait = self.timeout.saturating_sub(started.elapsed());
+            let result = if wait.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                self.lines.recv_timeout(wait)
             };
+            let line = self.receive(method, result)?;
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -203,7 +241,11 @@ impl Gateway {
             json!({"protocolVersion":"2025-11-25","capabilities":{},
                    "clientInfo":{"name":"bobby-workflow-run","version":env!("CARGO_PKG_VERSION")}}),
         )?;
-        self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
+        self.send(
+            "notifications/initialized",
+            Instant::now(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+        )?;
         let mut policy = json!({"pageErrors": true});
         if let Some(engine) = &args.engine {
             policy["engine"] = json!(engine);
@@ -223,16 +265,25 @@ impl Gateway {
             "workflow_run",
             json!({"workflowHandle": handle, "workflow": name, "inputs": inputs}),
         );
-        if !self.unresponsive {
-            self.tool("session_close", json!({"sessionId": started["sessionId"]}))
-                .ok();
+        let outcome = self.finish_run(&started["sessionId"], outcome)?;
+        Ok((outcome, started["navigationOutcome"].take()))
+    }
+
+    fn finish_run(&mut self, session_id: &Value, outcome: Result<Value>) -> Result<Value> {
+        if self.unresponsive {
+            return outcome;
         }
-        Ok((outcome?, started["navigationOutcome"].take()))
+        let close = self.tool("session_close", json!({"sessionId": session_id}));
+        let outcome = outcome?;
+        if self.unresponsive {
+            close?;
+        }
+        Ok(outcome)
     }
 
     /// A gateway that stopped answering is killed instead of awaited.
     fn close(mut self) {
-        drop(self.stdin);
+        drop(self.writes);
         if self.unresponsive {
             self.child.kill().ok();
         }
@@ -378,6 +429,44 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "close waited for the silent gateway"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gateway_that_does_not_read_stdin_cannot_block_the_request() {
+        let child = std::process::Command::new("sleep")
+            .arg("4")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut gateway = Gateway::new(child, Duration::from_millis(200)).unwrap();
+        let result = gateway.call("tools/call", json!({"input": "x".repeat(1024 * 1024)}));
+        gateway.close();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("did not answer within"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_close_timeout_fails_an_otherwise_successful_run() {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut gateway = Gateway::new(child, Duration::from_millis(200)).unwrap();
+        let result = gateway.finish_run(&json!("s1"), Ok(json!({"status":"completed"})));
+        gateway.close();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("did not answer within"),
+            "{error}"
         );
     }
 

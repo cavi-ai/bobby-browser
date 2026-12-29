@@ -418,10 +418,13 @@ fn credential_url(text: &str) -> bool {
         return false;
     }
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let contains_secret = worker_pool::secret_material::contains_secret_material;
     authority
         .rsplit_once('@')
         .is_some_and(|(userinfo, _)| userinfo.contains(':'))
-        || worker_pool::secret_material::contains_secret_material(text)
+        || contains_secret(text)
+        || (text.contains('%')
+            && contains_secret(&percent_encoding::percent_decode_str(text).decode_utf8_lossy()))
 }
 
 /// The names a target, hints or form field gives its control.
@@ -724,12 +727,19 @@ mod tests {
             &json!({"sessionId":"s1","url":"http://127.0.0.1:4100/home?tab=token"}),
             &ok,
         );
+        recorder.record(
+            "navigate",
+            &json!({"sessionId":"s1","url":"http://127.0.0.1:4100/join?%74oken=sample-credential-42"}),
+            &ok,
+        );
 
         let saved = build("join", None, &Map::new(), &recorded(&recorder)).unwrap();
 
         let text = saved.definition.to_string();
         assert!(
-            !text.contains("tok-4f9a2c71") && !text.contains("hunter2-local"),
+            !text.contains("tok-4f9a2c71")
+                && !text.contains("hunter2-local")
+                && !text.contains("sample-credential-42"),
             "{text}"
         );
         assert_eq!(
@@ -738,11 +748,13 @@ mod tests {
                 "inputs":{
                     "url":{"type":"string","description":URL_SECRET},
                     "url2":{"type":"string","description":URL_SECRET},
+                    "url3":{"type":"string","description":URL_SECRET},
                     "baseUrl":{"type":"string","default":"http://127.0.0.1:4100"}},
                 "steps":[
                     {"id":"navigate1","tool":"navigate","args":{"url":{"$input":"url"}}},
                     {"id":"navigate2","tool":"navigate","args":{"url":{"$input":"url2"}}},
-                    {"id":"navigate3","tool":"navigate","args":{"url":{"$input":"baseUrl","suffix":"/home?tab=token"}}}]})
+                    {"id":"navigate3","tool":"navigate","args":{"url":{"$input":"baseUrl","suffix":"/home?tab=token"}}},
+                    {"id":"navigate4","tool":"navigate","args":{"url":{"$input":"url3"}}}]})
         );
         crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
     }

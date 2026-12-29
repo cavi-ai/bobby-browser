@@ -11,6 +11,7 @@ publish = false
 hex = { workspace = true }
 anyhow.workspace = true
 base64.workspace = true
+percent-encoding = "2"
 jiff.workspace = true
 futures-util.workspace = true
 serde.workspace = true
