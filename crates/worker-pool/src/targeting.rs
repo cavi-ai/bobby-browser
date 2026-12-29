@@ -378,6 +378,8 @@ impl ResolvedTarget {
 
     /// A target inside a frame from another site takes a pointer press at its
     /// point: only trusted input lets that frame start a download or a popup.
+    /// A script click runs as a user gesture, so the popup or download it
+    /// starts is not blocked.
     pub async fn click(&self, page: &Page) -> Result<(), CommandError> {
         if let Some(element) = &self.native {
             element.click().await.map_err(cdp_error)?;
@@ -394,7 +396,26 @@ impl ResolvedTarget {
             page.click(point).await.map_err(cdp_error)?;
             return Ok(());
         }
-        self.eval::<bool>(page, "el.click(); return true").await?;
+        let expression = locator_expression(&self.locator, "el.click(); return true")?;
+        let page = self.execution_page(page);
+        match &self.locator.scope {
+            LocatorScope::Context(context_id) => {
+                evaluate_in_context::<bool>(page, *context_id, expression, true).await?;
+            }
+            LocatorScope::ClosedRoot(element) => {
+                let mut request = CallFunctionOnParams::new(expression);
+                request.object_id = Some(element.remote_object_id.clone());
+                request.return_by_value = Some(true);
+                request.await_promise = Some(true);
+                request.user_gesture = Some(true);
+                let result = page.execute(request).await.map_err(cdp_error)?.result;
+                if let Some(exception) = result.exception_details {
+                    return Err(cdp_error(
+                        chromiumoxide::error::CdpError::JavascriptException(Box::new(exception)),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1427,7 +1448,7 @@ pub async fn inspect_page_scoped_target(
         if include_html { "true" } else { "false" }
     );
     let observed: ScopedInspection =
-        evaluate_in_context(&scope.execution_page, scope.context_id, expression).await?;
+        evaluate_in_context(&scope.execution_page, scope.context_id, expression, false).await?;
     let evidence = Evidence::Resolution {
         target: Box::new(target.clone()),
         fingerprint: Box::new(TargetFingerprint {
@@ -2249,6 +2270,7 @@ async fn collect_candidates(
         page,
         context_id,
         scope_expression(shadow_hosts, &operation)?,
+        false,
     )
     .await
 }
@@ -3027,7 +3049,7 @@ async fn eval_scoped<T: DeserializeOwned>(
 ) -> Result<T, CommandError> {
     match scope {
         LocatorScope::Context(context_id) => {
-            evaluate_in_context(page, *context_id, expression).await
+            evaluate_in_context(page, *context_id, expression, false).await
         }
         LocatorScope::ClosedRoot(element) => {
             let value = element
@@ -3102,14 +3124,18 @@ async fn scope_root_object_id(
     }
 }
 
+/// `user_gesture` runs the script as a user action, which the browser
+/// requires before a script may open a window or start a download.
 async fn evaluate_in_context<T: DeserializeOwned>(
     page: &Page,
     context_id: Option<ExecutionContextId>,
     expression: String,
+    user_gesture: bool,
 ) -> Result<T, CommandError> {
     let mut params = EvaluateParams::new(expression);
     params.context_id = context_id;
     params.return_by_value = Some(true);
+    params.user_gesture = user_gesture.then_some(true);
     let result = page.evaluate(params).await.map_err(cdp_error)?;
     // A script that returns `null` or `undefined` decodes as JSON null.
     serde_json::from_value(result.value().cloned().unwrap_or(serde_json::Value::Null))

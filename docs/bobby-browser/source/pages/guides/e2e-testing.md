@@ -38,7 +38,7 @@ Every action result carries `pageHealth` evidence with the console errors, excep
 {"name": "workflow_save", "arguments": {"workflowHandle": "wf_0123456789abcdef0123456789abcdef", "name": "sign-in", "inputs": {"email": "ada@example.com"}}}
 ```
 
-`workflow_save` writes `sign-in.json` to the first workflow directory from the actions that completed in the session: reads and failed attempts are left out, snapshot refs become role and name targets, and URLs follow a `baseUrl` input that defaults to the origin the session opened. Values named in `inputs` become inputs; a value typed into a password, code or card field becomes an input with no default and is never written. An existing workflow is never overwritten.
+`workflow_save` writes `sign-in.json` to the first workflow directory from the actions that completed in the session: reads and failed attempts are left out, snapshot refs become role and name targets, and URLs follow a `baseUrl` input that defaults to the origin the session opened. Values named in `inputs` become inputs; a value typed into a password, code or card field becomes an input with no default and is never written, and so does a URL that carries a password or a secret parameter. An existing workflow is never overwritten.
 
 ## Run it from the shell
 

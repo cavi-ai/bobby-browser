@@ -1064,8 +1064,8 @@ resubmit" -- never reconciliation.
   `workflow_observe` with `includeForms: true`) and pass a `controlId` from
   it; a `controlId` does not survive a page change.
 - `exactlyOneOfWorkflowIdOrSessionId` -- `recovery_status` only: the call
-  named both `workflowId` and `sessionId`, or neither. Repair: pass exactly
-  one.
+  named both `workflowId` and `sessionId`, or neither while this connection
+  has no single live workflow to read. Repair: pass exactly one.
 
 Every other JSON-RPC error -- `-32700`, `-32600`, `-32601`, `-32603`,
 `-32002`, `-32800`, and the `-32000` rejections without an

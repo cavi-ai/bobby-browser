@@ -185,11 +185,9 @@ impl WorkflowHandles {
             return Ok((arguments.clone(), None, None));
         };
         let Some(handle) = object.get("workflowHandle") else {
-            // A workflow-scoped call names its workflow or session itself.
-            if scope == WorkflowScope::Workflow
-                || ["sessionId", "pageId", "workflowId"]
-                    .iter()
-                    .any(|key| object.contains_key(*key))
+            if ["sessionId", "pageId", "workflowId"]
+                .iter()
+                .any(|key| object.contains_key(*key))
             {
                 return Ok((arguments.clone(), None, None));
             }
@@ -258,7 +256,7 @@ impl WorkflowHandles {
         Ok((Value::Object(normalized), Some(handle.to_owned()), None))
     }
 
-    /// The single-live-handle scope default: a page-scoped `WORKFLOW_SCOPE_TOOLS` call
+    /// The single-live-handle scope default: a `WORKFLOW_SCOPE_TOOLS` call
     /// that named no `workflowHandle` and none of
     /// `sessionId`/`pageId`/`workflowId` resolves against this connection's
     /// one live workflow binding, exactly as if that handle had been passed
@@ -288,12 +286,14 @@ impl WorkflowHandles {
         };
 
         let mut normalized = object.clone();
-        normalized.insert(
-            "sessionId".to_owned(),
-            serde_json::json!(binding.session_id),
-        );
-        normalized.insert("pageId".to_owned(), serde_json::json!(binding.page_id));
-        if scope == WorkflowScope::SessionPageWorkflow {
+        if scope != WorkflowScope::Workflow {
+            normalized.insert(
+                "sessionId".to_owned(),
+                serde_json::json!(binding.session_id),
+            );
+            normalized.insert("pageId".to_owned(), serde_json::json!(binding.page_id));
+        }
+        if scope != WorkflowScope::SessionPage {
             normalized.insert(
                 "workflowId".to_owned(),
                 serde_json::json!(binding.workflow_id),
@@ -790,6 +790,32 @@ mod tests {
         assert_eq!(normalized.get("workflowHandle"), None);
         assert_eq!(resolved_handle, Some(handle.clone()));
         assert_eq!(defaulted_handle, Some(handle));
+    }
+
+    #[test]
+    fn normalize_arguments_defaults_a_workflow_scoped_call_to_the_only_live_workflow() {
+        let registry = registry();
+        let reservation = registry.reserve().unwrap();
+        let expected = binding(
+            reservation.generation,
+            session_id(1),
+            page_id(2),
+            workflow_id(3),
+        );
+        let (handle, _) = publish(reservation, expected.clone());
+
+        let (normalized, resolved_handle, defaulted_handle) = registry
+            .normalize_arguments("recovery_status", &json!({}))
+            .unwrap();
+        assert_eq!(normalized, json!({"workflowId": expected.workflow_id}));
+        assert_eq!(resolved_handle, Some(handle.clone()));
+        assert_eq!(defaulted_handle, Some(handle));
+
+        let by_session = json!({"sessionId": expected.session_id});
+        assert_eq!(
+            registry.normalize_arguments("recovery_status", &by_session),
+            Ok((by_session, None, None))
+        );
     }
 
     #[test]

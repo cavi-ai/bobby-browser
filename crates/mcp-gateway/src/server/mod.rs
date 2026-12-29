@@ -35,8 +35,8 @@ use crate::protocol::{
 use crate::resources::{static_resource_body, static_resources};
 use crate::schema::{
     advertised_tool_output_schema, advertised_tool_schema_for_capabilities,
-    apply_runtime_tool_limits, bind_eval_fixture_session_id, validate_tool_arguments,
-    MAX_RECOVERABLE_WORKFLOWS,
+    apply_runtime_tool_limits, bind_eval_fixture_session_id, requires_session_uuid,
+    validate_tool_arguments, MAX_RECOVERABLE_WORKFLOWS,
 };
 use crate::tool_args::*;
 use crate::workflow_handles::{WorkflowHandleError, WorkflowHandles};
@@ -983,7 +983,7 @@ impl Server {
                 );
                 if let Some(session) = fixture_session
                     .as_ref()
-                    .filter(|_| name == "session_capabilities")
+                    .filter(|_| requires_session_uuid(name))
                 {
                     // Other connections can close the fixture without updating this lifecycle.
                     let session_exists = self

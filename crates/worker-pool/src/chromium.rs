@@ -4147,7 +4147,7 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         _target: &FormControlTarget,
         before: &types::FormControl,
         paths: &[String],
-    ) -> Result<(), CommandError> {
+    ) -> Result<Evidence, CommandError> {
         let resolved_uploads = crate::upload::resolve_upload_sources(
             paths,
             &self.upload_roots,
@@ -4164,13 +4164,17 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
             .map(|path| path.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         refuse_shown_files(&before.state, &path_strings)?;
-        let _digests = crate::upload::content_digests(&resolved_uploads.paths)?;
+        let digests = crate::upload::content_digests(&resolved_uploads.paths)?;
         upload_cache.commit(resolved_uploads);
         prepared
             .resolved
             .set_files(&prepared.page, path_strings)
             .await?;
-        Ok(())
+        Ok(Evidence::Upload {
+            selector: String::new(),
+            paths: crate::upload::opaque_upload_paths(paths),
+            sha256: digests,
+        })
     }
 
     async fn clear(

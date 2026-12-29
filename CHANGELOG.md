@@ -15,8 +15,8 @@
 - `executionPolicy.headless` runs a session's Chromium windowless with a disposable profile.
 - `page_health` MCP tool, `pageHealth` command and `pageHealth` evidence on action results report console errors, uncaught exceptions and failed or 4xx/5xx requests; `executionPolicy.pageErrors` records console errors on Chromium.
 - `wait_for` takes an `all` condition that holds when every listed condition holds in the same poll.
-- `workflow_save` MCP tool writes a session's completed actions as a workflow file with role targets, a `baseUrl` input and secret fields as inputs.
-- `bobby workflow run` runs a workflow in a fresh session and exits non-zero on a failed step or page error.
+- `workflow_save` MCP tool writes a session's completed actions as a workflow file with role targets, a `baseUrl` input, and secret fields and URLs that carry a credential as inputs.
+- `bobby workflow run` runs a workflow in a fresh session and exits non-zero on a failed step, a page error or a gateway that takes longer than `--timeout` seconds to answer.
 - Workflow `$input` refs take a `suffix`.
 - `BOBBY_MCP_EVAL_FIXTURE=1` opens one retained workflow at MCP initialize so a read-only battery can call session and page reads against a live session.
 - `pressKey` command and `press_key` MCP tool press a named key or one character, with modifiers, and report the control that holds focus afterwards.
@@ -32,11 +32,15 @@
 - Chromium navigations to a page a service worker controls no longer stall before the page loads.
 - A refused `executionPolicy.headless` session tells the MCP agent why instead of returning a bare `invalidRequest`.
 - Page health leaves out failed requests for browser-extension resources, and Chromium request failures keep their URL.
-- Eval-fixture `tools/list` advertises the live session on `session_capabilities`, so a schema-built read-only call inspects that session.
+- Eval-fixture `tools/list` advertises the live session on `session_capabilities` and `page_list`, so a schema-built read-only call inspects that session.
 - `intent_fill` and `intent_complete_form` return a form snapshot failure instead of continuing with an unresolved control id.
 - The Python and Rust `workflow_run` helpers accept `runId` and `from` so a stopped file workflow can resume.
 - `job_submit.payload` and `extract_structured.schema` advertise `type: object`.
-- `runtime_info` describes the runtime state it returns. `session_capabilities` advertises `sessionId` as a UUID.
+- `runtime_info` describes the runtime state it returns. `session_capabilities` and `page_list` advertise `sessionId` as a UUID.
+- Advertised wait conditions require `kind`, and `wait_for` and `intent_wait_for_state` show an example condition.
+- `recovery_status` with no workflow or session reads the connection's one live workflow.
+- A Chromium click on a role or name target runs as a user action, so the popup or download it starts is not blocked.
+- A file fill through `intent_fill` or `control_action` returns upload evidence on Chromium and Firefox.
 - Event retention is shared fairly between principals: a full store drops the oldest event of the principal holding the most, and a reader gets `historyLost` only when its own events were dropped.
 - Firefox inspect reports visible-text truncation and lists filled non-secret fields.
 - Firefox supports full-page and clip screenshots and HttpOnly cookie writes and deletes.
