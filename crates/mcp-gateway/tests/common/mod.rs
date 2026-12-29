@@ -921,8 +921,22 @@ pub struct LiveJournal {
 }
 
 impl LiveJournal {
+    /// Command records. A rejected tool call adds none.
     pub async fn records(&self) -> Vec<JournalRecord> {
-        self.records.lock().await.clone()
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .filter(|record| record.tool_call.is_none())
+            .cloned()
+            .collect()
+    }
+
+    pub async fn tool_calls(&self) -> Vec<workflow_journal::ToolCall> {
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .filter_map(|record| record.tool_call.clone())
+            .collect()
     }
 }
 

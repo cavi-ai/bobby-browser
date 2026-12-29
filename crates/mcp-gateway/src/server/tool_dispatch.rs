@@ -23,6 +23,7 @@ impl Server {
         context: types::RequestContext,
         handle: Option<String>,
         defaulted_handle: Option<String>,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
     ) -> Value {
         let name = call.name.as_str();
         match crate::catalog::descriptor(name)
@@ -36,6 +37,7 @@ impl Server {
                     context,
                     handle.as_deref(),
                     defaulted_handle.as_deref(),
+                    probe,
                 )
                 .await
             }

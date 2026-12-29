@@ -185,6 +185,7 @@ impl Server {
         context: types::RequestContext,
         handle: Option<&str>,
         defaulted_handle: Option<&str>,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
     ) -> Value {
         match call.name.as_str() {
             "workflow_start" => {
@@ -198,6 +199,7 @@ impl Server {
                     context,
                     handle,
                     defaulted_handle,
+                    probe,
                 )
                 .await
             }
@@ -214,6 +216,7 @@ impl Server {
         context: types::RequestContext,
         handle: Option<&str>,
         defaulted_handle: Option<&str>,
+        probe: Option<&tool_call_journal::ToolCallProbe>,
     ) -> Value {
         let input: WorkflowObserveArgs = match bounded_parse(arguments) {
             Ok(input) => input,
@@ -257,6 +260,9 @@ impl Server {
                     Ok(answer) => answer,
                     Err(error) => return interface_error_response(id, error),
                 };
+                if let Some(probe) = probe {
+                    probe.memory_lookup(answer.is_some());
+                }
                 if let Some(answer) = answer {
                     let form_snapshot = if input.include_forms {
                         match self
@@ -584,6 +590,7 @@ impl Server {
             .call_tool(
                 json!("eval-fixture"),
                 json!({"name":"workflow_start","arguments":{}}),
+                None,
                 None,
             )
             .await;

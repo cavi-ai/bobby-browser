@@ -299,6 +299,7 @@ mod tests {
                     sequence: 0,
                     recorded_at: types::WireTimestamp::now(),
                     bobby_version: None,
+                    tool_call: None,
                     command_id: command.clone(),
                     phase: CommandPhase::Executing,
                     envelope: Some(CommandEnvelope {
@@ -351,6 +352,7 @@ mod tests {
                     sequence: 0,
                     recorded_at: types::WireTimestamp::now(),
                     bobby_version: None,
+                    tool_call: None,
                     command_id: command.clone(),
                     phase: CommandPhase::Completed,
                     envelope: None,

@@ -33,6 +33,7 @@ async-trait.workspace = true
 task-scheduler.workspace = true
 network-engine.workspace = true
 gateway-transport.workspace = true
+workflow-journal.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true
@@ -46,4 +47,3 @@ dom-engine.workspace = true
 session-manager.workspace = true
 test-site.workspace = true
 worker-pool.workspace = true
-workflow-journal.workspace = true

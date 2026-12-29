@@ -325,6 +325,20 @@ impl PageRuntime {
             .ok_or(RecoveryError::CommandOutcomeMissing(command_id))
     }
 
+    /// Journals a finished MCP tool call. It is a diagnostic record, so a failed
+    /// write is logged and the call's own result stands.
+    pub async fn record_tool_call(&self, call: workflow_journal::ToolCall) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        if let Err(error) = journal
+            .append(workflow_journal::JournalRecord::for_tool_call(call))
+            .await
+        {
+            tracing::warn!(%error, "tool call was not journaled");
+        }
+    }
+
     /// The session a command was submitted under, per the runtime's own journal.
     ///
     /// Every command's first journal record (`CommandPhase::Accepted`) stores its

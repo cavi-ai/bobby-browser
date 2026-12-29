@@ -14,6 +14,7 @@ fn typed_record(command_id: &CommandId, value: &str) -> JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
         bobby_version: None,
+        tool_call: None,
         command_id: command_id.clone(),
         phase: CommandPhase::Accepted,
         envelope: Some(CommandEnvelope {

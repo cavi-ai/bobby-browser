@@ -18,6 +18,7 @@ fn record(command_id: &CommandId, phase: CommandPhase) -> JournalRecord {
         sequence: 0,
         recorded_at: types::WireTimestamp::now(),
         bobby_version: None,
+        tool_call: None,
         command_id: command_id.clone(),
         phase,
         envelope: None,

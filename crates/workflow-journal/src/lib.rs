@@ -12,7 +12,9 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, Mutex};
 use tracing::warn;
-use types::{AttemptId, CommandEnvelope, CommandId, CommandOutcome, CommandPhase, Evidence};
+use types::{
+    AttemptId, CommandEnvelope, CommandId, CommandOutcome, CommandPhase, Evidence, SessionId,
+};
 
 /// Default physical JSONL record bound, including the trailing newline.
 pub const DEFAULT_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -97,6 +99,68 @@ pub struct JournalRecord {
     pub outcome: Option<CommandOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_result: Option<PreparedResult>,
+    /// An MCP tool call instead of a command. See [`JournalRecord::for_tool_call`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<ToolCall>,
+}
+
+impl JournalRecord {
+    /// A finished tool call under a command ID of its own, so no command's
+    /// history includes it.
+    pub fn for_tool_call(call: ToolCall) -> Self {
+        Self {
+            sequence: 0,
+            recorded_at: types::WireTimestamp::now(),
+            bobby_version: None,
+            command_id: CommandId::new(),
+            phase: CommandPhase::Completed,
+            envelope: None,
+            outcome: None,
+            prepared_result: None,
+            tool_call: Some(call),
+        }
+    }
+}
+
+/// One MCP tool call as the agent saw it, including a call refused before it
+/// ran. Names, codes, sizes and IDs only: never arguments, page content or
+/// typed values.
+///
+/// Words are strings, not enums. A build that cannot decode one record sets
+/// the whole journal aside, so a later build must be free to write a new word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    /// `None` when the client sent a name that is not shaped like a tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The MCP connection that made the call. Tells callers apart when a
+    /// refused call names no session.
+    pub connection_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// The command whose outcome the call returned, when it returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+    /// `rejected`, `cancelled`, or the status in the tool's result.
+    pub status: String,
+    /// The error code, or why the call was rejected or its lookup missed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where a schema violation is, with array positions as `*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+    /// The schema keyword that failed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
+    /// `hit` or `miss` for a call that asked site memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<String>,
+    pub duration_ms: u64,
+    /// Serialized bytes of the whole result or error.
+    pub result_bytes: u64,
+    /// Bytes of the result's text content.
+    pub text_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]

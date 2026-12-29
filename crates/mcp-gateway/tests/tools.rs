@@ -1263,6 +1263,7 @@ async fn checkpoint_save_resolves_javascript_and_actionable_accessibility_eviden
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
             bobby_version: None,
+            tool_call: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Accepted,
             envelope: Some(CommandEnvelope {
@@ -1287,6 +1288,7 @@ async fn checkpoint_save_resolves_javascript_and_actionable_accessibility_eviden
             sequence: 0,
             recorded_at: types::WireTimestamp::now(),
             bobby_version: None,
+            tool_call: None,
             command_id: command_id.clone(),
             phase: types::CommandPhase::Completed,
             envelope: None,
