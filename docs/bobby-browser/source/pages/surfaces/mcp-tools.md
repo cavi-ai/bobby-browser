@@ -13,13 +13,16 @@ A tool appears in `tools/list` only when the caller holds its capability. Argume
 A tool result's text is a lean copy of `structuredContent`. A completed result
 leaves out command ids, page generations, nulls, empty lists, default flags and
 target fingerprints; page and caller data such as `value`, `extracted` and
-`outputs` stays exact. In accessibility snapshots, a target that only repeats a
-node's role and accessible name is written as the node's `name` (target it with
-`{role, accessibleName}` or its `snapshotRef`), link URLs past 120 characters
-end in `…`, and unnamed wrappers and text that repeats a node's name are left
-out; `structuredContent` keeps every node whole. A result that did not complete
-keeps its whole JSON for repair. A tool that takes `evidenceDetail: "full"`
-returns the whole JSON in its text.
+`outputs` stays exact. A result that did not complete keeps its whole JSON for
+repair. A tool that takes `evidenceDetail: "full"` returns the whole JSON in its
+text.
+
+In accessibility snapshots, the text replaces a target that repeats the node's
+role and accessible name with `name`. Use `{role, accessibleName}` or
+`snapshotRef` to target it. The text omits repeated labels and flattens wrappers
+that carry no other information. In nested snapshots such as `postState`, link
+URLs longer than 120 characters end in `…`. Use `a11y_snapshot` or read
+`structuredContent` for the full URL.
 
 Clients that consume `structuredContent` can drop the text. Check
 `initialize.result.capabilities.experimental` for `cavi-ai.xyz/structuredOnly`,
