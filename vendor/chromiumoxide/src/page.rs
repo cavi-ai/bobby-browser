@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use futures::channel::mpsc::unbounded;
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::channel::oneshot::channel as oneshot_channel;
 use futures::{SinkExt, StreamExt, stream};
 
@@ -23,7 +23,7 @@ use chromiumoxide_cdp::cdp::js_protocol::runtime::{
     AddBindingParams, CallArgument, CallFunctionOnParams, EvaluateParams, ExecutionContextId,
     RemoteObjectType, ScriptId,
 };
-use chromiumoxide_cdp::cdp::{IntoEventKind, browser_protocol};
+use chromiumoxide_cdp::cdp::{Event, IntoEventKind, browser_protocol};
 use chromiumoxide_types::*;
 
 use crate::auth::Credentials;
@@ -328,6 +328,21 @@ impl Page {
             .await?;
 
         Ok(EventStream::new(rx))
+    }
+
+    /// Subscribe to built-in CDP events from this page in their arrival order
+    /// across all selected methods.
+    pub async fn ordered_event_listener(
+        &self,
+        methods: Vec<MethodId>,
+    ) -> Result<UnboundedReceiver<Arc<dyn Event>>> {
+        let (tx, rx) = unbounded();
+        self.inner
+            .sender()
+            .clone()
+            .send(TargetMessage::AddOrderedEventListener(methods, tx))
+            .await?;
+        Ok(rx)
     }
 
     pub async fn expose_function(
