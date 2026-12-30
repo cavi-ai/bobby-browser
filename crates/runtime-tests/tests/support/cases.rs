@@ -9034,7 +9034,10 @@ pub async fn form_widgets_keep_verified_values(rig: &Rig) {
     let date = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick date"},"action":{"kind":"selectOne","value":"2027-01-15"}})).await;
     assert_eq!(date["status"], "completed", "{date}");
     let appointment = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick appointment"},"action":{"kind":"selectOne","value":"2027-01-20"}})).await;
-    assert_eq!(appointment["status"], "completed", "{appointment}");
+    assert!(
+        appointment["status"] == "completed",
+        "selecting a date from the calendar mounted on open failed"
+    );
     let delay = live.call("wait_for", json!({"durationMs":35})).await;
     assert_eq!(delay["status"], "completed", "{delay}");
     assert!(
