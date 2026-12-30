@@ -260,23 +260,41 @@ impl crate::InputEngine for ChromiumWorker {
                 ));
             }
         }
-        let resolved = match self
+        let (resolved, alternate_role) = match self
             .resolve_target(page_id, &page, &command.selector, command.target.as_ref())
             .await
         {
             Err(error) if error.code == ErrorCode::TargetAmbiguous => {
                 match command.target.as_ref().and_then(crate::textbox_target) {
-                    Some(textbox) => self
-                        .resolve_target(page_id, &page, &command.selector, Some(&textbox))
-                        .await
-                        .map_err(|_| error)?,
+                    Some(textbox) => (
+                        self.resolve_target(page_id, &page, &command.selector, Some(&textbox))
+                            .await
+                            .map_err(|_| error)?,
+                        false,
+                    ),
                     None => return Err(error),
                 }
             }
-            resolved => resolved?,
+            Err(error) if error.code == ErrorCode::TargetNotFound => {
+                let Some(alternate) = command
+                    .target
+                    .as_ref()
+                    .and_then(crate::alternate_text_input_role)
+                else {
+                    return Err(error);
+                };
+                (
+                    self.resolve_target(page_id, &page, &command.selector, Some(&alternate))
+                        .await?,
+                    true,
+                )
+            }
+            resolved => (resolved?, false),
         };
         let target_kind = resolved.typing_target(&page).await?;
-        if matches!(target_kind, TypingTarget::Uneditable) {
+        if matches!(target_kind, TypingTarget::Uneditable)
+            || (alternate_role && !matches!(target_kind, TypingTarget::Text))
+        {
             return Err(driver_error(
                 ErrorCode::InvalidRequest,
                 crate::typed_focus::NOT_EDITABLE_MESSAGE,
@@ -373,6 +391,9 @@ impl crate::InputEngine for ChromiumWorker {
             },
             resolved.evidence,
         ];
+        if alternate_role {
+            evidence.push(crate::typed_focus::alternate_role_evidence());
+        }
         if replaced {
             evidence.push(Evidence::Configuration {
                 name: "typedControlReplaced".into(),

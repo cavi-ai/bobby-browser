@@ -111,7 +111,13 @@ impl IntentBrowser for FakeBrowser {
             if let WaitCondition::Element { state, .. } = command.condition {
                 return match (clicked, state) {
                     (false, types::ElementState::Attached)
-                    | (true, types::ElementState::Detached) => Ok(Vec::new()),
+                    | (true, types::ElementState::Detached) => Ok(vec![Evidence::Wait {
+                        condition: command.condition.clone(),
+                        elapsed_ms: 0,
+                        observations: 1,
+                        excluded_classes: Vec::new(),
+                        observed: None,
+                    }]),
                     _ => {
                         tokio::time::sleep(std::time::Duration::from_millis(command.timeout_ms))
                             .await;

@@ -325,7 +325,8 @@ pub(crate) fn intent_complete_form_schema() -> (Value, Vec<&'static str>) {
         intent_properties(json!({
             "fields":nonempty_array(field, MAX_COLLECTION_ITEMS),
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
-            "screenshot":{"type":"boolean"}
+            "screenshot":{"type":"boolean"},
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         })),
         intent_required(&["purpose", "fields"]),
     )
@@ -404,7 +405,8 @@ pub(crate) fn intent_submit_and_verify_schema() -> (Value, Vec<&'static str>) {
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
             "autoCheckpoint":{"type":"boolean"},
             "reSubmit":{"type":"boolean","description":"Submit again despite boundaryAlreadyExecuted."},
-            "screenshot":{"type":"boolean"}
+            "screenshot":{"type":"boolean"},
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         })),
         intent_required(&["purpose"]),
     )
@@ -567,7 +569,8 @@ pub(crate) fn recovery_status_schema() -> (Value, Vec<&'static str>) {
         json!({
             "workflowId":id(),
             "sessionId":id(),
-            "limit":{"type":"integer","minimum":1,"maximum":MAX_RECOVERABLE_WORKFLOWS}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_RECOVERABLE_WORKFLOWS},
+            "summary":{"type":"boolean","description":"Checkpoint and receipt status only."}
         }),
         vec![],
     )
@@ -591,8 +594,9 @@ pub(crate) fn screenshot_schema() -> (Value, Vec<&'static str>) {
             "sessionId": id(),
             "pageId": id(),
             "mode": {"$ref":"#/$defs/ScreenshotMode"},
-            "maxEdge": {"type":"integer","minimum":1,"description":"Shrink the stored image so its longest side is at most this many pixels."},
-            "saveAs": string(1, 4096)
+            "maxEdge": {"type":"integer","minimum":1,"description":"Maximum long edge in pixels."},
+            "saveAs": string(1, 4096),
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         }),
         vec!["sessionId", "pageId"],
     )
@@ -702,9 +706,10 @@ pub(crate) fn wait_for_schema() -> (Value, Vec<&'static str>) {
             "sessionId": id(),
             "pageId": id(),
             "condition": {"$ref":"#/$defs/WaitCondition"},
-            "timeoutMs": timeout_ms()
+            "timeoutMs": timeout_ms(),
+            "durationMs": {"type":"integer","minimum":1,"maximum":crate::server::MAX_MCP_WAIT_MS,"description":"Fixed delay in milliseconds. Omit condition and timeoutMs."}
         }),
-        vec!["sessionId", "pageId", "condition", "timeoutMs"],
+        vec!["sessionId", "pageId"],
     )
 }
 
@@ -741,7 +746,7 @@ pub(crate) fn workflow_recover_schema() -> (Value, Vec<&'static str>) {
 pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
-            "profile": {"type":"string","minLength":1,"maxLength":128,"default":"default"},
+            "profile": string(1, 128),
             "includePostState":{"type":"boolean","description":"Include page state"},
             "proxy": nullable(string(0, 2048)),
             "executionPolicy": object(
@@ -762,7 +767,7 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
             "url": string(1, MAX_URL_BYTES),
             "callerKey": string(1, 128)
         }),
-        vec![],
+        vec!["profile"],
     )
 }
 
@@ -925,7 +930,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("download_url", "maxBytes") => "Largest download accepted, in bytes.",
         ("download_url", "saveAs") => "Absolute path to save the file to.",
         ("screenshot", "saveAs") => "Same rules as download_url saveAs.",
-        ("workflow_start", "profile") => "Browser profile; defaults to default.",
+        ("workflow_start", "profile") => "Browser profile name.",
         ("workflow_start", "callerKey") => "Job key echoed in evidenceKey.",
         ("download_url", "expectedContentType") => "Content type the response must have.",
         ("intent_complete_form", "fields") => "Fields to fill in order. Field purpose defaults to name.",
@@ -1431,7 +1436,10 @@ fn tool_argument_example(name: &str) -> Option<Value> {
             "sessionId": session,
             "url": "https://example.test/"
         }),
-        "workflow_start" => json!({}),
+        "workflow_start" => json!({"profile":"default"}),
+        "wait_for" => {
+            json!({"workflowHandle":"wf_0123456789abcdef0123456789abcdef","durationMs":100})
+        }
         "workflow_observe" => json!({
             "workflowHandle":"wf_0123456789abcdef0123456789abcdef"
         }),
@@ -2663,6 +2671,11 @@ fn evidence_variants() -> Vec<Value> {
             &["outcome"],
         ),
         tagged_fields(
+            "networkActivity",
+            json!({"requests":array(object(json!({"method":string(1,128),"url":string(1,MAX_URL_BYTES),"status":{"type":"integer","minimum":0,"maximum":65535},"pending":{"type":"boolean"}}), &["method", "pending"]),16),"pageDerived":{"const":true}}),
+            &["requests"],
+        ),
+        tagged_fields(
             "element",
             json!({"selector":string(0,MAX_STRING_BYTES),"text":nullable(string(0,MAX_STRING_BYTES))}),
             &["selector", "text"],
@@ -3868,6 +3881,24 @@ mod tests {
     }
 
     #[test]
+    fn delays_are_standalone_waits_and_cannot_verify_code_entry() {
+        let scope = json!({
+            "sessionId":"10000000-0000-4000-8000-000000000001",
+            "pageId":"10000000-0000-4000-8000-000000000002",
+            "workflowId":"10000000-0000-4000-8000-000000000003"
+        });
+        let mut wait = scope.clone();
+        wait["durationMs"] = json!(10);
+        validate_tool_arguments("wait_for", &wait).unwrap();
+
+        let mut verification = scope;
+        verification["code"] = json!("123456");
+        verification["expectedState"] =
+            json!({"condition":{"kind":"delay","durationMs":10},"timeoutMs":10});
+        assert!(validate_tool_arguments("intent_enter_code", &verification).is_err());
+    }
+
+    #[test]
     fn wait_enum_repair_exposes_allowed_values_without_the_supplied_value() {
         let root = json!({"$defs":definitions()});
         for ready in [json!(true), json!("private-invalid-value")] {
@@ -4270,7 +4301,10 @@ mod tests {
     #[test]
     fn workflow_contract_schemas_bound_inputs_and_define_object_outputs() {
         let start = tool_schema("workflow_start");
-        assert_eq!(start["required"], json!([]));
+        assert_eq!(start["required"], json!(["profile"]));
+        assert_eq!(start["properties"]["profile"]["maxLength"], 128);
+        assert!(!accepts(&start, &json!({})));
+        assert!(accepts(&start, &json!({"profile":"default"})));
         assert_eq!(start["properties"]["url"]["maxLength"], MAX_URL_BYTES);
 
         let observe = tool_schema("workflow_observe");
@@ -4414,22 +4448,25 @@ mod tests {
     #[test]
     fn workflow_scope_branches_declare_business_properties_once_at_the_parent() {
         // Relation checks must leave the complete object visible to clients.
-        for (name, business_property) in [
-            ("navigate", "url"),
-            ("intent_fill", "value"),
-            ("wait_for", "condition"),
+        for (name, business_property, required) in [
+            ("navigate", "url", true),
+            ("intent_fill", "value", true),
+            ("wait_for", "condition", false),
+            ("wait_for", "durationMs", false),
+            ("wait_for", "timeoutMs", false),
         ] {
             let schema = advertised_tool_schema(name);
             assert!(
                 schema["properties"][business_property].is_object(),
                 "{name} declares {business_property} at the parent"
             );
-            assert!(
+            assert_eq!(
                 schema["required"]
                     .as_array()
                     .expect("required array")
                     .contains(&json!(business_property)),
-                "{name} keeps {business_property} required at the parent"
+                required,
+                "{name} has the expected parent requirement for {business_property}"
             );
             assert!(
                 schema["dependentSchemas"]["workflowHandle"]["properties"]
@@ -4438,6 +4475,19 @@ mod tests {
                 "{name} branch restates {business_property}, duplicating the parent schema"
             );
         }
+        let wait = advertised_tool_schema("wait_for");
+        assert!(accepts(
+            &wait,
+            &json!({
+                "workflowHandle":"wf_0123456789abcdef0123456789abcdef",
+                "condition":{"kind":"document","ready":"interactive"},
+                "timeoutMs":1000
+            }),
+        ));
+        assert!(accepts(
+            &wait,
+            &json!({"workflowHandle":"wf_0123456789abcdef0123456789abcdef","durationMs":10}),
+        ));
     }
 
     #[test]

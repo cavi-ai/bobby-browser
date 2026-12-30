@@ -15,6 +15,14 @@ impl CommandVerifier for Text {
         let typed_on = context.typed_on;
         match command {
             PrimitiveCommand::TypeText(command) => {
+                let resolved_command = evidence.iter().any(|item| matches!(item,
+                    Evidence::Configuration {name, value} if name == worker_pool::typed_focus::TYPED_WITH_ALTERNATE_ROLE && value == "true"
+                )).then(|| {
+                    let mut resolved = command.clone();
+                    resolved.target = command.target.as_ref().and_then(worker_pool::alternate_text_input_role);
+                    resolved
+                });
+                let command = resolved_command.as_ref().unwrap_or(command);
                 let observed = evidence.iter().find_map(|item| match item {
                     Evidence::Element { text, .. } => text.as_deref(),
                     _ => None,

@@ -8803,6 +8803,359 @@ pub async fn element_screenshots_show_the_element(rig: &Rig) {
     live.close().await;
 }
 
+pub async fn iframe_screenshots_are_clipped_and_can_be_file_only(rig: &Rig) {
+    let inner = page(
+        "Frame",
+        r#"<form id="entry" style="margin:45px 35px;background:#d00000;width:180px;height:100px">Application</form>
+        <div id="oversized" style="margin-left:35px;background:#d00000;width:180px;height:500px"></div>"#,
+    );
+    let other = FixtureSite::spawn(vec![("/frame", Route::Html(inner.clone()))]).await;
+    let other_url = other.url("/frame").replace("127.0.0.1", "localhost");
+    let frame = |src: &str| {
+        page(
+            "Outer",
+            &format!(
+                r#"<iframe title="Form" src="{src}" style="margin:50px 120px;width:360px;height:240px;border:12px solid blue"></iframe>"#
+            ),
+        )
+    };
+    let site = FixtureSite::spawn(vec![
+        ("/", Route::Html(frame("/frame"))),
+        ("/other", Route::Html(frame(&other_url))),
+        ("/frame", Route::Html(inner)),
+    ])
+    .await;
+    for path in ["/", "/other"] {
+        let live = Live::open(rig, &site.url(path)).await;
+        let response = rig
+        .request(
+            "tools/call",
+            json!({"name":"screenshot","arguments":{
+                "sessionId": live.session_id, "pageId":live.page_id, "fileOnly":true,
+                "mode":{"kind":"element","target":{"css":"#entry","framePath":[{"css":"iframe"}]}}
+            }}),
+        )
+        .await;
+        let result = &response["result"];
+        assert_eq!(
+            result["structuredContent"]["status"], "completed",
+            "{response}"
+        );
+        let content = result["content"].as_array().expect("screenshot content");
+        assert!(
+            content.iter().any(|item| item["type"] == "resource_link"),
+            "{response}"
+        );
+        assert!(
+            content.iter().all(|item| item["type"] != "image"),
+            "{response}"
+        );
+        let (shot, png) = screenshot_png(rig, &live, &result["structuredContent"]);
+        assert!(shows_red(&png), "{shot}");
+        let aspect = shot["width"].as_f64().unwrap() / shot["height"].as_f64().unwrap();
+        assert!((aspect - 1.8).abs() < 0.05, "{shot}");
+        let clipped = live.call("screenshot", json!({
+            "mode":{"kind":"element","target":{"css":"#oversized","framePath":[{"css":"iframe"}]}}
+        })).await;
+        assert_eq!(clipped["status"], "completed", "{clipped}");
+        let (shot, png) = screenshot_png(rig, &live, &clipped);
+        let aspect = shot["width"].as_f64().unwrap() / shot["height"].as_f64().unwrap();
+        assert!(aspect >= 0.74 && shows_red(&png), "{shot}");
+        live.close().await;
+    }
+}
+
+pub async fn submit_verifies_static_text_and_reports_unsettled_requests(rig: &Rig) {
+    let banner = r#"<form id="entry"><button>Submit</button></form><script>
+        entry.addEventListener('submit', event => {
+            event.preventDefault();
+            entry.outerHTML = '<div role="status"><span>Your form was successfully submitted</span></div>';
+        });</script>"#;
+    let spinner = r#"<form id="entry"><button>Submit</button></form><iframe id="child" srcdoc="Requests"></iframe><script>
+        entry.addEventListener('submit', async event => {
+            event.preventDefault();
+            entry.querySelector('button').disabled = true;
+            child.contentWindow.fetch('/pending?from=child');
+            await fetch('/submit', {method:'POST'});
+            await fetch('/pending');
+        });</script>"#;
+    let site = FixtureSite::spawn(vec![
+        (
+            "/banner",
+            Route::Html(page(
+                "Submit",
+                &format!("{banner}{}", "<p>Supporting information</p>".repeat(80)),
+            )),
+        ),
+        ("/spinner", Route::Html(page("Submit", spinner))),
+        (
+            "/pending",
+            Route::Delayed {
+                delay: std::time::Duration::from_secs(8),
+                content_type: "text/plain",
+                body: "received".into(),
+            },
+        ),
+    ])
+    .await;
+    let submit = |timeout_ms| {
+        json!({"purpose":"submit the form", "hints":{"role":"button","accessibleName":"Submit"},
+            "expectedState":{"condition":{"kind":"text","target":{"role":"StaticText"},"matcher":{"kind":"contains","value":"successfully submitted"}},"timeoutMs":timeout_ms}
+        })
+    };
+    let live = Live::open(rig, &site.url("/banner")).await;
+    let confirmed = live.call("intent_submit_and_verify", submit(30_000)).await;
+    assert_eq!(confirmed["status"], "completed", "{confirmed}");
+    assert_eq!(
+        confirmed["verificationStatus"], "conditionObserved",
+        "{confirmed}"
+    );
+    let post_state = live.post_state(&confirmed);
+    let tree = post_state["observationOutcome"]["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "accessibilitySnapshot")
+        .unwrap();
+    assert_eq!(tree["truncated"], true, "{tree}");
+    live.close().await;
+    let live = Live::open(rig, &site.url("/spinner")).await;
+    let failed = live.call("intent_submit_and_verify", submit(2_500)).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let activity = failed["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "networkActivity")
+        .unwrap();
+    let requests = activity["requests"].as_array().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["method"] == "POST" && request["status"] == 404),
+        "{activity}"
+    );
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request["pending"] == true
+                && request["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/pending")))
+            .count()
+            == 2,
+        "{activity}"
+    );
+    let summary = rig
+        .tool(
+            "recovery_status",
+            json!({"workflowId":failed["workflowId"],"summary":true}),
+        )
+        .await;
+    assert_eq!(
+        summary["summary"]["checkpointId"], failed["checkpointId"],
+        "{summary}"
+    );
+    assert!(
+        summary.get("checkpoint").is_none() && summary.get("receipts").is_none(),
+        "{summary}"
+    );
+    live.close().await;
+}
+
+pub async fn form_widgets_keep_verified_values(rig: &Rig) {
+    let body = r#"<form id="entry">
+      <input aria-label="Name" value="Previous">
+      <input role="combobox" aria-label="Location" aria-controls="cities" aria-expanded="true">
+      <ul role="listbox" id="cities"><li role="option">Cambridge</li></ul>
+      <input id="lookup" role="combobox" aria-label="Office" aria-controls="offices" aria-expanded="true">
+      <ul role="listbox" id="offices"><li role="status">Loading…</li></ul>
+      <select aria-label="Identity"><option value="decline">Decline To Self Identify</option><option value="other">Another answer</option></select>
+      <button type="button" id="date" aria-haspopup="grid" aria-controls="calendar">Pick date</button>
+      <div id="calendar" role="grid" hidden><button type="button" data-date="2027-01-15">15</button></div>
+      <button type="button" id="appointment" aria-haspopup="dialog" aria-controls="appointment-days">Pick appointment</button>
+      <button>Submit</button>
+    </form><script>
+      lookup.addEventListener('input', event => { if(event.target.value === 'Oxford') fetch('/lookup'); });
+      const identity = entry.querySelector('select');
+      for (let index = 0; index < 30; index++) identity.add(new Option('Choice number ' + index, 'choice-' + index));
+      document.getElementById('date').addEventListener('click', () => calendar.hidden = false);
+      calendar.querySelector('button').addEventListener('click', event => {
+        document.getElementById('date').dataset.date = event.target.dataset.date;
+        calendar.hidden = true;
+      });
+      document.getElementById('appointment').addEventListener('click', event => {
+        const trigger = event.currentTarget;
+        trigger.insertAdjacentHTML('afterend', '<div id="appointment-days" role="dialog"><div role="grid"><button type="button" data-date="2027-01-20">20</button></div></div>');
+        const dialog = document.getElementById('appointment-days');
+        dialog.querySelector('button').addEventListener('click', day => {
+          trigger.dataset.date = day.target.dataset.date;
+          dialog.remove();
+        });
+      });
+      entry.addEventListener('submit', event => {event.preventDefault();entry.replaceWith('Submitted');});
+    </script>"#;
+    let site = FixtureSite::spawn(vec![
+        ("/", Route::Html(page("Widgets", body))),
+        (
+            "/lookup",
+            Route::Delayed {
+                delay: std::time::Duration::from_secs(22),
+                content_type: "text/plain",
+                body: "Oxford".into(),
+            },
+        ),
+    ])
+    .await;
+    let live = Live::open(rig, &site.url("/")).await;
+    let invalid = live.call("control_action", json!({"target":{"role":"textbox","accessibleName":"Name"},"action":{"kind":"setText","value":"One\nTwo"}})).await;
+    assert_eq!(invalid["error"]["code"], "invalidRequest", "{invalid}");
+    let retained = live.call("wait_for", json!({"condition":{"kind":"value","target":{"role":"textbox","accessibleName":"Name"},"matcher":{"kind":"exact","value":"Previous"}},"timeoutMs":500})).await;
+    assert_eq!(retained["status"], "completed", "{retained}");
+    let typed = live
+        .call(
+            "type_text",
+            json!({"target":{"role":"textbox","accessibleName":"Location"},"value":"Cambridge"}),
+        )
+        .await;
+    assert_eq!(typed["status"], "completed", "{typed}");
+    let selected = live.call("control_action", json!({"target":{"role":"combobox","accessibleName":"Identity"},"action":{"kind":"selectOne","value":"Decline to self-identify"}})).await;
+    assert_eq!(selected["status"], "completed", "{selected}");
+    assert!(
+        selected.to_string().contains("selectOneMatchConfidence"),
+        "{selected}"
+    );
+    let missing = live.call("control_action", json!({"target":{"role":"combobox","accessibleName":"Identity"},"action":{"kind":"selectOne","value":"Missing option"}})).await;
+    let message = missing["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Decline To Self Identify") && message.contains("Choice number 29"),
+        "{missing}"
+    );
+    let date = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick date"},"action":{"kind":"selectOne","value":"2027-01-15"}})).await;
+    assert_eq!(date["status"], "completed", "{date}");
+    let appointment = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick appointment"},"action":{"kind":"selectOne","value":"2027-01-20"}})).await;
+    assert!(
+        appointment["status"] == "completed",
+        "selecting a date from the calendar mounted on open failed"
+    );
+    let delay = live.call("wait_for", json!({"durationMs":35})).await;
+    assert_eq!(delay["status"], "completed", "{delay}");
+    assert!(
+        delay["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "wait"
+                && item["elapsedMs"].as_u64().is_some_and(|ms| ms >= 35)),
+        "{delay}"
+    );
+    let lookup = live.call("control_action", json!({"target":{"role":"combobox","accessibleName":"Office"},"action":{"kind":"selectOne","value":"Oxford"}})).await;
+    let message = lookup["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("/lookup") && message.contains("\"pending\":true"),
+        "{lookup}"
+    );
+    live.close().await;
+}
+
+pub async fn long_intent_wait_returns_a_typed_timeout(rig: &Rig) {
+    let site = FixtureSite::spawn(vec![(
+        "/",
+        Route::Html(page("Wait", "<main>Waiting</main>")),
+    )])
+    .await;
+    let live = Live::open(rig, &site.url("/")).await;
+    let started = std::time::Instant::now();
+    let outcome = live.call("intent_wait_for_state", json!({
+        "condition":{"kind":"text","target":{"role":"StaticText"},"matcher":{"kind":"exact","value":"Complete"}},"timeoutMs":60_000
+    })).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(
+        outcome["error"]["code"], "waitConditionTimedOut",
+        "{outcome}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "{outcome}"
+    );
+    live.close().await;
+}
+
+pub async fn enter_code_requires_the_requested_state_after_http_428(rig: &Rig) {
+    use axum::{http::StatusCode, response::Html, routing::get, Router};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let challenge = format!(
+        r#"<form id="digits"><h1>Enter the code we sent by email</h1>{}</form>"#,
+        (1..=8)
+            .map(|digit| {
+                let label = if digit == 1 {
+                    r#" aria-label="Security code" autocomplete="one-time-code""#
+                } else {
+                    ""
+                };
+                format!(r#"<input maxlength="1" inputmode="numeric"{label}>"#)
+            })
+            .collect::<String>()
+    );
+    let page = page(
+        "Sign in",
+        r#"<main id="panel"><form id="login"><button>Sign in</button></form></main>
+        <script>
+          login.addEventListener('submit', async event => {
+            event.preventDefault();
+            const response=await fetch('/signin',{method:'POST'});
+            if(response.status===428) panel.innerHTML=await response.text();
+          });
+          panel.addEventListener('input', event => {
+            const boxes=[...document.querySelectorAll('#digits input')];
+            const index=boxes.indexOf(event.target);
+            if(index<0 || !event.target.value) return;
+            if(boxes[index+1]) boxes[index+1].focus();
+            else if(boxes.map(box=>box.value).join('')==='48291337') location.assign('/confirmation');
+          });
+        </script>"#,
+    );
+    let app = Router::new()
+        .route(
+            "/signin",
+            get(move || async move { Html(page) })
+                .post(move || async move { (StatusCode::PRECONDITION_REQUIRED, Html(challenge)) }),
+        )
+        .route(
+            "/confirmation",
+            get(|| async { Html("<main><h1>Welcome back</h1></main>") }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let live = Live::open(rig, &format!("{url}/signin")).await;
+    let signed = live.call("intent_submit_and_verify", json!({"purpose":"sign in","hints":{"role":"button","accessibleName":"Sign in"},
+        "expectedState":{"condition":{"kind":"url","matcher":{"kind":"contains","value":"/confirmation"}},"timeoutMs":750}
+    })).await;
+    assert_code_required(&signed);
+    assert_eq!(code_entry(&signed)["codeLength"], 8, "{signed}");
+    let outcome = live.call("intent_enter_code", json!({"code":"48291337","expectedState":{
+        "condition":{"kind":"text","target":{"role":"StaticText"},"matcher":{"kind":"contains","value":"You are signed in"}},"timeoutMs":1000
+    }})).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["error"]["code"], "verificationFailed", "{outcome}");
+    assert!(
+        outcome["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "configuration"
+                && item["name"] == "codeEntryDestination"
+                && item["value"]
+                    .as_str()
+                    .is_some_and(|value| value.ends_with("/confirmation"))),
+        "{outcome}"
+    );
+    assert!(!outcome.to_string().contains("48291337"), "{outcome}");
+    live.close().await;
+    server.abort();
+}
+
 /// A screenshot names the session, workflow, page and address it shows and
 /// when it was taken.
 pub async fn screenshots_name_their_session_and_page(rig: &Rig) {

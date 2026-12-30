@@ -327,6 +327,25 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "networkActivity"
+            },
+            "requests": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NetworkRequestSummary"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "requests"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "element"
             },
             "selector": {
@@ -1273,6 +1292,36 @@
         "validationRejected"
       ]
     },
+    "NetworkRequestSummary": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "pending": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "method",
+        "pending"
+      ]
+    },
     "PageEvidence": {
       "type": "object",
       "properties": {
@@ -1509,6 +1558,24 @@
     },
     "WaitCondition": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "delay"
+            },
+            "durationMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "durationMs"
+          ]
+        },
         {
           "type": "object",
           "properties": {

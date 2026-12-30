@@ -230,8 +230,8 @@ enum CliCommand {
         #[arg(long, conflicts_with = "collect_training_data")]
         no_collect_training_data: bool,
         /// Training-data output directory
-        #[arg(long, default_value = "data/vision")]
-        training_data_dir: PathBuf,
+        #[arg(long)]
+        training_data_dir: Option<PathBuf>,
         /// Attach a compact screenshot to completed form and submit intents by default
         #[arg(long, conflicts_with = "no_success_screenshots")]
         success_screenshots: bool,
@@ -4738,7 +4738,7 @@ scheduler_journal_path = "{0}/storage/scheduler-jobs.jsonl"
                     );
                     assert!(download_vision_model);
                     assert!(collect_training_data);
-                    assert_eq!(training_data_dir, PathBuf::from("training"));
+                    assert_eq!(training_data_dir, Some(PathBuf::from("training")));
                 }
                 _ => panic!("unexpected install/setup parse"),
             }

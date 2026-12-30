@@ -125,6 +125,8 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
         "recovery_status" => object(
             json!({
                 "workflowId":id(),
+                "sessionId":id(),
+                "summary":{"type":"object"},
                 "checkpoint":{"$ref":"#/$defs/CheckpointRecord"},
                 // `RecoveryReceipt` also carries a `CommandOutcome`, a
                 // `SkillOutcome`, and a `SkillDecision`; kept generic here
@@ -298,6 +300,7 @@ fn advertised_output_shape(name: &str) -> Value {
                 json!({
                     "workflowId":id(),
                     "sessionId":id(),
+                    "summary":{"type":"object"},
                     "checkpoint":json!({"type":"object"}),
                     "receipts":array(json!({"type":"object"}), MAX_RECOVERY_RECEIPTS),
                     "workflows":array(id(), MAX_RECOVERABLE_WORKFLOWS)

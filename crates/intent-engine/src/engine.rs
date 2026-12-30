@@ -199,6 +199,12 @@ pub trait IntentBrowser: Send + Sync {
         command: &WaitForCommand,
     ) -> Result<Vec<Evidence>, CommandError>;
 
+    async fn watch_network_activity(&self, _page_id: &PageId) {}
+
+    async fn network_activity(&self, _page_id: &PageId, _since_unix_ms: f64) -> Option<Evidence> {
+        None
+    }
+
     /// Inspect the page after a soft submit postcondition settles. The full
     /// runtime implements this with its bounded page inspection; fakes and
     /// alternate runtimes may omit it without changing older intent behavior.
@@ -3624,6 +3630,7 @@ fn expected_url_from_wait(wait: &WaitForCommand) -> Option<String> {
 
 fn wait_condition_kind(condition: &types::WaitCondition) -> &'static str {
     match condition {
+        types::WaitCondition::Delay { .. } => "delay",
         types::WaitCondition::Element { .. } => "element",
         types::WaitCondition::Text { .. } => "text",
         types::WaitCondition::Value { .. } => "value",

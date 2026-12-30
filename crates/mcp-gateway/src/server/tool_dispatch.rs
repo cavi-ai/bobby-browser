@@ -100,6 +100,18 @@ impl Server {
         defaulted_handle: Option<&str>,
         name: &str,
     ) -> Value {
+        self.finish_tool_with_images(id, result, defaulted_handle, name, true)
+            .await
+    }
+
+    pub(super) async fn finish_tool_with_images(
+        &self,
+        id: Value,
+        result: interface_core::InterfaceResult<Value>,
+        defaulted_handle: Option<&str>,
+        name: &str,
+        inline_images: bool,
+    ) -> Value {
         match result {
             Ok(mut value) => {
                 // A code step's destination hint is page text, whatever tool
@@ -113,7 +125,8 @@ impl Server {
                 if let Some(handle) = defaulted_handle {
                     push_evidence(&mut value, workflow_handle_defaulted_evidence(handle));
                 }
-                self.tool_success(id, value).await
+                self.tool_success_with_images(id, value, inline_images)
+                    .await
             }
             Err(interface_error) => interface_error_response(id, interface_error),
         }

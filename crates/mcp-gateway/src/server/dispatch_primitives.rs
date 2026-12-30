@@ -16,6 +16,7 @@ impl Server {
         handle: Option<&str>,
         defaulted_handle: Option<&str>,
     ) -> Value {
+        let mut inline_images = true;
         let result = match call.name.as_str() {
             "command_execute" => {
                 let input: CommandExecuteArgs = match bounded_parse(call.arguments) {
@@ -266,6 +267,7 @@ impl Server {
                     Err(()) => return invalid_params_reason(id, "malformedArguments"),
                 };
                 let export_requested = input.save_as.is_some();
+                inline_images = !input.file_only.unwrap_or(false);
                 if export_requested {
                     if let Err(error) = self
                         .authorization
@@ -299,14 +301,31 @@ impl Server {
                     Ok(input) => input,
                     Err(()) => return invalid_params_reason(id, "malformedArguments"),
                 };
+                let (condition, timeout_ms) =
+                    match (input.condition, input.timeout_ms, input.duration_ms) {
+                        (Some(condition), Some(timeout_ms), None) => {
+                            (condition, timeout_ms.min(MAX_MCP_WAIT_MS))
+                        }
+                        (None, None, Some(duration_ms))
+                            if (1..=MAX_MCP_WAIT_MS).contains(&duration_ms) =>
+                        {
+                            (types::WaitCondition::Delay { duration_ms }, duration_ms)
+                        }
+                        _ => {
+                            return invalid_params_reason(
+                                id,
+                                "expectedDurationOrConditionWithTimeout",
+                            )
+                        }
+                    };
                 let (context, envelope) = primitive_envelope(
                     context,
                     input.session_id,
                     Some(input.page_id),
                     input.workflow_id,
                     types::PrimitiveCommand::WaitFor(types::WaitForCommand {
-                        condition: input.condition,
-                        timeout_ms: input.timeout_ms,
+                        condition,
+                        timeout_ms,
                     }),
                 );
                 self.submit_envelope(context, envelope, handle, call.name.as_str())
@@ -314,8 +333,14 @@ impl Server {
             }
             _ => unreachable!("dispatch_primitives received a tool it does not own"),
         };
-        self.finish_tool(id, result, defaulted_handle, call.name.as_str())
-            .await
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
     }
 }
 

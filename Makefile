@@ -1,14 +1,14 @@
 SHELL := /bin/bash
 REPO_ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 SERVICE := $(REPO_ROOT)scripts/dev/service.sh
-# `make install RESTART=1` also stops the running runtime owner after installing.
+# RESTART=1 also stops the running runtime owner after installing.
 INSTALL_RESTART := $(if $(filter 1,$(RESTART)),--restart-runtime$(if $(filter 1,$(DISCONNECT_AGENTS)), --disconnect-agents))
 RESTART_FLAGS := $(if $(filter 1,$(FORCE)),--force)$(if $(filter 1,$(DISCONNECT_AGENTS)), --disconnect-agents)
 
 .DEFAULT_GOAL := help
 
 .PHONY: help \
-	build install firefox cli \
+	build install upgrade setup firefox cli \
 	firefox-start firefox-stop \
 	restart start stop reload verify status \
 	fmt lint test test-browsers-setup test-browsers test-browsers-chromium test-browsers-firefox \
@@ -20,8 +20,9 @@ help:
 	@echo
 	@echo "Setup"
 	@echo "  build      release-build bobby (./target/release/bobby)"
-	@echo "  install    build, then update PATH binaries, companion, host config, credential"
-	@echo "             (checklist with a terminal, unattended without; RESTART=1 stops the running runtime)"
+	@echo "  install    build and install the CLI and gateways, preserving settings"
+	@echo "  upgrade    refresh the installed binaries (RESTART=1 stops the running runtime)"
+	@echo "  setup      first-time onboarding for the agent host and Firefox companion"
 	@echo "  firefox    build + install Firefox companion only"
 	@echo "  cli        build + install bobby (+ mcp-gateway) onto PATH"
 	@echo
@@ -65,9 +66,9 @@ help:
 	@echo "  Set BOBBY_BROWSER_TOKEN to include the MCP handshake in reload/verify."
 	@echo "  Non-interactive full setup:"
 	@echo "    ./target/release/bobby install --host claude --skill --cli --yes"
-	@echo "  Update an existing install: make install   (RESTART=1 stops the running runtime owner)"
+	@echo "  Update an existing install: make upgrade   (RESTART=1 stops the running runtime owner)"
 	@echo "  Companion only:  make firefox && make firefox-start  # then Pair"
-	@echo "  CLI on PATH:     make cli"
+	@echo "  CLI on PATH:     make install"
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -76,14 +77,14 @@ help:
 build:
 	cargo build --release --manifest-path $(REPO_ROOT)Cargo.toml -p bobby-browser
 
-# Build bobby + the gateways, the Firefox companion, then run `bobby install`:
+# Explicit onboarding builds bobby + the gateways and the Firefox companion:
 # PATH binaries (bobby, mcp-gateway, acp-gateway), companion, host config,
 # credential. With a terminal on stdin and stdout it runs the checklist; without
 # one it runs `bobby install --yes` (the same defaults, unattended). A running
 # runtime owner keeps serving its old build: `bobby install` prints its pid when
 # the installed bobby changed; RESTART=1 stops it so the next agent connection
 # starts the new build (attached agents disconnect).
-install:
+setup:
 	cargo build --release --manifest-path $(REPO_ROOT)Cargo.toml -p bobby-browser -p mcp-gateway -p acp-gateway
 	pnpm --filter @cavi-ai/bobby-firefox-companion build
 	if [ -t 0 ] && [ -t 1 ]; then \
@@ -99,10 +100,12 @@ firefox:
 	pnpm --filter @cavi-ai/bobby-firefox-companion build
 	$(REPO_ROOT)target/release/bobby install --companion
 
-# Install bobby and both gateways onto PATH (~/.cargo/bin when present, else ~/.local/bin).
+# Install or upgrade the binaries on PATH through the same CLI operation.
+install upgrade: cli
+
 cli:
 	cargo build --release --manifest-path $(REPO_ROOT)Cargo.toml -p bobby-browser -p mcp-gateway -p acp-gateway
-	$(REPO_ROOT)target/release/bobby install --cli
+	$(REPO_ROOT)target/release/bobby install --cli $(INSTALL_RESTART)
 
 # Restart the shared runtime owner with the `bobby` on PATH (the installed
 # build), so a new install or changed configuration takes effect. Attached

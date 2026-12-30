@@ -219,6 +219,7 @@ impl Run<'_> {
             Ok(evidence) => evidence,
             Err(error)
                 if (error.code == ErrorCode::TargetDetached
+                    || error.code == ErrorCode::VerificationFailed
                     || post_navigation_context_loss(&error))
                     && !self.on_page(field).await =>
             {
@@ -469,6 +470,22 @@ pub(super) async fn execute_enter_code(
         resolutions: Vec::new(),
         moved_on: false,
     };
+    if request.expected_state.as_ref().is_some_and(|expected| {
+        matches!(expected.condition, WaitCondition::Delay { .. })
+            || matches!(&expected.condition, WaitCondition::All { conditions }
+                if conditions.iter().any(|condition| matches!(condition, WaitCondition::Delay { .. })))
+    }) {
+        return run.failed(
+            Run::error(ErrorCode::InvalidRequest, "code verification requires a page state"),
+            Vec::new(),
+            "invalidExpectedState",
+        );
+    }
+    let original_url = if request.submit && request.expected_state.is_some() {
+        page_change::read_url(page_id, browser).await
+    } else {
+        None
+    };
     let step = match read_code_step(page_id, browser, Some(request.hints)).await {
         Ok(Some(step)) => step,
         Ok(None) => {
@@ -631,6 +648,20 @@ pub(super) async fn execute_enter_code(
                     verification = "codeAccepted";
                 }
                 Err(error) => {
+                    if let Some(url) = page_change::read_url(page_id, browser)
+                        .await
+                        .filter(|url| {
+                            original_url.as_deref().is_some_and(|original| {
+                                url.split('#').next() != original.split('#').next()
+                            })
+                        })
+                        .and_then(|url| crate::sanitize_corpus_url(&url))
+                    {
+                        evidence.push(Evidence::Configuration {
+                            name: "codeEntryDestination".into(),
+                            value: url,
+                        });
+                    }
                     return run.rejected(request.hints, Some(error), &evidence).await;
                 }
             },

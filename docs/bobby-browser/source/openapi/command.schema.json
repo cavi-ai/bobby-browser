@@ -894,6 +894,24 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "delay"
+            },
+            "durationMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "durationMs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "element"
             },
             "target": {

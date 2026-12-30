@@ -123,7 +123,29 @@ impl Server {
                         .runtime
                         .recovery_status(context, workflow_id)
                         .await
-                        .and_then(to_json),
+                        .and_then(|status| {
+                            if !input.summary {
+                                return to_json(status);
+                            }
+                            Ok(json!({
+                                "workflowId": status.workflow_id,
+                                "sessionId": status.checkpoint.session_id,
+                                "summary": {
+                                    "checkpointId": status.checkpoint.checkpoint_id,
+                                    "pageId": status.checkpoint.page_id,
+                                    "attemptId": status.checkpoint.attempt_id,
+                                    "recoveryClass": status.checkpoint.recovery_class,
+                                    "boundaryCommandId": status.checkpoint.boundary_command_id,
+                                    "cursor": status.checkpoint.cursor,
+                                    "receiptCount": status.receipts.len(),
+                                    "latestReceipt": status.receipts.last().map(|receipt| json!({
+                                        "commandId": receipt.identity.command_id,
+                                        "state": receipt.state,
+                                        "recordedAt": receipt.recorded_at,
+                                    })),
+                                },
+                            }))
+                        }),
                     (None, Some(session_id)) => {
                         let limit = input
                             .limit

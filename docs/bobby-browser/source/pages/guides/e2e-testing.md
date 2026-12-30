@@ -9,7 +9,7 @@ An agent can test a web app through Bobby the way a person clicks through it: on
 ## Start a test session
 
 ```json
-{"name": "workflow_start", "arguments": {"url": "http://127.0.0.1:3000/", "executionPolicy": {"headless": true, "pageErrors": true}}}
+{"name": "workflow_start", "arguments": {"profile": "test", "url": "http://127.0.0.1:3000/", "executionPolicy": {"headless": true, "pageErrors": true}}}
 ```
 
 `headless` runs the session's Chromium without a window and with a disposable profile. `pageErrors` records console errors and uncaught exceptions on Chromium; Firefox records them in every session. Failed requests and 4xx/5xx responses are recorded on both engines.

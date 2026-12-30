@@ -134,6 +134,17 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         value: &str,
         clear_first: bool,
     ) -> Result<(), CommandError> {
+        if value.contains(['\r', '\n']) {
+            let control = self.combobox(page_id, prepared).await?;
+            let multiline = worker_pool::combobox::ComboboxControl::eval_json(
+                &control,
+                worker_pool::control_action_fill::MULTILINE_CONTROL_SCRIPT,
+            )
+            .await?
+            .as_bool()
+                == Some(true);
+            worker_pool::control_action_fill::reject_single_line_newline(value, multiline)?;
+        }
         worker_pool::InputEngine::type_text(
             self,
             page_id,
@@ -171,6 +182,23 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
         )
         .await?;
         Ok(())
+    }
+
+    async fn native_options(
+        &self,
+        page_id: &PageId,
+        prepared: &FirefoxPreparedControl,
+        _target: &FormControlTarget,
+    ) -> Result<Vec<types::FormOption>, CommandError> {
+        let control = self.combobox(page_id, prepared).await?;
+        let options = worker_pool::combobox::ComboboxControl::eval_json(
+            &control,
+            worker_pool::control_action_fill::NATIVE_SELECT_OPTIONS,
+        )
+        .await?;
+        serde_json::from_value(options).map_err(|error| {
+            driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
+        })
     }
 
     async fn select_one(
@@ -272,7 +300,7 @@ impl worker_pool::control_action_fill::ControlActionAdapter for FirefoxCompanion
             self,
             page_id,
             &ClickCommand {
-                selector: String::new(),
+                selector: prepared.selector.clone(),
                 target: Some(prepared.spec.clone()),
                 boundary: false,
                 expected_url: None,

@@ -772,7 +772,9 @@ async fn workflow_start_without_url_returns_a_completed_retained_binding() {
     ])
     .await;
 
-    let response = start(&live.server, 10, json!({})).await;
+    let omitted = start(&live.server, 9, json!({})).await;
+    assert_eq!(omitted["error"]["code"], -32602, "{omitted}");
+    let response = start(&live.server, 10, json!({"profile":"explicit"})).await;
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["isError"], false, "{response}");
     let result = &response["result"]["structuredContent"];
@@ -783,7 +785,7 @@ async fn workflow_start_without_url_returns_a_completed_retained_binding() {
         uuid::Uuid::parse_str(result[field].as_str().expect(field)).expect(field);
     }
     assert_eq!(result["session"]["id"], result["sessionId"]);
-    assert_eq!(result["session"]["profile"], "default");
+    assert_eq!(result["session"]["profile"], "explicit");
     assert_eq!(result["page"]["id"], result["pageId"]);
     assert_eq!(result["navigationOutcome"], Value::Null);
     assert!(
@@ -824,7 +826,7 @@ async fn workflow_start_returns_initial_state_without_a_second_observation() {
         live.probe
             .last_accessibility_max_nodes
             .load(std::sync::atomic::Ordering::SeqCst),
-        256
+        48
     );
     assert!(
         result["postState"]["observationOutcome"]["evidence"]

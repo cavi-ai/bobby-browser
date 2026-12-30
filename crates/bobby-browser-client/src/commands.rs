@@ -1166,6 +1166,10 @@ impl std::str::FromStr for NetworkResourceType {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WaitCondition {
+    Delay {
+        #[serde(rename = "durationMs")]
+        duration_ms: u64,
+    },
     Element {
         target: Box<TargetSpec>,
         state: ElementState,

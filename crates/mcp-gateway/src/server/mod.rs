@@ -1442,7 +1442,16 @@ impl Server {
         }
     }
 
-    async fn tool_success(&self, id: Value, mut value: Value) -> Value {
+    async fn tool_success(&self, id: Value, value: Value) -> Value {
+        self.tool_success_with_images(id, value, true).await
+    }
+
+    async fn tool_success_with_images(
+        &self,
+        id: Value,
+        mut value: Value,
+        inline_images: bool,
+    ) -> Value {
         crate::resources::redact_mcp_download_paths(&mut value);
         crate::observation_text::dedupe_snapshot_text(&mut value);
         // Attach a machine-readable repair hint to failures before the value
@@ -1537,7 +1546,7 @@ impl Server {
                 "name":format!("artifact-{artifact_id}"),
                 "description":"Authenticated runtime artifact"
             }));
-            if screenshot_artifacts.contains(artifact_id.as_str()) {
+            if inline_images && screenshot_artifacts.contains(artifact_id.as_str()) {
                 let context = self.request_context();
                 if let Ok(Some(artifact)) = self
                     .resources
@@ -1803,7 +1812,7 @@ impl Server {
             .resources
             .register_outcome(&self.handle, &registration_context, &envelope, &outcome)
             .await;
-        let mut value = to_json(outcome)?;
+        let mut value = command_outcome_to_mcp(outcome)?;
         admission.apply_to_mcp_value(&mut value, &envelope.command_id);
         // An idempotent replay ran nothing and saved no checkpoint: it returns
         // the original attempt's outcome, so, as in `submit_envelope_once`,
@@ -1902,11 +1911,8 @@ impl Server {
                     .resources
                     .register_outcome(&self.handle, &registration_context, &envelope, &outcome)
                     .await;
-                let verification_status = outcome.verification_status();
-                match to_json(outcome) {
+                match command_outcome_to_mcp(outcome) {
                     Ok(mut value) => {
-                        value["verificationStatus"] = json!(verification_status);
-                        types::annotate_page_derived_evidence(&mut value);
                         admission.apply_to_mcp_value(&mut value, &envelope.command_id);
                         // `CommandOutcome` carries only `commandId`, so the
                         // workflow and attempt ids are echoed here. Callers
@@ -2766,7 +2772,18 @@ fn collect_artifact_ids(value: &Value, found: &mut BTreeSet<String>) {
     }
 }
 
+fn command_outcome_to_mcp(
+    outcome: types::CommandOutcome,
+) -> interface_core::InterfaceResult<Value> {
+    let verification = outcome.verification_status();
+    let mut value = to_json(outcome)?;
+    value["verificationStatus"] = json!(verification);
+    types::annotate_page_derived_evidence(&mut value);
+    Ok(value)
+}
+
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const MAX_MCP_WAIT_MS: u64 = 54_000;
 const MAX_COMMAND_DEADLINE_MS: i64 = 300_000;
 /// Command time a form adds for each character it types.
 const TYPED_CHAR_BUDGET_MS: u64 = 150;

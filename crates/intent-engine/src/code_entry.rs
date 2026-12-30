@@ -109,7 +109,7 @@ fn control_number(id: &str) -> usize {
 fn is_text_entry(control: &FormControl) -> bool {
     matches!(
         control.control_kind,
-        FormControlKind::Text | FormControlKind::Number
+        FormControlKind::Text | FormControlKind::Number | FormControlKind::Search
     ) && control
         .supported_operations
         .contains(&FormControlOperation::SetText)
@@ -130,11 +130,21 @@ fn box_runs<'a>(controls: &[&'a FormControl]) -> Vec<Vec<&'a FormControl>> {
     let mut run: Vec<&FormControl> = Vec::new();
     for control in controls {
         let is_box = is_text_entry(control) && control.constraints.max_length == Some(1);
-        let continues = run
-            .last()
-            .is_some_and(|previous| previous.form_id == control.form_id);
+        let continues = run.last().is_some_and(|previous| {
+            previous.form_id == control.form_id
+                && previous.group_id == control.group_id
+                && match (&previous.target, &control.target) {
+                    (Some(a), Some(b)) => {
+                        a.frame_path == b.frame_path && a.shadow_path == b.shadow_path
+                    }
+                    _ => true,
+                }
+        });
         if is_box && (run.is_empty() || continues) {
             run.push(control);
+            continue;
+        }
+        if !is_box && !is_text_entry(control) && control.constraints.disabled {
             continue;
         }
         if sized(&run) {

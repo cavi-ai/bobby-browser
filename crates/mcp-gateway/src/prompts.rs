@@ -96,8 +96,8 @@ pub(crate) fn get_prompt(name: &str, arguments: &Value) -> Option<Value> {
 fn start_browsing(arguments: &Value) -> Option<Value> {
     let url = argument(arguments, "url");
     let start = match url {
-        Some(url) => format!("Call workflow_start with profile=\"default\", url=\"{url}\", and includePostState=true."),
-        None => "Call workflow_start with profile=\"default\" and includePostState=true.".to_string(),
+        Some(url) => format!("Call workflow_start with the intended profile, url=\"{url}\", and includePostState=true."),
+        None => "Call workflow_start with the intended profile and includePostState=true.".to_string(),
     };
     Some(json!({
         "description": "Start a retained browser workflow and observe its first state.",

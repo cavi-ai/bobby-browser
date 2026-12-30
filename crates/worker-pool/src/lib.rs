@@ -90,13 +90,30 @@ pub use skill_adapter::{
     CHROMIUM_PRODUCTION_SKILL_PROFILE_VERSION, FIREFOX_PRODUCTION_SKILL_PROFILE_VERSION,
     PRODUCTION_SKILL_CAPABILITIES,
 };
-pub use targeting::validate_target_spec;
+pub use targeting::{clip_screenshot_polygon, validate_target_spec};
 
 /// A text action whose role-less target also matches the text box's wrappers
 /// means the text box: the target narrowed to it.
 pub fn textbox_target(target: &types::TargetSpec) -> Option<types::TargetSpec> {
     target.role.is_none().then(|| types::TargetSpec {
         role: Some("textbox".into()),
+        ..target.clone()
+    })
+}
+
+pub fn alternate_text_input_role(target: &types::TargetSpec) -> Option<types::TargetSpec> {
+    if target.accessible_name.as_deref().is_none_or(str::is_empty)
+        && target.label.as_deref().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let role = match target.role.as_deref()? {
+        "textbox" => "combobox",
+        "combobox" => "textbox",
+        _ => return None,
+    };
+    Some(types::TargetSpec {
+        role: Some(role.into()),
         ..target.clone()
     })
 }

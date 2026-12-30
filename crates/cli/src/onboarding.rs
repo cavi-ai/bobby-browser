@@ -544,41 +544,38 @@ fn host_config_path(kind: HostKind, project_root: &Path) -> Result<PathBuf> {
     }
 }
 
-fn expected_host_entry(kind: HostKind) -> Result<(&'static str, serde_json::Value)> {
+fn host_config_section(kind: HostKind) -> &'static str {
+    match kind {
+        HostKind::Claude | HostKind::Openshell => "mcpServers",
+        HostKind::Vscode => "servers",
+        HostKind::Zed => "context_servers",
+        HostKind::Acp => "agentServers",
+    }
+}
+
+fn expected_host_entry(kind: HostKind) -> Result<serde_json::Value> {
     match kind {
         HostKind::Claude => {
             let (command, args) = static_server_entry()?;
-            Ok((
-                "mcpServers",
-                serde_json::json!({"command": command, "args": args}),
-            ))
+            Ok(serde_json::json!({"command": command, "args": args}))
         }
         HostKind::Vscode => {
             let (command, args) = static_server_entry()?;
-            Ok((
-                "servers",
-                serde_json::json!({"type": "stdio", "command": command, "args": args}),
-            ))
+            Ok(serde_json::json!({"type": "stdio", "command": command, "args": args}))
         }
         HostKind::Zed => {
             let (command, args) = static_server_entry()?;
-            Ok((
-                "context_servers",
-                serde_json::json!({"command": {"path": command, "args": args, "env": {}}}),
-            ))
+            Ok(serde_json::json!({"command": {"path": command, "args": args, "env": {}}}))
         }
         HostKind::Acp => {
             let (command, args) = static_acp_host_entry()?;
-            Ok((
-                "agentServers",
-                serde_json::json!({"command": command, "args": args}),
-            ))
+            Ok(serde_json::json!({"command": command, "args": args}))
         }
         HostKind::Openshell => {
             let emitted =
                 crate::openshell::emit_mcp_config(&crate::openshell::PackOptions::default());
             let config: serde_json::Value = serde_json::from_str(&emitted)?;
-            Ok(("mcpServers", config["mcpServers"]["bobby-browser"].clone()))
+            Ok(config[host_config_section(kind)]["bobby-browser"].clone())
         }
     }
 }
@@ -596,7 +593,8 @@ fn host_config_status_at(kind: HostKind, path: &Path) -> Result<HostConfigStatus
         Err(_) if text.contains("bobby-browser") => return Ok(HostConfigStatus::Invalid),
         Err(_) => return Ok(HostConfigStatus::Missing),
     };
-    let (section, expected) = expected_host_entry(kind)?;
+    let section = host_config_section(kind);
+    let expected = expected_host_entry(kind)?;
     match config.pointer(&format!("/{section}/bobby-browser")) {
         Some(actual) if json_contains(actual, &expected) => Ok(HostConfigStatus::Current),
         Some(_) | None => Ok(HostConfigStatus::Drifted),
@@ -611,7 +609,8 @@ pub(crate) fn host_config_drift_detail(kind: HostKind, path: &Path) -> String {
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
         return format!("{} has a stale Bobby entry · fix: {FIX}", path.display());
     };
-    let Ok((section, expected)) = expected_host_entry(kind) else {
+    let section = host_config_section(kind);
+    let Ok(expected) = expected_host_entry(kind) else {
         return format!("{} has a stale Bobby entry · fix: {FIX}", path.display());
     };
     match config.pointer(&format!("/{section}/bobby-browser")) {
@@ -669,20 +668,30 @@ pub(crate) fn configured_host_statuses(
 /// Merge the bobby-browser server entry into one host's config file,
 /// preserving everything already there. Returns the file written.
 pub fn merge_host_config(kind: HostKind, project_root: &Path) -> Result<PathBuf> {
+    write_host_config(kind, project_root, true).map(|(path, _)| path)
+}
+
+fn write_host_config(
+    kind: HostKind,
+    project_root: &Path,
+    replace: bool,
+) -> Result<(PathBuf, bool)> {
     if kind == HostKind::Openshell {
         let pack = crate::openshell::install_pack(
             project_root,
             &crate::openshell::PackOptions::default(),
         )?;
-        return Ok(pack.dir);
+        return Ok((pack.dir, true));
     }
     let path = host_config_path(kind, project_root)?;
     let mut config: serde_json::Value = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
             .with_context(|| format!("{} is not valid JSON", path.display()))?,
-        _ => serde_json::json!({}),
+        Ok(_) => serde_json::json!({}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let (section, entry) = expected_host_entry(kind)?;
+    let section = host_config_section(kind);
     let table = config
         .as_object_mut()
         .ok_or_else(|| anyhow!("{} must contain a JSON object", path.display()))?;
@@ -692,14 +701,17 @@ pub fn merge_host_config(kind: HostKind, project_root: &Path) -> Result<PathBuf>
     let servers = servers
         .as_object_mut()
         .ok_or_else(|| anyhow!("{section} in {} must be an object", path.display()))?;
-    servers.insert("bobby-browser".to_owned(), entry);
+    if !replace && servers.contains_key("bobby-browser") {
+        return Ok((path, false));
+    }
+    servers.insert("bobby-browser".to_owned(), expected_host_entry(kind)?);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut serialized = serde_json::to_string_pretty(&config)?;
     serialized.push('\n');
     std::fs::write(&path, serialized)?;
-    Ok(path)
+    Ok((path, true))
 }
 
 /// Which skill tree `install_skill` writes into.
@@ -934,7 +946,7 @@ pub struct InstallOptions {
     pub download_vision_model: bool,
     pub collect_training_data: bool,
     pub no_collect_training_data: bool,
-    pub training_data_dir: PathBuf,
+    pub training_data_dir: Option<PathBuf>,
     /// `[mcp].success_screenshots` to write; `None` leaves it as configured.
     pub success_screenshots: Option<bool>,
     pub config: Option<PathBuf>,
@@ -966,6 +978,7 @@ fn use_install_defaults(options: &InstallOptions) -> bool {
         && !options.download_vision_model
         && !options.collect_training_data
         && !options.no_collect_training_data
+        && options.training_data_dir.is_none()
         && options.success_screenshots.is_none()
         && !options.force
 }
@@ -1421,6 +1434,14 @@ fn apply_vision_install(config_path: &Path, state: &VisionInstallState) -> Resul
     ))
 }
 
+fn file_present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("check {}", path.display())),
+    }
+}
+
 /// `bobby install`: the one-command setup. Non-interactive when flags name
 /// the work; otherwise a checklist the operator toggles.
 pub(crate) fn install(
@@ -1494,8 +1515,8 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         || vision_model_server.is_some()
         || download_vision_model
         || collect_training_data
-        || no_collect_training_data;
-    let configure_vision = use_defaults || vision_named;
+        || no_collect_training_data
+        || training_data_dir.is_some();
     let interactive = !yes
         && hosts.is_empty()
         && !skill
@@ -1531,20 +1552,22 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
     }
     let mut vision_state = VisionInstallState {
         enabled: !no_vision,
-        training_data_dir: training_data_dir.clone(),
         ..VisionInstallState::default()
     };
     let config_path = crate::resolve_config_path(config.clone());
+    let config_exists =
+        (use_defaults || vision_named || interactive) && file_present(&config_path)?;
+    let configure_vision = vision_named || (use_defaults && !config_exists);
     let mut model_selected = vision_model.is_some();
     let mut success_shots = success_screenshots_flag.unwrap_or(false);
-    if interactive && config_path.exists() {
-        success_shots = config::AppConfig::load(&config_path)?
-            .mcp
-            .success_screenshots;
-    }
-    if (configure_vision || interactive) && config_path.exists() {
+    if (vision_named || interactive) && config_exists {
         let existing = config::AppConfig::load(&config_path)?;
+        if interactive {
+            success_shots = existing.mcp.success_screenshots;
+            vision_state.enabled = existing.nodes.contains_key("vision");
+        }
         vision_state.collect_training_data = existing.vision.collect_training_data;
+        vision_state.training_data_dir = existing.vision.training_data_dir.clone();
         if let Some((provider, profile)) = existing.vision.selected_provider() {
             vision_state.provider = provider.to_owned();
             vision_state.profile = profile.clone();
@@ -1556,6 +1579,11 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
                     .as_deref()
                     .is_none_or(|requested| requested.trim().eq_ignore_ascii_case(provider));
         }
+    }
+    let previous_vision = (interactive && config_exists).then(|| vision_state.clone());
+    let previous_success_shots = success_shots;
+    if let Some(dir) = training_data_dir {
+        vision_state.training_data_dir = dir.clone();
     }
     if let Some(provider) = vision_provider.as_deref() {
         vision_state.select_provider(provider)?;
@@ -1614,7 +1642,8 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         anyhow::bail!("--download-vision-model requires --vision-provider mlx");
     }
 
-    let credential_exists = bootstrap_path.exists();
+    let credential_exists =
+        (use_defaults || !hosts.is_empty() || force) && file_present(bootstrap_path)?;
     let credential_label = if credential_exists && !force {
         format!(
             "Bootstrap credential: keep the existing one at {}",
@@ -1638,7 +1667,7 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
                 let material = crate::bootstrap_local::generate_bootstrap(
                     jiff::SignedDuration::from_hours(crate::bootstrap_local::DEFAULT_TTL_DAYS * 24),
                 )?;
-                crate::bootstrap_local::write_bootstrap_env(&path, &material, true)?;
+                crate::bootstrap_local::write_bootstrap_env(&path, &material, force)?;
                 Ok(format!("wrote {}", path.display()))
             }
         }),
@@ -1721,8 +1750,15 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
             label,
             enabled: selected || (use_defaults && default_on),
             run: Box::new(move || {
-                let path = merge_host_config(host, &root)?;
-                Ok(format!("merged into {}", path.display()))
+                let (path, changed) = write_host_config(host, &root, selected)?;
+                if changed {
+                    Ok(format!("merged into {}", path.display()))
+                } else {
+                    Ok(format!(
+                        "kept the existing Bobby entry in {}",
+                        path.display()
+                    ))
+                }
             }),
         });
     }
@@ -1896,7 +1932,13 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         find_companion_dist(extension)?;
     }
 
-    let check_vision = vision_state.enabled && (readiness_requested || interactive || pick_model);
+    let write_vision = if interactive {
+        previous_vision.as_ref() != Some(&vision_state)
+    } else {
+        configure_vision
+    };
+    let check_vision = vision_state.enabled
+        && (readiness_requested || pick_model || (interactive && write_vision));
     let model_server = if check_vision {
         crate::vision_readiness::resolve_model_server_url(
             &vision_state.provider,
@@ -1907,7 +1949,7 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         None
     };
     let mut ran = 0;
-    if configure_vision || interactive {
+    if write_vision {
         if vision_state.enabled
             && vision_state.provider == "ollama"
             && !interactive
@@ -1933,7 +1975,9 @@ pub fn run_install(bootstrap_path: &Path, options: InstallOptions) -> Result<()>
         );
         ran += 1;
     }
-    if interactive || success_screenshots_flag.is_some() {
+    if (interactive && success_shots != previous_success_shots)
+        || success_screenshots_flag.is_some()
+    {
         config::set_success_screenshots(&config_path, success_shots)
             .map_err(|error| anyhow!("{error}"))?;
         println!(
@@ -2300,7 +2344,7 @@ mod install_tests {
                 vision: true,
                 yes: true,
                 config: Some(config_path.clone()),
-                training_data_dir: dir.path().join("training"),
+                training_data_dir: Some(dir.path().join("training")),
                 ..InstallOptions::default()
             },
         )
@@ -2318,7 +2362,7 @@ mod install_tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(
             &config_path,
-            "[vision]\nprovider = \"ollama\"\ncollect_training_data = true\n[vision.providers.ollama]\nbase_url = \"http://127.0.0.1:9\"\nmodel = \"my-vision:Q4_K_M\"\n",
+            "[vision]\nprovider = \"ollama\"\ncollect_training_data = true\ntraining_data_dir = \"saved-training\"\n[vision.providers.ollama]\nbase_url = \"http://127.0.0.1:9\"\nmodel = \"my-vision:Q4_K_M\"\n",
         )
         .unwrap();
         run_install(
@@ -2327,13 +2371,13 @@ mod install_tests {
                 vision: true,
                 yes: true,
                 config: Some(config_path.clone()),
-                training_data_dir: dir.path().join("training"),
                 ..InstallOptions::default()
             },
         )
         .unwrap();
         let loaded = config::AppConfig::load(&config_path).unwrap();
         assert!(loaded.vision.collect_training_data);
+        assert_eq!(loaded.vision.training_data_dir, Path::new("saved-training"));
     }
 
     #[test]
@@ -2348,7 +2392,7 @@ mod install_tests {
                 vision: true,
                 yes: true,
                 config: Some(config_path.clone()),
-                training_data_dir: dir.path().join("training"),
+                training_data_dir: Some(dir.path().join("training")),
                 ..InstallOptions::default()
             },
         )
@@ -2379,7 +2423,7 @@ mod install_tests {
                 vision_provider: Some("openai".into()),
                 yes: true,
                 config: Some(config_path.clone()),
-                training_data_dir: dir.path().join("training"),
+                training_data_dir: Some(dir.path().join("training")),
                 ..InstallOptions::default()
             },
         )
@@ -2420,7 +2464,7 @@ mod install_tests {
                 vision_provider: Some("openai".into()),
                 yes: true,
                 config: Some(config_path),
-                training_data_dir: home.path().join("training"),
+                training_data_dir: Some(home.path().join("training")),
                 ..InstallOptions::default()
             },
         );
@@ -2563,6 +2607,21 @@ mod install_tests {
         assert_eq!(written["mcpServers"]["other"]["command"], "other-bin");
         assert_eq!(written["unrelated"], true);
         assert!(written["mcpServers"]["bobby-browser"].is_object());
+    }
+
+    #[test]
+    fn default_setup_preserves_the_existing_host_entry() {
+        let _lock = INSTALL_ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".mcp.json");
+        let existing = r#"{"mcpServers":{"bobby-browser":{"command":"/custom/bin/bobby","args":["mcp-stdio","--content","structured-only"]}}}"#;
+        std::fs::write(&path, existing).unwrap();
+
+        assert_eq!(
+            write_host_config(HostKind::Claude, root.path(), false).unwrap(),
+            (path.clone(), false)
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), existing);
     }
 
     #[test]
@@ -2944,6 +3003,13 @@ mod install_tests {
         let mut user_js = std::fs::read_to_string(&user_js_path).unwrap();
         user_js.push_str("user_pref(\"bobby.test.custom\", true);\n");
         std::fs::write(&user_js_path, &user_js).unwrap();
+        let defaults_path = firefox_companion::selection::enroll_defaults_path(
+            first.descriptor_path.parent().unwrap(),
+        );
+        let mut defaults =
+            firefox_companion::selection::read_enroll_defaults(&defaults_path).unwrap();
+        defaults.companion_bind = "127.0.0.1:7611".parse().unwrap();
+        firefox_companion::selection::write_enroll_defaults(&defaults_path, &defaults).unwrap();
         // Stale xpi from an older manual install must not block unpacked sideload.
         let stale_xpi = first
             .profile_dir
@@ -2979,6 +3045,10 @@ mod install_tests {
         assert!(!stale_xpi.exists());
         let preserved = std::fs::read_to_string(second.profile_dir.join("user.js")).unwrap();
         assert!(preserved.contains("user_pref(\"bobby.test.custom\", true);"));
+        assert_eq!(
+            firefox_companion::selection::read_enroll_defaults(&defaults_path).unwrap(),
+            defaults
+        );
         for &(name, _) in FIREFOX_PROFILE_PREFS.iter().chain(FIREFOX_PAGE_PREFS) {
             assert!(preserved.contains(&format!("user_pref(\"{name}\"")));
         }
@@ -3310,10 +3380,10 @@ pub fn install_firefox_companion(extension: Option<&Path>) -> Result<CompanionIn
             .expect("default companion bind is valid"),
         descriptor_path: install.descriptor_path.clone(),
     };
-    firefox_companion::selection::write_enroll_defaults(
-        &firefox_companion::selection::enroll_defaults_path(&config),
-        &defaults,
-    )?;
+    let defaults_path = firefox_companion::selection::enroll_defaults_path(&config);
+    if !file_present(&defaults_path)? {
+        firefox_companion::selection::write_enroll_defaults(&defaults_path, &defaults)?;
+    }
     Ok(install)
 }
 

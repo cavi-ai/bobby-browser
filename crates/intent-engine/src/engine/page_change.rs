@@ -195,7 +195,7 @@ pub(super) fn describe_rejection(issues: &[types::FormValidationIssue]) -> Strin
         .join(", ")
 }
 
-async fn read_url(page_id: &PageId, browser: &dyn IntentBrowser) -> Option<String> {
+pub(super) async fn read_url(page_id: &PageId, browser: &dyn IntentBrowser) -> Option<String> {
     let probe = WaitForCommand {
         condition: WaitCondition::Url {
             matcher: types::TextMatch::Contains(String::new()),

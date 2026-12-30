@@ -496,6 +496,9 @@ pub enum Evidence {
     SubmitSettlement {
         outcome: SubmitSettlementOutcome,
     },
+    NetworkActivity {
+        requests: Vec<NetworkRequestSummary>,
+    },
     Element {
         selector: String,
         text: Option<String>,
@@ -744,6 +747,7 @@ impl Evidence {
                 | Self::KeyPress { .. }
                 | Self::StructuredExtraction { .. }
                 | Self::OutcomeReading { .. }
+                | Self::NetworkActivity { .. }
         )
     }
 
@@ -801,6 +805,11 @@ impl Evidence {
                     entry.source = None;
                 }
             }
+            Self::NetworkActivity { requests } => {
+                for request in requests {
+                    request.url = None;
+                }
+            }
             Self::PopupClosed { .. } => {}
             Self::BrowserExecution { .. } => {}
             Self::IntentExecution { .. } => {}
@@ -809,6 +818,18 @@ impl Evidence {
         }
         safe
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkRequestSummary {
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub pending: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -861,6 +882,7 @@ pub fn annotate_page_derived_evidence(outcome: &mut serde_json::Value) {
                     | "structuredExtraction"
                     | "outcomeReading"
                     | "pageHealth"
+                    | "networkActivity"
             )
         ) {
             item["pageDerived"] = serde_json::Value::Bool(true);

@@ -609,7 +609,7 @@ fn opens_popup(control: &RawFormControl) -> bool {
     button
         && matches!(
             control.has_popup.as_deref(),
-            Some("menu" | "listbox" | "true")
+            Some("menu" | "listbox" | "true" | "grid" | "dialog")
         )
 }
 
@@ -1157,6 +1157,12 @@ const containerText=e=>{
  const rawControl = (e, framePath, shadowPath, index, formKeys, groupKeys) => {
      const tag = e.tagName.toLowerCase();
      const type = text(e.getAttribute('type')) || ('type' in e ? text(e.type) : null);
+     const popup = text(e.getAttribute('aria-haspopup'));
+     const dialogIds = (e.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean);
+     const calendar = popup === 'dialog' && dialogIds.some(id => {
+         const dialog = e.getRootNode().getElementById?.(id) || e.ownerDocument.getElementById(id);
+         return !dialog || Boolean(dialog.querySelector('[role="grid"]'));
+     });
      const identity = {
          formKey: e.form && formKeys.get(e.form) || null,
          tag,
@@ -1164,7 +1170,7 @@ const containerText=e=>{
          contentEditable: Boolean(e.isContentEditable),
          explicitRole: text(e.getAttribute('role')),
          accessibleName: label(e),
-         hasPopup: text(e.getAttribute('aria-haspopup')),
+         hasPopup: popup === 'dialog' && !calendar ? null : popup,
          multiple: Boolean(e.multiple || e.getAttribute('aria-multiselectable') === 'true'),
          framePath,
          shadowPath,
@@ -1212,7 +1218,8 @@ const containerText=e=>{
          disabled: Boolean(e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true' || e.closest('[inert]')),
          pattern: text(e.getAttribute('pattern')),
          minLength: Number.isInteger(e.minLength) && e.minLength >= 0 ? e.minLength : null,
-         maxLength: Number.isInteger(e.maxLength) && e.maxLength >= 0 ? e.maxLength : null,
+         maxLength: Number.isInteger(e.maxLength) && e.maxLength >= 0 ? e.maxLength :
+             (/^\d+$/.test(e.getAttribute('maxlength') || '') ? Number(e.getAttribute('maxlength')) : null),
          min: text(e.getAttribute('min')),
          max: text(e.getAttribute('max')),
          step: text(e.getAttribute('step')),

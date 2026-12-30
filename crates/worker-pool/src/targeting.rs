@@ -54,8 +54,7 @@ pub struct ResolvedTarget {
     pub(crate) iframe_hop: Option<types::SemanticTargetSegment>,
     /// Resolved ancestor hops, ranked within each parent frame.
     pub(crate) frame_path: Vec<types::SemanticTargetSegment>,
-    /// The iframe element and its parent's session for every hop into a frame
-    /// from another site: that frame reports geometry in its own viewport.
+    /// The iframe element and its parent's session for each ancestor.
     frame_owners: Vec<FrameOwner>,
     pub evidence: Evidence,
 }
@@ -63,7 +62,32 @@ pub struct ResolvedTarget {
 struct FrameOwner {
     parent: Page,
     backend_node_id: BackendNodeId,
-    child: Page,
+    child_session: Option<Page>,
+}
+
+impl FrameOwner {
+    async fn content_quad(&self) -> Result<Vec<f64>, CommandError> {
+        let model = self
+            .parent
+            .execute(
+                GetBoxModelParams::builder()
+                    .backend_node_id(self.backend_node_id)
+                    .build(),
+            )
+            .await
+            .map_err(cdp_error)?
+            .result
+            .model;
+        Ok(model.content.inner().to_vec())
+    }
+}
+
+async fn frame_viewport(page: &Page) -> Result<(f64, f64), CommandError> {
+    page.evaluate("[window.innerWidth, window.innerHeight]")
+        .await
+        .map_err(cdp_error)?
+        .into_value()
+        .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))
 }
 
 /// Resolve the exact hit in the CDP session that reported it.
@@ -119,6 +143,43 @@ fn frame_point(point: Point, quad: &[f64], viewport: (f64, f64)) -> Option<Point
             + point.x / viewport.0 * (quad[3] - quad[1])
             + point.y / viewport.1 * (quad[7] - quad[1]),
     })
+}
+
+/// Intersects an element polygon with the four edges of a frame's viewport.
+pub fn clip_screenshot_polygon(
+    mut points: Vec<[f64; 2]>,
+    viewport: &[[f64; 2]; 4],
+) -> Vec<[f64; 2]> {
+    let edges = viewport.iter().zip(viewport.iter().cycle().skip(1));
+    let area: f64 = edges.clone().map(|([x, y], [u, v])| x * v - y * u).sum();
+    if !area.is_finite() || area == 0.0 {
+        return Vec::new();
+    }
+    for ([x, y], [u, v]) in edges {
+        let Some(&last) = points.last() else { break };
+        let distance =
+            |[px, py]: [f64; 2]| ((u - x) * (py - y) - (v - y) * (px - x)) * area.signum();
+        let mut previous = last;
+        let mut previous_distance = distance(previous);
+        let mut clipped = Vec::with_capacity(points.len() + 1);
+        for point in points {
+            let current_distance = distance(point);
+            if (current_distance >= 0.0) != (previous_distance >= 0.0) {
+                let fraction = previous_distance / (previous_distance - current_distance);
+                clipped.push([
+                    previous[0] + fraction * (point[0] - previous[0]),
+                    previous[1] + fraction * (point[1] - previous[1]),
+                ]);
+            }
+            if current_distance >= 0.0 {
+                clipped.push(point);
+            }
+            previous = point;
+            previous_distance = current_distance;
+        }
+        points = clipped;
+    }
+    points
 }
 
 /// Where a [`JsLocator`]'s `find(root, id)` lookups are rooted.
@@ -213,13 +274,16 @@ impl ResolvedTarget {
         let Some(mut point) = self.local_clickable_point(page).await? else {
             return Ok(None);
         };
-        for owner in self.frame_owners.iter().rev() {
-            point = self.point_in_parent(owner, point).await?.ok_or_else(|| {
-                target_error(
-                    ErrorCode::TargetOutOfBounds,
-                    "frame has no usable content geometry",
-                )
-            })?;
+        for (owner, child) in self.cross_process_frames() {
+            point = self
+                .point_in_parent(owner, child, point)
+                .await?
+                .ok_or_else(|| {
+                    target_error(
+                        ErrorCode::TargetOutOfBounds,
+                        "frame has no usable content geometry",
+                    )
+                })?;
         }
         Ok(Some(point))
     }
@@ -255,27 +319,18 @@ impl ResolvedTarget {
     async fn point_in_parent(
         &self,
         owner: &FrameOwner,
+        child: &Page,
         point: Point,
     ) -> Result<Option<Point>, CommandError> {
-        let model = owner
-            .parent
-            .execute(
-                GetBoxModelParams::builder()
-                    .backend_node_id(owner.backend_node_id)
-                    .build(),
-            )
-            .await
-            .map_err(cdp_error)?
-            .result
-            .model;
-        let viewport: (f64, f64) = owner
-            .child
-            .evaluate("[window.innerWidth, window.innerHeight]")
-            .await
-            .map_err(cdp_error)?
-            .into_value()
-            .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))?;
-        Ok(frame_point(point, model.content.inner(), viewport))
+        let quad = owner.content_quad().await?;
+        Ok(frame_point(point, &quad, frame_viewport(child).await?))
+    }
+
+    fn cross_process_frames(&self) -> impl Iterator<Item = (&FrameOwner, &Page)> {
+        self.frame_owners
+            .iter()
+            .rev()
+            .filter_map(|owner| owner.child_session.as_ref().map(|child| (owner, child)))
     }
 
     /// Classifies a pointer at the target's center: reachable, covered,
@@ -304,7 +359,7 @@ impl ResolvedTarget {
                 .flatten();
             return Ok((verdict, cover));
         }
-        if verdict != PointerHit::Reachable || self.frame_owners.is_empty() {
+        if verdict != PointerHit::Reachable || self.cross_process_frames().next().is_none() {
             return Ok((verdict, None));
         }
         let Some(mut point) = self.local_clickable_point(page).await? else {
@@ -312,8 +367,8 @@ impl ResolvedTarget {
         };
         // Test each parent at the mapped dispatch point. CDP may stop at the
         // cross-process frame owner, or descend and report the target frame.
-        for owner in self.frame_owners.iter().rev() {
-            let Some(mapped) = self.point_in_parent(owner, point).await? else {
+        for (owner, child) in self.cross_process_frames() {
+            let Some(mapped) = self.point_in_parent(owner, child, point).await? else {
                 return Ok((PointerHit::OutOfBounds, None));
             };
             point = mapped;
@@ -385,7 +440,7 @@ impl ResolvedTarget {
             element.click().await.map_err(cdp_error)?;
             return Ok(());
         }
-        if !self.frame_owners.is_empty() {
+        if self.cross_process_frames().next().is_some() {
             self.scroll_into_view(page).await?;
             let point = self.clickable_point(page).await?.ok_or_else(|| {
                 target_error(
@@ -876,8 +931,8 @@ impl ResolvedTarget {
     }
 
     pub async fn screenshot(&self, page: &Page) -> Result<Vec<u8>, CommandError> {
-        let page = self.execution_page(page);
         let rect: Rect = match &self.native {
+            _ if self.frame_id.is_some() => self.frame_screenshot_rect(page).await?,
             Some(element) => serde_json::from_value(
                 element
                     .call_js_fn_by_value(
@@ -913,6 +968,69 @@ impl ResolvedTarget {
         )
         .await
         .map_err(cdp_error)
+    }
+
+    async fn frame_screenshot_rect(&self, page: &Page) -> Result<Rect, CommandError> {
+        self.scroll_into_view(page).await?;
+        let node = self.backend_node_id(page).await?;
+        let quad = self
+            .execution_page(page)
+            .execute(GetBoxModelParams::builder().backend_node_id(node).build())
+            .await
+            .map_err(cdp_error)?
+            .result
+            .model
+            .border;
+        let invisible = || {
+            target_error(
+                ErrorCode::ScreenshotCaptureFailed,
+                "resolved target has no visible screenshot bounds",
+            )
+        };
+        let mut points = quad.inner().as_chunks::<2>().0.to_vec();
+        for owner in self.frame_owners.iter().rev() {
+            let quad = owner.content_quad().await?;
+            let (corners, remainder) = quad.as_chunks::<2>();
+            let corners = corners
+                .try_into()
+                .ok()
+                .filter(|_| remainder.is_empty())
+                .ok_or_else(invisible)?;
+            if let Some(child) = &owner.child_session {
+                let viewport = frame_viewport(child).await?;
+                for [x, y] in &mut points {
+                    let mapped = frame_point(Point { x: *x, y: *y }, &quad, viewport)
+                        .ok_or_else(invisible)?;
+                    [*x, *y] = [mapped.x, mapped.y];
+                }
+            }
+            points = clip_screenshot_polygon(points, corners);
+        }
+        if points.is_empty() {
+            return Err(invisible());
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for [x, y] in points {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let (scroll_x, scroll_y): (f64, f64) = page
+            .evaluate("[window.scrollX, window.scrollY]")
+            .await
+            .map_err(cdp_error)?
+            .into_value()
+            .map_err(|error| target_error(ErrorCode::ScreenshotCaptureFailed, error))?;
+        Ok(Rect {
+            x: min_x + scroll_x,
+            y: min_y + scroll_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        })
     }
 
     /// Sets `paths` on the file input the target is, labels or holds; a target
@@ -1017,7 +1135,7 @@ impl ResolvedTarget {
             .await
     }
 
-    async fn eval<T: DeserializeOwned>(
+    pub(crate) async fn eval<T: DeserializeOwned>(
         &self,
         page: &Page,
         operation: &str,
@@ -1464,6 +1582,23 @@ pub async fn inspect_page_scoped_target(
     Ok((observed.text, observed.html, evidence))
 }
 
+pub(crate) async fn read_static_text(
+    page: &Page,
+    target: &TargetSpec,
+    browser: Option<&BrowserHandle>,
+) -> Result<Vec<String>, CommandError> {
+    let scope = open_target_scope(page, target, browser).await?;
+    let encoded: String = evaluate_in_context(
+        &scope.execution_page,
+        scope.context_id,
+        crate::wait::VISIBLE_TEXT_NODES.to_owned(),
+        false,
+    )
+    .await?;
+    serde_json::from_str(&encoded)
+        .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))
+}
+
 /// The hop that re-resolves `frame` among `candidates`: role, name and
 /// ordinal, the shape every frame path carries.
 fn frame_hop(frame: &Candidate, candidates: &[Candidate]) -> Box<TargetSpec> {
@@ -1620,13 +1755,12 @@ async fn open_target_scope(
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        if child.session.target_id() != execution_page.target_id() {
-            frame_owners.push(FrameOwner {
-                parent: execution_page.clone(),
-                backend_node_id: child.owner,
-                child: child.session.clone(),
-            });
-        }
+        frame_owners.push(FrameOwner {
+            parent: execution_page.clone(),
+            backend_node_id: child.owner,
+            child_session: (child.session.target_id() != execution_page.target_id())
+                .then(|| child.session.clone()),
+        });
         execution_page = child.session;
         frame_id = child.frame.clone();
         context_id = execution_page
@@ -1755,6 +1889,13 @@ fn into_candidate(mut item: BrowserCandidate) -> Candidate {
 
 /// The CSS selector of a target that carries `css` and nothing else.
 pub(crate) fn css_only_selector(target: &TargetSpec) -> Option<&str> {
+    if !target.frame_path.is_empty() {
+        return None;
+    }
+    scoped_css_only_selector(target)
+}
+
+fn scoped_css_only_selector(target: &TargetSpec) -> Option<&str> {
     target.css.as_deref().filter(|_| {
         target.test_id.is_none()
             && target.role.is_none()
@@ -1762,7 +1903,6 @@ pub(crate) fn css_only_selector(target: &TargetSpec) -> Option<&str> {
             && target.label.is_none()
             && target.text.is_none()
             && target.attributes.is_empty()
-            && target.frame_path.is_empty()
             && target.shadow_path.is_empty()
             && target.ordinal.is_none()
     })
@@ -1843,17 +1983,29 @@ pub async fn resolve_target_with_visibility(
         // A css-only target on an element no candidate covers (a container,
         // a landmark, a class or combinator selector) resolves as a selector.
         Err(error) if error.code == ErrorCode::TargetNotFound => {
-            let Some(css) = css_only_selector(target) else {
+            let Some(css) = scoped_css_only_selector(target) else {
                 return Err(error);
             };
-            return match query_css_target(page, css, require_visible, target.allow_best_match).await
+            return match query_css_target(
+                &scope.execution_page,
+                scope.context_id,
+                css,
+                require_visible,
+                target.allow_best_match,
+            )
+            .await
             {
-                Ok(Some((element, best_match_authorized))) => Ok(selector_target(
-                    page_id,
-                    element,
-                    target.clone(),
-                    best_match_authorized,
-                )),
+                Ok(Some((element, best_match_authorized))) => {
+                    let mut resolved =
+                        selector_target(page_id, element, target.clone(), best_match_authorized);
+                    resolved.execution_page = (scope.execution_page.target_id()
+                        != page.target_id())
+                    .then_some(scope.execution_page);
+                    resolved.frame_id = (!target.frame_path.is_empty()).then_some(scope.frame_id);
+                    resolved.frame_path = scope.frame_path;
+                    resolved.frame_owners = scope.frame_owners;
+                    Ok(resolved)
+                }
                 Err(ambiguous) if ambiguous.code == ErrorCode::TargetAmbiguous => Err(ambiguous),
                 _ => Err(error),
             };
@@ -2506,6 +2658,7 @@ async fn element_from_remote_object(
 /// selected node and its uniqueness check in the same DOM read.
 async fn query_css_target(
     page: &Page,
+    context: Option<ExecutionContextId>,
     selector: &str,
     require_visible: bool,
     allow_best_match: bool,
@@ -2530,6 +2683,7 @@ async fn query_css_target(
     ));
     params.return_by_value = Some(false);
     params.object_group = Some(group.clone());
+    params.context_id = context;
     let matched = async {
         let result = page.evaluate(params).await.map_err(cdp_error)?;
         let Some(array_id) = result.object().object_id.clone() else {

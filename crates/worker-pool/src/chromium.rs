@@ -2112,19 +2112,17 @@ impl ChromiumWorker {
     async fn ensure_har_collector(
         &self,
         page_id: &PageId,
-    ) -> Result<(Arc<crate::HarRecorder>, bool), CommandError> {
+    ) -> Result<Arc<crate::HarRecorder>, CommandError> {
         let page = self.page_handle(page_id).await?;
         self.install_har_collector(page_id, page, None).await
     }
 
-    /// Returns whether this call attached the collector fresh (spawned a new
-    /// listener task) as opposed to reusing one already live for the page.
     async fn install_har_collector(
         &self,
         page_id: &PageId,
         page: Page,
         recovered_recorder: Option<Arc<crate::HarRecorder>>,
-    ) -> Result<(Arc<crate::HarRecorder>, bool), CommandError> {
+    ) -> Result<Arc<crate::HarRecorder>, CommandError> {
         // Coordinate page identity and collector installation under one lock
         // order. Unregistration takes these locks in the same order, so a
         // collector for a stale page cannot be inserted after replacement.
@@ -2138,7 +2136,7 @@ impl ChromiumWorker {
         if recovered_recorder.is_none() {
             if let (Some(recorder), Some(task)) = (recorders.get(page_id), tasks.get(page_id)) {
                 if !task.is_finished() {
-                    return Ok((recorder.clone(), false));
+                    return Ok(recorder.clone());
                 }
             }
         }
@@ -2148,112 +2146,114 @@ impl ChromiumWorker {
         if let Some(task) = tasks.remove(page_id) {
             task.abort();
         }
+        use chromiumoxide::cdp::browser_protocol::network::{
+            EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
+        };
+        use chromiumoxide::MethodType;
+        let mut events = page
+            .ordered_event_listener(vec![
+                EventRequestWillBeSent::method_id(),
+                EventResponseReceived::method_id(),
+                EventLoadingFinished::method_id(),
+                EventLoadingFailed::method_id(),
+            ])
+            .await
+            .map_err(command_failed)?;
+        recorder.pending.write().await.clear();
         let task_recorder = recorder.clone();
         let task = tokio::spawn(async move {
-            use chromiumoxide::cdp::browser_protocol::network::{
-                EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-                EventResponseReceived,
-            };
-            let Ok(mut will_send) = page.event_listener::<EventRequestWillBeSent>().await else {
-                return;
-            };
-            let Ok(mut responses) = page.event_listener::<EventResponseReceived>().await else {
-                return;
-            };
-            let Ok(mut finished) = page.event_listener::<EventLoadingFinished>().await else {
-                return;
-            };
-            let Ok(mut failed) = page.event_listener::<EventLoadingFailed>().await else {
-                return;
-            };
-            let mut pending: HashMap<String, (crate::HarEntry, f64)> = HashMap::new();
             let mut pending_limit_reported = false;
-            loop {
-                tokio::select! {
-                    event = will_send.next() => {
-                        let Some(event) = event else { break };
-                        let id = event.request_id.inner().to_owned();
-                        let started_monotonic_ms = *event.timestamp.inner() * 1000.0;
-                        if let (Some(response), Some((mut redirected, redirect_started_ms))) =
-                            (event.redirect_response.as_ref(), pending.remove(&id))
-                        {
-                            redirected.elapsed_ms = (redirect_started_ms.is_finite()
-                                && started_monotonic_ms.is_finite())
-                            .then(|| (started_monotonic_ms - redirect_started_ms).max(0.0));
-                            redirected.status = u16::try_from(response.status).ok();
+            while let Some(event) = events.next().await {
+                let mut pending = task_recorder.pending.write().await;
+                if let Some(event) = event.as_any().downcast_ref::<EventRequestWillBeSent>() {
+                    let id = event.request_id.inner().to_owned();
+                    let started_monotonic_ms = *event.timestamp.inner() * 1000.0;
+                    if let (Some(response), Some((mut redirected, redirect_started_ms))) =
+                        (event.redirect_response.as_ref(), pending.remove(&id))
+                    {
+                        redirected.elapsed_ms = (redirect_started_ms.is_finite()
+                            && started_monotonic_ms.is_finite())
+                        .then(|| (started_monotonic_ms - redirect_started_ms).max(0.0));
+                        redirected.status = u16::try_from(response.status).ok();
+                        if task_recorder.exports_request(redirected.started_unix_ms) {
                             redirected.status_text = Some(response.status_text.clone());
                             redirected.redirect_url = Some(event.request.url.clone());
-                            redirected.transfer_bytes =
-                                Some(response.encoded_data_length.max(0.0) as u64);
                             redirected.mime_type = Some(response.mime_type.clone());
-                            task_recorder.record(redirected).await;
                         }
-                        if pending.len() >= 512 && !pending.contains_key(&id) {
-                            if !pending_limit_reported {
-                                tracing::warn!("HAR pending request limit reached; request omitted");
-                                pending_limit_reported = true;
-                            }
-                            continue;
-                        }
-                        pending_limit_reported = false;
-                        pending.insert(
-                            id,
-                            (
-                                crate::HarEntry {
-                                    url: event.request.url.clone(),
-                                    method: event.request.method.clone(),
-                                    status: None,
-                                    status_text: None,
-                                    redirect_url: None,
-                                    started_unix_ms: *event.wall_time.inner() * 1000.0,
-                                    elapsed_ms: None,
-                                    transfer_bytes: None,
-                                    mime_type: None,
-                                    error_text: None,
-                                },
-                                started_monotonic_ms,
-                            ),
-                        );
+                        redirected.transfer_bytes =
+                            Some(response.encoded_data_length.max(0.0) as u64);
+                        task_recorder.record(redirected).await;
                     }
-                    event = responses.next() => {
-                        let Some(event) = event else { break };
-                        let id = event.request_id.inner().to_owned();
-                        if let Some((entry, _)) = pending.get_mut(&id) {
-                            entry.status = Some(event.response.status as u16);
+                    if pending.len() >= 512 && !pending.contains_key(&id) {
+                        if !pending_limit_reported {
+                            tracing::warn!("HAR pending request limit reached; request omitted");
+                            pending_limit_reported = true;
+                        }
+                        continue;
+                    }
+                    pending_limit_reported = false;
+                    let started_unix_ms = *event.wall_time.inner() * 1000.0;
+                    let url = if task_recorder.exports_request(started_unix_ms) {
+                        event.request.url.clone()
+                    } else {
+                        crate::har::diagnostic_url(&event.request.url).unwrap_or_default()
+                    };
+                    pending.insert(
+                        id,
+                        (
+                            crate::HarEntry {
+                                url,
+                                method: event.request.method.clone(),
+                                status: None,
+                                status_text: None,
+                                redirect_url: None,
+                                started_unix_ms,
+                                elapsed_ms: None,
+                                transfer_bytes: None,
+                                mime_type: None,
+                                error_text: None,
+                            },
+                            started_monotonic_ms,
+                        ),
+                    );
+                } else if let Some(event) = event.as_any().downcast_ref::<EventResponseReceived>() {
+                    let id = event.request_id.inner().to_owned();
+                    if let Some((entry, _)) = pending.get_mut(&id) {
+                        entry.status = Some(event.response.status as u16);
+                        if task_recorder.exports_request(entry.started_unix_ms) {
                             entry.status_text = Some(event.response.status_text.clone());
                             entry.mime_type = Some(event.response.mime_type.clone());
                         }
                     }
-                    event = finished.next() => {
-                        let Some(event) = event else { break };
-                        let id = event.request_id.inner().to_owned();
-                        if let Some((mut entry, started_monotonic_ms)) = pending.remove(&id) {
-                            let finished_monotonic_ms = *event.timestamp.inner() * 1000.0;
-                            entry.elapsed_ms = (started_monotonic_ms.is_finite()
-                                && finished_monotonic_ms.is_finite())
-                            .then(|| (finished_monotonic_ms - started_monotonic_ms).max(0.0));
-                            entry.transfer_bytes = Some(event.encoded_data_length as u64);
-                            task_recorder.record(entry).await;
-                        }
+                } else if let Some(event) = event.as_any().downcast_ref::<EventLoadingFinished>() {
+                    let id = event.request_id.inner().to_owned();
+                    if let Some((mut entry, started_monotonic_ms)) = pending.remove(&id) {
+                        let finished_monotonic_ms = *event.timestamp.inner() * 1000.0;
+                        entry.elapsed_ms = (started_monotonic_ms.is_finite()
+                            && finished_monotonic_ms.is_finite())
+                        .then(|| (finished_monotonic_ms - started_monotonic_ms).max(0.0));
+                        entry.transfer_bytes = Some(event.encoded_data_length as u64);
+                        task_recorder.record(entry).await;
                     }
-                    event = failed.next() => {
-                        let Some(event) = event else { break };
-                        let id = event.request_id.inner().to_owned();
-                        if let Some((mut entry, started_monotonic_ms)) = pending.remove(&id) {
-                            let failed_monotonic_ms = *event.timestamp.inner() * 1000.0;
-                            entry.elapsed_ms = (started_monotonic_ms.is_finite()
-                                && failed_monotonic_ms.is_finite())
-                            .then(|| (failed_monotonic_ms - started_monotonic_ms).max(0.0));
+                } else if let Some(event) = event.as_any().downcast_ref::<EventLoadingFailed>() {
+                    let id = event.request_id.inner().to_owned();
+                    if let Some((mut entry, started_monotonic_ms)) = pending.remove(&id) {
+                        let failed_monotonic_ms = *event.timestamp.inner() * 1000.0;
+                        entry.elapsed_ms = (started_monotonic_ms.is_finite()
+                            && failed_monotonic_ms.is_finite())
+                        .then(|| (failed_monotonic_ms - started_monotonic_ms).max(0.0));
+                        if task_recorder.exports_request(entry.started_unix_ms) {
                             entry.error_text = Some(event.error_text.clone());
-                            task_recorder.record(entry).await;
                         }
+                        task_recorder.record(entry).await;
                     }
                 }
             }
+            task_recorder.pending.write().await.clear();
         });
         recorders.insert(page_id.clone(), recorder.clone());
         tasks.insert(page_id.clone(), task);
-        Ok((recorder, true))
+        Ok(recorder)
     }
 
     async fn resolve_target(
@@ -4072,6 +4072,16 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
         value: &str,
         clear_first: bool,
     ) -> Result<(), CommandError> {
+        if value.contains(['\r', '\n']) {
+            let multiline = prepared
+                .resolved
+                .eval(
+                    &prepared.page,
+                    crate::control_action_fill::MULTILINE_CONTROL_SCRIPT,
+                )
+                .await?;
+            crate::control_action_fill::reject_single_line_newline(value, multiline)?;
+        }
         clear_way_to_field(prepared).await?;
         if crate::SessionSettings::humanization_enabled(self) {
             self.humanized_type_text(&prepared.page, &prepared.resolved, value, clear_first)
@@ -4097,6 +4107,21 @@ impl crate::control_action_fill::ControlActionAdapter for ChromiumWorker {
             .set_checked(&prepared.page, checked)
             .await?;
         Ok(())
+    }
+
+    async fn native_options(
+        &self,
+        _page_id: &PageId,
+        prepared: &ChromiumPreparedControl,
+        _target: &FormControlTarget,
+    ) -> Result<Vec<types::FormOption>, CommandError> {
+        prepared
+            .resolved
+            .eval(
+                &prepared.page,
+                crate::control_action_fill::NATIVE_SELECT_OPTIONS,
+            )
+            .await
     }
 
     async fn select_one(
@@ -4264,14 +4289,33 @@ impl crate::EventsEngine for ChromiumWorker {
         self.page_health.take_new(page_id)
     }
 
+    async fn watch_network_activity(&self, page_id: &PageId) {
+        let _ = self.ensure_har_collector(page_id).await;
+    }
+
+    async fn network_activity(&self, page_id: &PageId, since_unix_ms: f64) -> Option<Evidence> {
+        let recorder = self.har_recorders.lock().await.get(page_id).cloned()?;
+        let pending = recorder.pending.read().await;
+        Some(
+            recorder
+                .activity(
+                    None,
+                    pending.values().map(|(entry, _)| entry),
+                    since_unix_ms,
+                )
+                .await,
+        )
+    }
+
     async fn network_log(
         &self,
         page_id: &PageId,
         command: &types::NetworkLogCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
-        let (recorder, attached_fresh) = self.ensure_har_collector(page_id).await?;
-        let entries = recorder.take(command.clear).await;
+        let recorder = self.ensure_har_collector(page_id).await?;
+        let (since, recording_started) = recorder.start_export();
+        let entries = recorder.take_since(command.clear, since).await;
         let page_url = page.url().await.ok().flatten().unwrap_or_default();
         let document = crate::har::har_document(&entries, &page_url);
         let bytes = serde_json::to_vec(&document)
@@ -4295,7 +4339,7 @@ impl crate::EventsEngine for ChromiumWorker {
             sha256: record.sha256,
             entries: entries.len() as u32,
         }];
-        if attached_fresh {
+        if recording_started {
             evidence.push(Evidence::Configuration {
                 name: "networkRecordingStarted".into(),
                 value: "true".into(),

@@ -84,6 +84,7 @@ function evidenceFixtures(): Evidence[] {
     { kind: "inspection", selector: null, url: "https://example.test/", title: "Example", text: "body", html: null, pageDerived: true },
     { kind: "inspection", selector: null, url: "https://example.test/", title: "Example", text: "body", html: null, truncated: true, pageDerived: true },
     { kind: "submitSettlement", outcome: "settled" },
+    { kind: "networkActivity", requests: [{ method: "POST", url: "https://example.test/form", status: 428, pending: false }], pageDerived: true },
     { kind: "element", selector: "#save", text: null },
     { kind: "upload", selector: "input", paths: ["/tmp/a"] },
     { kind: "upload", selector: "input", paths: ["/tmp/a"], sha256: [SHA] },
@@ -168,7 +169,7 @@ test("evidence fixtures cover every Rust wire variant and field", () => {
     const expected = ["kind", ...fields.map((field) => field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()))].sort();
     const fixtures = evidenceFixtures().filter((evidence) => evidence.kind === kind);
     if (fixtures.some((evidence) => "pageDerived" in evidence)) {
-      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "keyPress", "structuredExtraction", "outcomeReading", "pageHealth"].includes(kind));
+      assert.ok(["inspection", "accessibilitySnapshot", "formSnapshot", "keyPress", "structuredExtraction", "outcomeReading", "pageHealth", "networkActivity"].includes(kind));
       assert.ok(fixtures.every((evidence) => !("pageDerived" in evidence) || evidence.pageDerived === true));
     }
     // pageDerived is additive transport provenance, not a Rust enum field.
@@ -217,10 +218,11 @@ test("deep validators accept every exact public response variant", () => {
   assert.equal(isSessionState({ id: ID, profile: "default", proxy: null, page_ids: [ID_2], created_at: TIME, last_used_at: TIME, execution_policy: { javascriptEvaluation: false, visionAssist: false, fingerprint: false, humanize: false, passwordManager: false, headless: true, pageErrors: true } }), true);
   assert.equal(isPageState({ id: ID, session_id: ID_2, url: null, mode: "Document", ready_state: "complete", pending_requests: 0 }), true);
 
-  assert.equal(new Set(evidenceFixtures().map((evidence) => evidence.kind)).size, 36);
+  assert.equal(new Set(evidenceFixtures().map((evidence) => evidence.kind)).size, 37);
   for (const evidence of evidenceFixtures()) {
     assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [evidence] }), true, JSON.stringify(evidence));
   }
+  assert.equal(isCommandOutcome({ status: "completed", commandId: ID, evidence: [{ kind: "wait", condition: { kind: "delay", durationMs: 35 }, elapsedMs: 36, observations: 0 }] }), true);
   const commandError = { code: "internal", message: "x", layer: "workflow", retryable: false };
   for (const outcome of [
     { status: "retryableFailure", commandId: ID, error: commandError },
