@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Release binaries build with the default release profile, and the macOS x64 archive is cross-built on arm64.
+
 ## 0.30.0 - 2026-12-29
 
 ### Changed

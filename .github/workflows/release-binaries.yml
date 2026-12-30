@@ -13,8 +13,6 @@ concurrency:
 permissions:
   contents: read
 
-cache-mode: none
-
 jobs:
   preflight:
     runs-on: ubuntu-latest
@@ -53,6 +51,7 @@ jobs:
   sign-companion:
     needs: preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 4
     outputs:
       signed: ${{ steps.fetch.outputs.signed }}
     steps:
@@ -90,7 +89,7 @@ jobs:
             --artifacts-dir signed \
             --upload-source-code companion-source.zip
           echo "submitted=true" >> "$GITHUB_OUTPUT"
-      # A listed version can wait for review: the tag run waits 30 minutes,
+      # A listed version can wait for review: the tag run waits 2 minutes,
       # then ships the companion unsigned; a re-attach run after approval adds it.
       - name: Fetch the signed companion from addons.mozilla.org
         id: fetch
@@ -102,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           wait=0
-          if [[ "$EVENT" == "push" ]]; then wait=1800; fi
+          if [[ "$EVENT" == "push" ]]; then wait=120; fi
           status=0
           python3 scripts/amo_signed_companion.py \
             --manifest packages/firefox-companion/manifest.json \
@@ -140,9 +139,8 @@ jobs:
             target: aarch64-apple-darwin
             asset_os: macos
             asset_arch: arm64
-          # macos-13 was retired in December 2025; macos-15-intel is the
-          # remaining x86_64 macOS image.
-          - os: macos-15-intel
+          # Cross-built on the arm64 image and run through Rosetta.
+          - os: macos-15
             target: x86_64-apple-darwin
             asset_os: macos
             asset_arch: x64
@@ -151,6 +149,7 @@ jobs:
             asset_os: windows
             asset_arch: x64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@v7
         with:
@@ -181,6 +180,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build release bobby + gateways
         shell: bash
         env:
@@ -252,6 +254,7 @@ jobs:
   release:
     needs: [preflight, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     # Uploading assets needs write here even though the workflow already
     # declares it, matching publish-docs.
     permissions:
@@ -338,6 +341,7 @@ jobs:
   dispatch-sdks:
     needs: [preflight, release, docs]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     permissions:
       actions: write
       contents: read

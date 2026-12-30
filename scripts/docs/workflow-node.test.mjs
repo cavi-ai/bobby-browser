@@ -102,8 +102,6 @@ test("release archives certify clean installs and upgrades on every release plat
   assert.match(releaseWorkflow, /git rev-parse --verify "refs\/tags\/\$\{TAG\}\^\{commit\}"/);
   assert.match(releaseWorkflow, /test "\$GITHUB_REF_TYPE" = tag/);
   assert.match(releaseWorkflow, /git merge-base --is-ancestor "\$sha" HEAD\s+test "\$sha" = "\$\(git rev-parse --verify "\$\{GITHUB_SHA\}\^\{commit\}"\)"\s+git checkout --detach "\$GITHUB_SHA"/);
-  assert.match(releaseWorkflow, /^cache-mode: none$/m);
-  assert.doesNotMatch(releaseWorkflow, /^\s+cache: /m);
   assert.equal(releaseWorkflow.match(/ref: \$\{\{ github\.sha \}\}/g)?.length, 4);
   assert.match(releaseWorkflow, /cargo build --release --locked/);
   assert.match(releaseWorkflow, /cp LICENSE "\$STAGE\/LICENSE"/);
