@@ -826,7 +826,7 @@ async fn workflow_start_returns_initial_state_without_a_second_observation() {
         live.probe
             .last_accessibility_max_nodes
             .load(std::sync::atomic::Ordering::SeqCst),
-        256
+        48
     );
     assert!(
         result["postState"]["observationOutcome"]["evidence"]

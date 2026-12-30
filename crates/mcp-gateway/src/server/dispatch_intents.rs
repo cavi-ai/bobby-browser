@@ -893,7 +893,7 @@ mod tests {
                 "condition": {"kind": "document", "ready": "commit"},
                 "timeoutMs": 1000
             }),
-            "autoCheckpoint" | "boundary" | "reSubmit" | "screenshot" => json!(true),
+            "autoCheckpoint" | "boundary" | "reSubmit" | "screenshot" | "fileOnly" => json!(true),
             "condition" => json!({"kind": "document", "ready": "commit"}),
             "timeoutMs" | "targetWaitMs" => json!(1000),
             other => panic!(

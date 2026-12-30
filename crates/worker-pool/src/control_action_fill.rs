@@ -675,6 +675,7 @@ mod tests {
         dispatched: AtomicBool,
         kind: FormControlKind,
         operations: Vec<FormControlOperation>,
+        options: Vec<types::FormOption>,
         before: FormControlState,
         after: FormControlState,
         committed: Option<Vec<String>>,
@@ -689,6 +690,7 @@ mod tests {
                 dispatched: AtomicBool::new(false),
                 kind: FormControlKind::Text,
                 operations: vec![FormControlOperation::SetText, FormControlOperation::Clear],
+                options: Vec::new(),
                 before: FormControlState::Text {
                     value: before.into(),
                 },
@@ -722,7 +724,7 @@ mod tests {
                     message: None,
                     described_by: Vec::new(),
                 },
-                options: Vec::new(),
+                options: self.options.clone(),
                 supported_operations: self.operations.clone(),
             }
         }
@@ -1060,6 +1062,13 @@ mod tests {
         let mut adapter = FakeAdapter::text("", "");
         adapter.kind = FormControlKind::SelectOne;
         adapter.operations = vec![FormControlOperation::SelectOne];
+        adapter.options = vec![types::FormOption {
+            value: "us".into(),
+            label: "United States".into(),
+            disabled: false,
+            selected: true,
+            group_label: None,
+        }];
         adapter.before = FormControlState::Selection {
             values: vec!["us".into()],
         };

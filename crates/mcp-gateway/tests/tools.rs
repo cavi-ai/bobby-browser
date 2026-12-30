@@ -923,7 +923,7 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
     let evidence_variants = recover_schema["$defs"]["Evidence"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(evidence_variants.len(), 36, "{evidence_variants:?}");
+    assert_eq!(evidence_variants.len(), 37, "{evidence_variants:?}");
     let evidence_kinds = evidence_variants
         .iter()
         .map(|variant| variant["properties"]["kind"]["const"].as_str().unwrap())
@@ -949,6 +949,10 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
     assert!(evidence_kinds.contains(&"extraction"), "{evidence_kinds:?}");
     assert!(
         evidence_kinds.contains(&"submitSettlement"),
+        "{evidence_kinds:?}"
+    );
+    assert!(
+        evidence_kinds.contains(&"networkActivity"),
         "{evidence_kinds:?}"
     );
 

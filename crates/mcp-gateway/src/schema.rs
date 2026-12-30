@@ -326,7 +326,7 @@ pub(crate) fn intent_complete_form_schema() -> (Value, Vec<&'static str>) {
             "fields":nonempty_array(field, MAX_COLLECTION_ITEMS),
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
             "screenshot":{"type":"boolean"},
-            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         })),
         intent_required(&["purpose", "fields"]),
     )
@@ -406,7 +406,7 @@ pub(crate) fn intent_submit_and_verify_schema() -> (Value, Vec<&'static str>) {
             "autoCheckpoint":{"type":"boolean"},
             "reSubmit":{"type":"boolean","description":"Submit again despite boundaryAlreadyExecuted."},
             "screenshot":{"type":"boolean"},
-            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         })),
         intent_required(&["purpose"]),
     )
@@ -570,7 +570,7 @@ pub(crate) fn recovery_status_schema() -> (Value, Vec<&'static str>) {
             "workflowId":id(),
             "sessionId":id(),
             "limit":{"type":"integer","minimum":1,"maximum":MAX_RECOVERABLE_WORKFLOWS},
-            "summary":{"type":"boolean","description":"Return checkpoint and receipt status without retained evidence."}
+            "summary":{"type":"boolean","description":"Checkpoint and receipt status only."}
         }),
         vec![],
     )
@@ -594,9 +594,9 @@ pub(crate) fn screenshot_schema() -> (Value, Vec<&'static str>) {
             "sessionId": id(),
             "pageId": id(),
             "mode": {"$ref":"#/$defs/ScreenshotMode"},
-            "maxEdge": {"type":"integer","minimum":1,"description":"Shrink the stored image so its longest side is at most this many pixels."},
+            "maxEdge": {"type":"integer","minimum":1,"description":"Maximum long edge in pixels."},
             "saveAs": string(1, 4096),
-            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
+            "fileOnly":{"type":"boolean","description":"Screenshot links only."}
         }),
         vec!["sessionId", "pageId"],
     )
@@ -4301,7 +4301,10 @@ mod tests {
     #[test]
     fn workflow_contract_schemas_bound_inputs_and_define_object_outputs() {
         let start = tool_schema("workflow_start");
-        assert_eq!(start["required"], json!([]));
+        assert_eq!(start["required"], json!(["profile"]));
+        assert_eq!(start["properties"]["profile"]["maxLength"], 128);
+        assert!(!accepts(&start, &json!({})));
+        assert!(accepts(&start, &json!({"profile":"default"})));
         assert_eq!(start["properties"]["url"]["maxLength"], MAX_URL_BYTES);
 
         let observe = tool_schema("workflow_observe");
@@ -4445,22 +4448,25 @@ mod tests {
     #[test]
     fn workflow_scope_branches_declare_business_properties_once_at_the_parent() {
         // Relation checks must leave the complete object visible to clients.
-        for (name, business_property) in [
-            ("navigate", "url"),
-            ("intent_fill", "value"),
-            ("wait_for", "condition"),
+        for (name, business_property, required) in [
+            ("navigate", "url", true),
+            ("intent_fill", "value", true),
+            ("wait_for", "condition", false),
+            ("wait_for", "durationMs", false),
+            ("wait_for", "timeoutMs", false),
         ] {
             let schema = advertised_tool_schema(name);
             assert!(
                 schema["properties"][business_property].is_object(),
                 "{name} declares {business_property} at the parent"
             );
-            assert!(
+            assert_eq!(
                 schema["required"]
                     .as_array()
                     .expect("required array")
                     .contains(&json!(business_property)),
-                "{name} keeps {business_property} required at the parent"
+                required,
+                "{name} has the expected parent requirement for {business_property}"
             );
             assert!(
                 schema["dependentSchemas"]["workflowHandle"]["properties"]
@@ -4469,6 +4475,19 @@ mod tests {
                 "{name} branch restates {business_property}, duplicating the parent schema"
             );
         }
+        let wait = advertised_tool_schema("wait_for");
+        assert!(accepts(
+            &wait,
+            &json!({
+                "workflowHandle":"wf_0123456789abcdef0123456789abcdef",
+                "condition":{"kind":"document","ready":"interactive"},
+                "timeoutMs":1000
+            }),
+        ));
+        assert!(accepts(
+            &wait,
+            &json!({"workflowHandle":"wf_0123456789abcdef0123456789abcdef","durationMs":10}),
+        ));
     }
 
     #[test]
