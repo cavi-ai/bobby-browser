@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-29
+
 ### Changed
 
 - MCP tool text is a lean copy of `structuredContent` by default; `evidenceDetail: "full"` returns the whole JSON.
