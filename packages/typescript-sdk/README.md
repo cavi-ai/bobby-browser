@@ -98,7 +98,8 @@ role/name pairs.
 
 | Method | Purpose |
 |---|---|
-| `runtimeInfo` / `runtimeInfoForEngine` | Runtime capability and health information, for every engine or one |
+| `runtimeInfo` | Runtime-wide capabilities, health, and counters |
+| `runtimeInfoForEngine` | Capabilities scoped to one engine, with runtime-wide health and counters |
 | `createSession` / `listSessions` / `deleteSession` | Session lifecycle |
 | `sessionCapabilities` | Which features an owned session can use now, and why not |
 | `openPage` | Open a page in an owned session |

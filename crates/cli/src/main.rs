@@ -2874,8 +2874,10 @@ fn recheck_descriptor(
     interval: Duration,
 ) {
     let identity = |path: &Path| {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        let handle = same_file::Handle::from_file(file).ok()?;
+        Some((handle, metadata.modified().ok()?, metadata.len()))
     };
     let mut seen = identity(&path);
     std::thread::spawn(move || {
@@ -3515,6 +3517,47 @@ model = "mlx-community/example-selected"
         tokio::time::timeout(Duration::from_secs(5), changes.changed())
             .await
             .expect("the recheck must report the new descriptor")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_replacement_with_matching_metadata_is_reported_without_a_file_event() {
+        let root = tempfile::tempdir().unwrap();
+        let descriptor = root.path().join("descriptor.json");
+        let pending = root.path().join("pending.json");
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (path, port) in [(&descriptor, 4010), (&pending, 4011)] {
+            let file = std::fs::File::create(path).unwrap();
+            serde_json::to_writer(
+                &file,
+                &NativeHostDescriptor {
+                    endpoint: format!("ws://127.0.0.1:{port}/v1/companion"),
+                    pairing_code: "pairing-code".into(),
+                    ownership_id: "owner".into(),
+                },
+            )
+            .unwrap();
+            file.set_modified(modified).unwrap();
+        }
+        let original = std::fs::metadata(&descriptor).unwrap();
+        let (changed, mut changes) = tokio::sync::watch::channel(0_u64);
+        recheck_descriptor(
+            descriptor.clone(),
+            std::sync::Arc::new(changed),
+            Duration::from_millis(20),
+        );
+
+        std::fs::rename(pending, &descriptor).unwrap();
+        let replacement = std::fs::metadata(&descriptor).unwrap();
+        assert_eq!(original.len(), replacement.len());
+        assert_eq!(
+            original.modified().unwrap(),
+            replacement.modified().unwrap()
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the recheck must report the replaced descriptor")
             .unwrap();
     }
 
