@@ -33,16 +33,17 @@ brew install cavi-ai/tap/bobby-browser
 
 **Release archive.** Download `bobby-browser-<version>-<os>-<arch>.tar.gz` (`.zip` on Windows) from the GitHub Releases page, with `<os>` one of `linux`, `macos`, `windows` and `<arch>` one of `x64`, `arm64`. Each archive holds `bobby`, `mcp-gateway` and `acp-gateway`. Put them on your `PATH`.
 
-**Source.** Requires the Rust toolchain pinned in `rust-toolchain.toml`, plus Node 24 and pnpm for the Firefox companion.
+**Source.** Requires the Rust toolchain pinned in `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/cavi-ai/bobby-browser.git
 cd bobby-browser
-pnpm install
 make install
 ```
 
-`make install` builds `bobby`, `mcp-gateway` and `acp-gateway` in release mode, builds the companion extension, and runs `bobby install`. That puts the binaries on `PATH`, installs the companion, wires your agent host and creates a credential if none exists. It shows the checklist in a terminal and runs `bobby install --yes` without one. `make install RESTART=1` also stops the running runtime. `make cli` installs only the three binaries, and `make firefox` installs only the companion.
+`make install` puts `bobby`, `mcp-gateway` and `acp-gateway` on `PATH`. Use `make upgrade` after updating the checkout. Both targets use the same binary installer and preserve runtime settings, agent host entries, Firefox settings, and credentials. A running owner stays active. Use `make upgrade RESTART=1` to stop it so the next agent connection picks up the new build.
+
+For first-time setup from source, install Node 24 and pnpm, run `pnpm install`, then run `make setup` to build the Firefox companion and open the setup checklist. In a noninteractive shell, `make setup` applies the onboarding defaults. `make firefox` installs the companion on its own.
 
 ## Wire up your host
 
