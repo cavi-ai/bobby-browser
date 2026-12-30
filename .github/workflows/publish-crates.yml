@@ -28,6 +28,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Named in the crates.io trusted publisher for `bobby-browser-client`
     # (cavi-ai / bobby-browser, workflow `publish-crates.yml`, environment
     # `crates`): renaming this file or the environment stops publishing.

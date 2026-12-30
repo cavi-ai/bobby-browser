@@ -32,7 +32,7 @@ concurrency:
 jobs:
   publish:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 10
     env:
       TAG: ${{ inputs.tag }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
