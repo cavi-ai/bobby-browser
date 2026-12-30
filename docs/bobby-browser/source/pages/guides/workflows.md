@@ -8,7 +8,7 @@ A workflow file is a named list of MCP tool calls that `workflow_run` runs in on
 
 ## Where files live
 
-bobby reads `<name>.json` files from `<config dir>/workflows` and then from each directory in `[mcp].workflow_dirs`. A relative directory is resolved against the directory that holds `config.toml`. When two directories hold the same name, the first one wins.
+bobby reads `<name>.json` files from the directory `BOBBY_WORKFLOW_DIR` names when it is set, then from `<config dir>/workflows`, and then from each directory in `[mcp].workflow_dirs`. A relative directory is resolved against the directory that holds `config.toml`. When two directories hold the same name, the first one wins.
 
 ```toml
 [mcp]

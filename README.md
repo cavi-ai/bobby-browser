@@ -73,6 +73,8 @@ After an upgrade, restart the running runtime to activate the new build. See [in
 
 [Workflow files](docs/bobby-browser/source/pages/guides/workflows.md) support inputs, conditions, repeated steps and outputs. A stopped file workflow can continue from a reached step on the same connection, reusing its earlier recorded results.
 
+[Testing an app](docs/bobby-browser/source/pages/guides/e2e-testing.md) runs a web app in a windowless session, reports console errors and failed requests on each step, and saves the passing flow as a workflow file that `bobby workflow run` replays from the shell.
+
 [Events and recovery](docs/bobby-browser/source/pages/guides/events-recovery.md) cover durable checkpoints and resume, restart or reconciliation decisions after an interruption.
 
 [Scoped callers](docs/bobby-browser/source/pages/concepts/multi-principal.md) let one runtime serve multiple agents and applications with separate sessions, pages and request quotas.

@@ -98,13 +98,17 @@ role/name pairs.
 
 | Method | Purpose |
 |---|---|
-| `runtimeInfo` | Runtime capability and health information |
+| `runtimeInfo` / `runtimeInfoForEngine` | Runtime capability and health information, for every engine or one |
 | `createSession` / `listSessions` / `deleteSession` | Session lifecycle |
+| `sessionCapabilities` | Which features an owned session can use now, and why not |
 | `openPage` | Open a page in an owned session |
 | `formSnapshot` | Read a page's form controls without mutating it |
 | `submit` | Submit a `CommandEnvelope`, primitive or intent |
+| `workflowRun` | Run a named workflow, or resume a stopped file workflow |
+| `contextAsk` / `contextNeighbors` / `contextSite` | Read site memory |
 | `checkpoint` / `recoveryStatus` / `recover` | Workflow checkpoint and recovery |
 | `events` | Async-iterate retained events from a cursor |
+| `submitJob` / `jobStatus` / `cancelJob` / `resolveJob` | Scheduler jobs |
 | `issuePrincipal` / `revokePrincipal` | Issue and revoke scoped principals |
 | `artifact` | Stream a digest-verified artifact |
 

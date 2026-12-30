@@ -5,6 +5,8 @@
 - `issuePrincipal()` and `revokePrincipal()` issue and revoke scoped principals.
 - `pressKey` command and `keyPress` evidence.
 - `ExecutionPolicy` takes `headless` and `pageErrors`; `pageHealth` command and evidence and the `all` wait condition.
+- `workflowRun()` runs a named workflow through `POST /v1/workflows/run`; `runId` and `from` resume a stopped file workflow.
+- `TargetSpec` takes `snapshotRef`.
 
 ## 0.29.1
 

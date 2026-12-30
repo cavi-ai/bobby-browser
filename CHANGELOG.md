@@ -26,6 +26,7 @@
 - Accessibility snapshots emit `snapshotRef` values that `target.snapshotRef` can reuse.
 - Command journal records carry `bobbyVersion`, the version that wrote them, with the commit in release-profile builds from a checkout. Records without it predate this release and stay readable.
 - The command journal keeps one `toolCall` record per MCP tool call, including rejected calls, site memory lookups and `toolset_select`, with its duration and result size but no arguments or page content.
+- `BOBBY_WORKFLOW_DIR` names a workflow directory that is read before `<config dir>/workflows`.
 
 ### Fixed
 
@@ -48,6 +49,9 @@
 - A command that loses its browser says when the relaunched page could not be reloaded or the session policy could not be applied, and a read is not replayed onto a page that failed to reload.
 - Firefox logs a warning naming the persona overrides the browser refused.
 - Choosing WebKit as a session engine fails with a message naming the engines that have a worker.
+- Chromium page settlement ignores a number that keeps counting on a page with no heading, form, link or control.
+- A `RuntimeInterface` that does not implement `authorize_operation` refuses the operation with `unsupportedOperation` instead of allowing it.
+- The Firefox native host follows a replaced runtime descriptor within a second when the operating system delivers no file event for it.
 
 ## 0.29.1 - 2026-12-21
 

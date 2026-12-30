@@ -2842,12 +2842,15 @@ fn follow_native_host_descriptor(
             .ok_or_else(|| anyhow::anyhow!("descriptor has no filename"))?,
     );
     let (changed, changes) = tokio::sync::watch::channel(0_u64);
+    let changed = std::sync::Arc::new(changed);
+    let notified = std::sync::Arc::clone(&changed);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok_and(|event| descriptor_event_requires_refresh(&event, &watched_path)) {
-            changed.send_modify(|version| *version = version.wrapping_add(1));
+            notified.send_modify(|version| *version = version.wrapping_add(1));
         }
     })?;
     watcher.watch(&parent, notify::RecursiveMode::NonRecursive)?;
+    recheck_descriptor(path.clone(), changed, DESCRIPTOR_RECHECK);
     let watcher = std::sync::Mutex::new(watcher);
     Ok(config.with_config_refresh(changes, move || {
         let _keep_watcher_alive = &watcher;
@@ -2858,6 +2861,33 @@ fn follow_native_host_descriptor(
                 .with_ownership_id(descriptor.ownership_id),
         )
     }))
+}
+
+/// How often the descriptor is compared while the file watcher stays silent.
+const DESCRIPTOR_RECHECK: Duration = Duration::from_secs(1);
+
+/// File events can be dropped under load, so a descriptor change the watcher
+/// missed is still reported within `interval`. Ends when no receiver is left.
+fn recheck_descriptor(
+    path: PathBuf,
+    changed: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    interval: Duration,
+) {
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    };
+    let mut seen = identity(&path);
+    std::thread::spawn(move || {
+        while !changed.is_closed() {
+            std::thread::sleep(interval);
+            let current = identity(&path);
+            if current != seen {
+                seen = current;
+                changed.send_modify(|version| *version = version.wrapping_add(1));
+            }
+        }
+    });
 }
 
 fn descriptor_event_requires_refresh(event: &notify::Event, path: &Path) -> bool {
@@ -3469,6 +3499,23 @@ model = "mlx-community/example-selected"
         );
         drop(extension);
         host.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_change_is_reported_without_a_file_event() {
+        let root = tempfile::tempdir().unwrap();
+        let descriptor = root.path().join("descriptor.json");
+        let (changed, mut changes) = tokio::sync::watch::channel(0_u64);
+        recheck_descriptor(
+            descriptor.clone(),
+            std::sync::Arc::new(changed),
+            Duration::from_millis(20),
+        );
+        std::fs::write(&descriptor, b"{}").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the recheck must report the new descriptor")
+            .unwrap();
     }
 
     #[tokio::test]
