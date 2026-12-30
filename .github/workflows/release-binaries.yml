@@ -62,6 +62,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
+          cache: pnpm
       - name: Build Firefox companion bundle
         run: |
           pnpm install --frozen-lockfile
@@ -162,6 +163,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
+          cache: pnpm
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
