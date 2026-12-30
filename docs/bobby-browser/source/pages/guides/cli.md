@@ -202,5 +202,6 @@ bobby vision solve --purpose "solve the challenge" --session <id> --page <id>
 | `AUTOMATION_RUNTIME_TOKEN` | Client bearer for SDKs and curl |
 | `AUTOMATION_RUNTIME_BROWSER_SELECTION` | JSON engine selection, overriding the paired profile |
 | `BOBBY_MCP_TOOLSET` | Starting MCP toolset, overriding `[mcp] startup_toolset` |
+| `BOBBY_WORKFLOW_DIR` | Workflow directory read before `<config dir>/workflows` |
 | `BOBBY_CHROME_EXECUTABLE` | Chromium binary to use |
 | `BOBBY_OPENSHELL_SECRETS_DIR` | Directory for per-sandbox OpenShell environment files |

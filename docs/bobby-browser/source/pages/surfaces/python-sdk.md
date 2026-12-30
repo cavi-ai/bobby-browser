@@ -44,6 +44,7 @@ Responses are limited to 64 MiB before parsing. Raise it up to 256 MiB with `max
 | `events(cursor, options=None, *, limit=100, max_transport_retries=2, retry_delay_ms=50)` | `GET /v1/events`. Synchronous iterator over events after `cursor` |
 | `create_session(input, options=None)` | `POST /v1/sessions` |
 | `read_session(session_id=None)` | `GET /v1/sessions`. With an ID it filters the list and raises if nothing matches |
+| `session_capabilities(session_id)` | `GET /v1/sessions/{session}/capabilities` |
 | `delete_session(session_id)` | `DELETE /v1/sessions/{id}` |
 | `open_page(input, options=None)` | `POST /v1/pages` |
 | `read_page(session_id, page_id, max_controls=None)` | `GET /v1/sessions/{session}/pages/{page}/forms` |
