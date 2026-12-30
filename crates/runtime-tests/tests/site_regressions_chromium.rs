@@ -21,7 +21,7 @@ macro_rules! chromium_cases {
 cases::every_case!(
     chromium_cases,
     submit_verifies_static_text_and_reports_unsettled_requests,
-    enter_code_verifies_a_confirmation_url_after_http_428,
+    enter_code_requires_the_requested_state_after_http_428,
     form_widgets_keep_verified_values,
     iframe_screenshots_are_clipped_and_can_be_file_only,
     form_snapshot_lists_a_form_inside_a_frame_from_another_site,

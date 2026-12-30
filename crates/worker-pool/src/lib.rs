@@ -90,7 +90,7 @@ pub use skill_adapter::{
     CHROMIUM_PRODUCTION_SKILL_PROFILE_VERSION, FIREFOX_PRODUCTION_SKILL_PROFILE_VERSION,
     PRODUCTION_SKILL_CAPABILITIES,
 };
-pub use targeting::validate_target_spec;
+pub use targeting::{clip_screenshot_polygon, validate_target_spec};
 
 /// A text action whose role-less target also matches the text box's wrappers
 /// means the text box: the target narrowed to it.

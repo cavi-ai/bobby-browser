@@ -384,11 +384,12 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
         let context = self.context(page_id).await.ok()?;
         let contexts = [context];
         let pending = self.har_pending.read().await;
-        let pending = pending.values().filter_map(|(owner, entry)| {
-            owner
+        let pending = pending.values().filter_map(|request| {
+            request
+                .top_context
                 .as_ref()
                 .is_some_and(|owner| contexts.contains(owner))
-                .then_some(entry)
+                .then_some(&request.entry)
         });
         Some(
             self.har_recorder

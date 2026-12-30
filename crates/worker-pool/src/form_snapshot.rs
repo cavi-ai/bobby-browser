@@ -1158,9 +1158,10 @@ const containerText=e=>{
      const tag = e.tagName.toLowerCase();
      const type = text(e.getAttribute('type')) || ('type' in e ? text(e.type) : null);
      const popup = text(e.getAttribute('aria-haspopup'));
-     const calendar = popup === 'dialog' && (e.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean).some(id => {
+     const dialogIds = (e.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean);
+     const calendar = popup === 'dialog' && dialogIds.some(id => {
          const dialog = e.getRootNode().getElementById?.(id) || e.ownerDocument.getElementById(id);
-         return Boolean(dialog?.querySelector('[role="grid"]'));
+         return !dialog || Boolean(dialog.querySelector('[role="grid"]'));
      });
      const identity = {
          formKey: e.form && formKeys.get(e.form) || null,

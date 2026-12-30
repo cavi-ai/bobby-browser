@@ -462,11 +462,6 @@ pub(super) async fn execute_enter_code(
     request: EnterCodeRequest<'_>,
 ) -> IntentOutcome {
     let code = request.code.normalized();
-    let original_url = if request.submit {
-        page_change::read_url(page_id, browser).await
-    } else {
-        None
-    };
     let mut run = Run {
         page_id,
         browser,
@@ -474,6 +469,22 @@ pub(super) async fn execute_enter_code(
         summary: "enterCode".into(),
         resolutions: Vec::new(),
         moved_on: false,
+    };
+    if request.expected_state.as_ref().is_some_and(|expected| {
+        matches!(expected.condition, WaitCondition::Delay { .. })
+            || matches!(&expected.condition, WaitCondition::All { conditions }
+                if conditions.iter().any(|condition| matches!(condition, WaitCondition::Delay { .. })))
+    }) {
+        return run.failed(
+            Run::error(ErrorCode::InvalidRequest, "code verification requires a page state"),
+            Vec::new(),
+            "invalidExpectedState",
+        );
+    }
+    let original_url = if request.submit && request.expected_state.is_some() {
+        page_change::read_url(page_id, browser).await
+    } else {
+        None
     };
     let step = match read_code_step(page_id, browser, Some(request.hints)).await {
         Ok(Some(step)) => step,
@@ -637,21 +648,21 @@ pub(super) async fn execute_enter_code(
                     verification = "codeAccepted";
                 }
                 Err(error) => {
-                    let destination = match (&expected.condition, original_url.as_deref()) {
-                        (WaitCondition::Text { .. }, Some(original_url)) => {
-                            run.changed_destination(original_url, expected).await
-                        }
-                        _ => None,
-                    };
-                    let Some(mut destination) = destination else {
-                        return run.rejected(request.hints, Some(error), &evidence).await;
-                    };
-                    wait_elapsed_ms = destination.iter().find_map(|item| match item {
-                        Evidence::Wait { elapsed_ms, .. } => Some(*elapsed_ms),
-                        _ => None,
-                    });
-                    evidence.append(&mut destination);
-                    verification = "codeAccepted";
+                    if let Some(url) = page_change::read_url(page_id, browser)
+                        .await
+                        .filter(|url| {
+                            original_url.as_deref().is_some_and(|original| {
+                                url.split('#').next() != original.split('#').next()
+                            })
+                        })
+                        .and_then(|url| crate::sanitize_corpus_url(&url))
+                    {
+                        evidence.push(Evidence::Configuration {
+                            name: "codeEntryDestination".into(),
+                            value: url,
+                        });
+                    }
+                    return run.rejected(request.hints, Some(error), &evidence).await;
                 }
             },
             None => {
@@ -676,58 +687,6 @@ pub(super) async fn execute_enter_code(
 }
 
 impl Run<'_> {
-    async fn changed_destination(
-        &self,
-        original_url: &str,
-        expected: &WaitForCommand,
-    ) -> Option<Vec<Evidence>> {
-        let url = page_change::read_url(self.page_id, self.browser).await?;
-        if !matches!(
-            read_code_step(self.page_id, self.browser, None).await,
-            Ok(None)
-        ) {
-            return None;
-        }
-        if let WaitCondition::Text { target, matcher } = &expected.condition {
-            let page = WaitForCommand {
-                condition: WaitCondition::Text {
-                    target: Box::new(TargetSpec {
-                        role: Some("document".into()),
-                        frame_path: target.frame_path.clone(),
-                        ..TargetSpec::default()
-                    }),
-                    matcher: matcher.clone(),
-                },
-                timeout_ms: 500,
-            };
-            if let Ok(evidence) = self.browser.wait_for(self.page_id, &page).await {
-                return Some(evidence);
-            }
-        }
-        let confirmation = url::Url::parse(&url)
-            .ok()?
-            .path_segments()?
-            .rfind(|part| !part.is_empty())
-            .is_some_and(|part| {
-                matches!(part, "confirmation" | "confirmed" | "success" | "signed-in")
-            });
-        if !confirmation || url.split('#').next() == original_url.split('#').next() {
-            return None;
-        }
-        self.browser
-            .wait_for(
-                self.page_id,
-                &WaitForCommand {
-                    condition: WaitCondition::Url {
-                        matcher: types::TextMatch::Exact(url),
-                    },
-                    timeout_ms: 1_000,
-                },
-            )
-            .await
-            .ok()
-    }
-
     /// The submitted code did not reach the expected state. When the page
     /// still asks for a code it was not accepted; hand back where to enter a
     /// new one.

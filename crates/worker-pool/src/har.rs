@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,6 +35,7 @@ pub struct HarEntry {
 pub struct HarRecorder {
     entries: RwLock<VecDeque<(Option<String>, HarEntry)>>,
     pub(crate) pending: RwLock<HashMap<String, (HarEntry, f64)>>,
+    export_started_at: OnceLock<f64>,
     capacity: usize,
 }
 
@@ -47,6 +50,7 @@ impl HarRecorder {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(capacity)),
             pending: RwLock::default(),
+            export_started_at: OnceLock::new(),
             capacity,
         }
     }
@@ -75,6 +79,49 @@ impl HarRecorder {
                 .map(|(_, entry)| entry.clone())
                 .collect()
         }
+    }
+
+    pub(crate) fn start_export(&self) -> (f64, bool) {
+        let mut started = false;
+        let since = self.export_started_at.get_or_init(|| {
+            started = true;
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                * 1000.0
+        });
+        (*since, started)
+    }
+
+    pub(crate) fn exports_request(&self, started_unix_ms: f64) -> bool {
+        self.export_started_at
+            .get()
+            .is_some_and(|since| started_unix_ms >= *since)
+    }
+
+    pub(crate) async fn take_since(&self, clear: bool, since: f64) -> Vec<HarEntry> {
+        let mut captured = Vec::new();
+        if clear {
+            self.entries.write().await.retain(|(_, entry)| {
+                if entry.started_unix_ms >= since {
+                    captured.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            captured.extend(
+                self.entries
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|(_, entry)| entry.started_unix_ms >= since)
+                    .map(|(_, entry)| entry.clone()),
+            );
+        }
+        captured
     }
 
     pub async fn activity<'a>(
@@ -109,17 +156,9 @@ impl HarRecorder {
         let requests = recent
             .into_iter()
             .filter_map(|(entry, pending)| {
-                let mut url = url::Url::parse(&entry.url).ok()?;
-                if !matches!(url.scheme(), "http" | "https") {
-                    return None;
-                }
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.set_query(None);
-                url.set_fragment(None);
                 Some(types::NetworkRequestSummary {
                     method: entry.method.clone(),
-                    url: Some(url.to_string()),
+                    url: Some(diagnostic_url(&entry.url)?),
                     status: entry.status,
                     pending,
                 })
@@ -128,6 +167,18 @@ impl HarRecorder {
             .collect();
         types::Evidence::NetworkActivity { requests }
     }
+}
+
+pub(crate) fn diagnostic_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 fn iso_8601_from_unix_ms(unix_ms: f64) -> String {

@@ -2600,11 +2600,6 @@ fn wait_conditions() -> Vec<Value> {
         &["conditions"],
     );
     leaves.push(all);
-    leaves.push(tagged_fields(
-        "delay",
-        json!({"durationMs":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_MS}}),
-        &["durationMs"],
-    ));
     leaves
 }
 
@@ -3883,6 +3878,24 @@ mod tests {
             });
             validate_tool_arguments("wait_for", &input).unwrap();
         }
+    }
+
+    #[test]
+    fn delays_are_standalone_waits_and_cannot_verify_code_entry() {
+        let scope = json!({
+            "sessionId":"10000000-0000-4000-8000-000000000001",
+            "pageId":"10000000-0000-4000-8000-000000000002",
+            "workflowId":"10000000-0000-4000-8000-000000000003"
+        });
+        let mut wait = scope.clone();
+        wait["durationMs"] = json!(10);
+        validate_tool_arguments("wait_for", &wait).unwrap();
+
+        let mut verification = scope;
+        verification["code"] = json!("123456");
+        verification["expectedState"] =
+            json!({"condition":{"kind":"delay","durationMs":10},"timeoutMs":10});
+        assert!(validate_tool_arguments("intent_enter_code", &verification).is_err());
     }
 
     #[test]

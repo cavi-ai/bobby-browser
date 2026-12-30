@@ -935,7 +935,7 @@ async fn firefox_media_emulation_rejects_print_and_unsupported_features() {
 }
 
 #[tokio::test]
-async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
+async fn firefox_element_screenshot_requires_an_owned_page() {
     let bidi = FakeBidi::new(vec![]);
     let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
     let before = bidi.calls.lock().await.len();
@@ -954,13 +954,13 @@ async fn typed_capture_domain_preserves_firefox_unsupported_mode() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::NotFound);
     assert_eq!(error.layer, ErrorLayer::Driver);
     assert!(!error.retryable);
     assert_eq!(
         bidi.calls.lock().await.len(),
         before,
-        "unsupported capture must not contact the page"
+        "capture must not contact an unowned page"
     );
 }
 
@@ -1850,7 +1850,7 @@ async fn worker_subscribes_to_context_destruction_before_exposure_and_propagates
         bidi.calls().await,
         vec![BidiCall {
             method: "session.subscribe".into(),
-            params: json!({"events": ["browsingContext.contextCreated", "browsingContext.contextDestroyed", "browsingContext.downloadWillBegin", "browsingContext.downloadEnd", "browsingContext.userPromptOpened", "browsingContext.domContentLoaded", "network.beforeRequestSent", "network.responseCompleted", "network.fetchError", "log.entryAdded"]}),
+            params: json!({"events": ["browsingContext.contextCreated", "browsingContext.contextDestroyed", "browsingContext.downloadWillBegin", "browsingContext.downloadEnd", "browsingContext.userPromptOpened", "browsingContext.domContentLoaded", "network.beforeRequestSent", "network.responseStarted", "network.responseCompleted", "network.fetchError", "log.entryAdded"]}),
         }]
     );
 }

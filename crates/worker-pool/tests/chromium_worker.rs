@@ -542,6 +542,34 @@ async fn network_log_reports_networkrecordingstarted_only_on_the_attaching_call(
         .await
         .unwrap();
 
+    let events = worker_pool::events_or_default(worker.events());
+    events.watch_network_activity(&page_id).await;
+    worker_pool::navigation_or_default(worker.navigation())
+        .navigate(
+            &page_id,
+            &NavigateCommand {
+                url: format!("{}?before=explicit", fixture.base_url()),
+                wait_until: WaitUntil::Interactive,
+                timeout_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                events.network_activity(&page_id, 0.0).await,
+                Some(Evidence::NetworkActivity { requests })
+                    if requests.iter().any(|request| !request.pending)
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pre-HAR navigation should be captured as diagnostic activity");
+
     let first = worker_pool::events_or_default(worker.events())
         .network_log(&page_id, &NetworkLogCommand { clear: false })
         .await
@@ -554,6 +582,7 @@ async fn network_log_reports_networkrecordingstarted_only_on_the_attaching_call(
         )),
         "the attaching call must report networkRecordingStarted: {first:?}"
     );
+    assert!(matches!(first[0], Evidence::HarArtifact { entries: 0, .. }));
 
     worker_pool::navigation_or_default(worker.navigation())
         .navigate(

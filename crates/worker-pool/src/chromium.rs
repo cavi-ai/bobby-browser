@@ -2112,19 +2112,17 @@ impl ChromiumWorker {
     async fn ensure_har_collector(
         &self,
         page_id: &PageId,
-    ) -> Result<(Arc<crate::HarRecorder>, bool), CommandError> {
+    ) -> Result<Arc<crate::HarRecorder>, CommandError> {
         let page = self.page_handle(page_id).await?;
         self.install_har_collector(page_id, page, None).await
     }
 
-    /// Returns whether this call attached the collector fresh (spawned a new
-    /// listener task) as opposed to reusing one already live for the page.
     async fn install_har_collector(
         &self,
         page_id: &PageId,
         page: Page,
         recovered_recorder: Option<Arc<crate::HarRecorder>>,
-    ) -> Result<(Arc<crate::HarRecorder>, bool), CommandError> {
+    ) -> Result<Arc<crate::HarRecorder>, CommandError> {
         // Coordinate page identity and collector installation under one lock
         // order. Unregistration takes these locks in the same order, so a
         // collector for a stale page cannot be inserted after replacement.
@@ -2138,7 +2136,7 @@ impl ChromiumWorker {
         if recovered_recorder.is_none() {
             if let (Some(recorder), Some(task)) = (recorders.get(page_id), tasks.get(page_id)) {
                 if !task.is_finished() {
-                    return Ok((recorder.clone(), false));
+                    return Ok(recorder.clone());
                 }
             }
         }
@@ -2177,11 +2175,13 @@ impl ChromiumWorker {
                             && started_monotonic_ms.is_finite())
                         .then(|| (started_monotonic_ms - redirect_started_ms).max(0.0));
                         redirected.status = u16::try_from(response.status).ok();
-                        redirected.status_text = Some(response.status_text.clone());
-                        redirected.redirect_url = Some(event.request.url.clone());
+                        if task_recorder.exports_request(redirected.started_unix_ms) {
+                            redirected.status_text = Some(response.status_text.clone());
+                            redirected.redirect_url = Some(event.request.url.clone());
+                            redirected.mime_type = Some(response.mime_type.clone());
+                        }
                         redirected.transfer_bytes =
                             Some(response.encoded_data_length.max(0.0) as u64);
-                        redirected.mime_type = Some(response.mime_type.clone());
                         task_recorder.record(redirected).await;
                     }
                     if pending.len() >= 512 && !pending.contains_key(&id) {
@@ -2192,16 +2192,22 @@ impl ChromiumWorker {
                         continue;
                     }
                     pending_limit_reported = false;
+                    let started_unix_ms = *event.wall_time.inner() * 1000.0;
+                    let url = if task_recorder.exports_request(started_unix_ms) {
+                        event.request.url.clone()
+                    } else {
+                        crate::har::diagnostic_url(&event.request.url).unwrap_or_default()
+                    };
                     pending.insert(
                         id,
                         (
                             crate::HarEntry {
-                                url: event.request.url.clone(),
+                                url,
                                 method: event.request.method.clone(),
                                 status: None,
                                 status_text: None,
                                 redirect_url: None,
-                                started_unix_ms: *event.wall_time.inner() * 1000.0,
+                                started_unix_ms,
                                 elapsed_ms: None,
                                 transfer_bytes: None,
                                 mime_type: None,
@@ -2214,8 +2220,10 @@ impl ChromiumWorker {
                     let id = event.request_id.inner().to_owned();
                     if let Some((entry, _)) = pending.get_mut(&id) {
                         entry.status = Some(event.response.status as u16);
-                        entry.status_text = Some(event.response.status_text.clone());
-                        entry.mime_type = Some(event.response.mime_type.clone());
+                        if task_recorder.exports_request(entry.started_unix_ms) {
+                            entry.status_text = Some(event.response.status_text.clone());
+                            entry.mime_type = Some(event.response.mime_type.clone());
+                        }
                     }
                 } else if let Some(event) = event.as_any().downcast_ref::<EventLoadingFinished>() {
                     let id = event.request_id.inner().to_owned();
@@ -2234,7 +2242,9 @@ impl ChromiumWorker {
                         entry.elapsed_ms = (started_monotonic_ms.is_finite()
                             && failed_monotonic_ms.is_finite())
                         .then(|| (failed_monotonic_ms - started_monotonic_ms).max(0.0));
-                        entry.error_text = Some(event.error_text.clone());
+                        if task_recorder.exports_request(entry.started_unix_ms) {
+                            entry.error_text = Some(event.error_text.clone());
+                        }
                         task_recorder.record(entry).await;
                     }
                 }
@@ -2243,7 +2253,7 @@ impl ChromiumWorker {
         });
         recorders.insert(page_id.clone(), recorder.clone());
         tasks.insert(page_id.clone(), task);
-        Ok((recorder, true))
+        Ok(recorder)
     }
 
     async fn resolve_target(
@@ -4303,8 +4313,9 @@ impl crate::EventsEngine for ChromiumWorker {
         command: &types::NetworkLogCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         let page = self.page_handle(page_id).await?;
-        let (recorder, attached_fresh) = self.ensure_har_collector(page_id).await?;
-        let entries = recorder.take(command.clear).await;
+        let recorder = self.ensure_har_collector(page_id).await?;
+        let (since, recording_started) = recorder.start_export();
+        let entries = recorder.take_since(command.clear, since).await;
         let page_url = page.url().await.ok().flatten().unwrap_or_default();
         let document = crate::har::har_document(&entries, &page_url);
         let bytes = serde_json::to_vec(&document)
@@ -4328,7 +4339,7 @@ impl crate::EventsEngine for ChromiumWorker {
             sha256: record.sha256,
             entries: entries.len() as u32,
         }];
-        if attached_fresh {
+        if recording_started {
             evidence.push(Evidence::Configuration {
                 name: "networkRecordingStarted".into(),
                 value: "true".into(),

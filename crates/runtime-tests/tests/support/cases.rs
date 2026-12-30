@@ -8806,7 +8806,8 @@ pub async fn element_screenshots_show_the_element(rig: &Rig) {
 pub async fn iframe_screenshots_are_clipped_and_can_be_file_only(rig: &Rig) {
     let inner = page(
         "Frame",
-        r#"<form id="entry" style="margin:45px 35px;background:#d00000;width:180px;height:100px">Application</form>"#,
+        r#"<form id="entry" style="margin:45px 35px;background:#d00000;width:180px;height:100px">Application</form>
+        <div id="oversized" style="margin-left:35px;background:#d00000;width:180px;height:500px"></div>"#,
     );
     let other = FixtureSite::spawn(vec![("/frame", Route::Html(inner.clone()))]).await;
     let other_url = other.url("/frame").replace("127.0.0.1", "localhost");
@@ -8853,6 +8854,13 @@ pub async fn iframe_screenshots_are_clipped_and_can_be_file_only(rig: &Rig) {
         assert!(shows_red(&png), "{shot}");
         let aspect = shot["width"].as_f64().unwrap() / shot["height"].as_f64().unwrap();
         assert!((aspect - 1.8).abs() < 0.05, "{shot}");
+        let clipped = live.call("screenshot", json!({
+            "mode":{"kind":"element","target":{"css":"#oversized","framePath":[{"css":"iframe"}]}}
+        })).await;
+        assert_eq!(clipped["status"], "completed", "{clipped}");
+        let (shot, png) = screenshot_png(rig, &live, &clipped);
+        let aspect = shot["width"].as_f64().unwrap() / shot["height"].as_f64().unwrap();
+        assert!(aspect >= 0.74 && shows_red(&png), "{shot}");
         live.close().await;
     }
 }
@@ -8863,10 +8871,11 @@ pub async fn submit_verifies_static_text_and_reports_unsettled_requests(rig: &Ri
             event.preventDefault();
             entry.outerHTML = '<div role="status"><span>Your form was successfully submitted</span></div>';
         });</script>"#;
-    let spinner = r#"<form id="entry"><button>Submit</button></form><script>
+    let spinner = r#"<form id="entry"><button>Submit</button></form><iframe id="child" srcdoc="Requests"></iframe><script>
         entry.addEventListener('submit', async event => {
             event.preventDefault();
             entry.querySelector('button').disabled = true;
+            child.contentWindow.fetch('/pending?from=child');
             await fetch('/submit', {method:'POST'});
             await fetch('/pending');
         });</script>"#;
@@ -8927,10 +8936,14 @@ pub async fn submit_verifies_static_text_and_reports_unsettled_requests(rig: &Ri
         "{activity}"
     );
     assert!(
-        requests.iter().any(|request| request["pending"] == true
-            && request["url"]
-                .as_str()
-                .is_some_and(|url| url.ends_with("/pending"))),
+        requests
+            .iter()
+            .filter(|request| request["pending"] == true
+                && request["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/pending")))
+            .count()
+            == 2,
         "{activity}"
     );
     let summary = rig
@@ -8960,6 +8973,7 @@ pub async fn form_widgets_keep_verified_values(rig: &Rig) {
       <select aria-label="Identity"><option value="decline">Decline To Self Identify</option><option value="other">Another answer</option></select>
       <button type="button" id="date" aria-haspopup="grid" aria-controls="calendar">Pick date</button>
       <div id="calendar" role="grid" hidden><button type="button" data-date="2027-01-15">15</button></div>
+      <button type="button" id="appointment" aria-haspopup="dialog" aria-controls="appointment-days">Pick appointment</button>
       <button>Submit</button>
     </form><script>
       lookup.addEventListener('input', event => { if(event.target.value === 'Oxford') fetch('/lookup'); });
@@ -8969,6 +8983,15 @@ pub async fn form_widgets_keep_verified_values(rig: &Rig) {
       calendar.querySelector('button').addEventListener('click', event => {
         document.getElementById('date').dataset.date = event.target.dataset.date;
         calendar.hidden = true;
+      });
+      document.getElementById('appointment').addEventListener('click', event => {
+        const trigger = event.currentTarget;
+        trigger.insertAdjacentHTML('afterend', '<div id="appointment-days" role="dialog"><div role="grid"><button type="button" data-date="2027-01-20">20</button></div></div>');
+        const dialog = document.getElementById('appointment-days');
+        dialog.querySelector('button').addEventListener('click', day => {
+          trigger.dataset.date = day.target.dataset.date;
+          dialog.remove();
+        });
       });
       entry.addEventListener('submit', event => {event.preventDefault();entry.replaceWith('Submitted');});
     </script>"#;
@@ -9010,6 +9033,8 @@ pub async fn form_widgets_keep_verified_values(rig: &Rig) {
     );
     let date = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick date"},"action":{"kind":"selectOne","value":"2027-01-15"}})).await;
     assert_eq!(date["status"], "completed", "{date}");
+    let appointment = live.call("control_action", json!({"target":{"role":"button","accessibleName":"Pick appointment"},"action":{"kind":"selectOne","value":"2027-01-20"}})).await;
+    assert_eq!(appointment["status"], "completed", "{appointment}");
     let delay = live.call("wait_for", json!({"durationMs":35})).await;
     assert_eq!(delay["status"], "completed", "{delay}");
     assert!(
@@ -9053,7 +9078,7 @@ pub async fn long_intent_wait_returns_a_typed_timeout(rig: &Rig) {
     live.close().await;
 }
 
-pub async fn enter_code_verifies_a_confirmation_url_after_http_428(rig: &Rig) {
+pub async fn enter_code_requires_the_requested_state_after_http_428(rig: &Rig) {
     use axum::{http::StatusCode, response::Html, routing::get, Router};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9106,26 +9131,24 @@ pub async fn enter_code_verifies_a_confirmation_url_after_http_428(rig: &Rig) {
     })).await;
     assert_code_required(&signed);
     assert_eq!(code_entry(&signed)["codeLength"], 8, "{signed}");
-    let accepted = live.call("intent_enter_code", json!({"code":"48291337","expectedState":{
+    let outcome = live.call("intent_enter_code", json!({"code":"48291337","expectedState":{
         "condition":{"kind":"text","target":{"role":"StaticText"},"matcher":{"kind":"contains","value":"You are signed in"}},"timeoutMs":1000
     }})).await;
-    assert_eq!(accepted["status"], "completed", "{accepted}");
-    assert_eq!(
-        accepted["verificationStatus"], "conditionObserved",
-        "{accepted}"
-    );
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["error"]["code"], "verificationFailed", "{outcome}");
     assert!(
-        accepted["evidence"]
+        outcome["evidence"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["kind"] == "wait"
-                && item["observed"]
+            .any(|item| item["kind"] == "configuration"
+                && item["name"] == "codeEntryDestination"
+                && item["value"]
                     .as_str()
                     .is_some_and(|value| value.ends_with("/confirmation"))),
-        "{accepted}"
+        "{outcome}"
     );
-    assert!(!accepted.to_string().contains("48291337"), "{accepted}");
+    assert!(!outcome.to_string().contains("48291337"), "{outcome}");
     live.close().await;
     server.abort();
 }
