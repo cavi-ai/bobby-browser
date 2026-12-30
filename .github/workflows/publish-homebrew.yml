@@ -3,6 +3,9 @@ name: Publish Homebrew
 on:
   workflow_call:
     inputs:
+      timeout_minutes:
+        default: 2
+        type: number
       tag:
         required: true
         type: string
@@ -32,7 +35,7 @@ concurrency:
 jobs:
   publish:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.timeout_minutes || 10 }}
     env:
       TAG: ${{ inputs.tag }}
       HOMEBREW_NO_AUTO_UPDATE: "1"

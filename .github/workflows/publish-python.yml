@@ -29,6 +29,7 @@ concurrency:
 jobs:
   publish-python-sdk:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Named in the PyPI trusted publisher, so it is part of the OIDC claim PyPI
     # matches. The trusted publisher for `bobby-browser` is cavi-ai /
     # bobby-browser, workflow filename `publish-python.yml`, environment

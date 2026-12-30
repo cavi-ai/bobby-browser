@@ -28,6 +28,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.dry_run == 'false' && 3 || 15 }}
     # Named in the crates.io trusted publisher for `bobby-browser-client`
     # (cavi-ai / bobby-browser, workflow `publish-crates.yml`, environment
     # `crates`): renaming this file or the environment stops publishing.
@@ -77,6 +78,7 @@ jobs:
           test "$RELEASE_TAG" = "v$VERSION"
 
       - name: Build installable binary
+        if: env.PUBLISH != 'true'
         run: cargo build --release -p bobby-browser
 
       - name: Verify publish path policy

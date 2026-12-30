@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import tarfile
 import tempfile
@@ -86,6 +87,9 @@ def run_installer(
         ]
     else:
         command = ["bash", str(repo_root / "scripts" / "install.sh")]
+        # An x64 macOS archive certified on an arm64 host installs through Rosetta.
+        if asset_os == "macos" and "-macos-x64." in archive.name and platform.machine() == "arm64":
+            command = ["arch", "-x86_64", *command]
     return subprocess.run(command, env=env, check=check)
 
 
