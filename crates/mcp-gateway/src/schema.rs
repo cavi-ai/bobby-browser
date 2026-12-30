@@ -325,7 +325,8 @@ pub(crate) fn intent_complete_form_schema() -> (Value, Vec<&'static str>) {
         intent_properties(json!({
             "fields":nonempty_array(field, MAX_COLLECTION_ITEMS),
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
-            "screenshot":{"type":"boolean"}
+            "screenshot":{"type":"boolean"},
+            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
         })),
         intent_required(&["purpose", "fields"]),
     )
@@ -404,7 +405,8 @@ pub(crate) fn intent_submit_and_verify_schema() -> (Value, Vec<&'static str>) {
             "evidenceDetail":{"type":"string","enum":["compact","full"]},
             "autoCheckpoint":{"type":"boolean"},
             "reSubmit":{"type":"boolean","description":"Submit again despite boundaryAlreadyExecuted."},
-            "screenshot":{"type":"boolean"}
+            "screenshot":{"type":"boolean"},
+            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
         })),
         intent_required(&["purpose"]),
     )
@@ -567,7 +569,8 @@ pub(crate) fn recovery_status_schema() -> (Value, Vec<&'static str>) {
         json!({
             "workflowId":id(),
             "sessionId":id(),
-            "limit":{"type":"integer","minimum":1,"maximum":MAX_RECOVERABLE_WORKFLOWS}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_RECOVERABLE_WORKFLOWS},
+            "summary":{"type":"boolean","description":"Return checkpoint and receipt status without retained evidence."}
         }),
         vec![],
     )
@@ -592,7 +595,8 @@ pub(crate) fn screenshot_schema() -> (Value, Vec<&'static str>) {
             "pageId": id(),
             "mode": {"$ref":"#/$defs/ScreenshotMode"},
             "maxEdge": {"type":"integer","minimum":1,"description":"Shrink the stored image so its longest side is at most this many pixels."},
-            "saveAs": string(1, 4096)
+            "saveAs": string(1, 4096),
+            "fileOnly":{"type":"boolean","description":"Return screenshot artifact links without inline images."}
         }),
         vec!["sessionId", "pageId"],
     )
@@ -702,9 +706,10 @@ pub(crate) fn wait_for_schema() -> (Value, Vec<&'static str>) {
             "sessionId": id(),
             "pageId": id(),
             "condition": {"$ref":"#/$defs/WaitCondition"},
-            "timeoutMs": timeout_ms()
+            "timeoutMs": timeout_ms(),
+            "durationMs": {"type":"integer","minimum":1,"maximum":crate::server::MAX_MCP_WAIT_MS,"description":"Fixed delay in milliseconds. Omit condition and timeoutMs."}
         }),
-        vec!["sessionId", "pageId", "condition", "timeoutMs"],
+        vec!["sessionId", "pageId"],
     )
 }
 
@@ -741,7 +746,7 @@ pub(crate) fn workflow_recover_schema() -> (Value, Vec<&'static str>) {
 pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
     (
         json!({
-            "profile": {"type":"string","minLength":1,"maxLength":128,"default":"default"},
+            "profile": string(1, 128),
             "includePostState":{"type":"boolean","description":"Include page state"},
             "proxy": nullable(string(0, 2048)),
             "executionPolicy": object(
@@ -762,7 +767,7 @@ pub(crate) fn workflow_start_schema() -> (Value, Vec<&'static str>) {
             "url": string(1, MAX_URL_BYTES),
             "callerKey": string(1, 128)
         }),
-        vec![],
+        vec!["profile"],
     )
 }
 
@@ -925,7 +930,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("download_url", "maxBytes") => "Largest download accepted, in bytes.",
         ("download_url", "saveAs") => "Absolute path to save the file to.",
         ("screenshot", "saveAs") => "Same rules as download_url saveAs.",
-        ("workflow_start", "profile") => "Browser profile; defaults to default.",
+        ("workflow_start", "profile") => "Browser profile name.",
         ("workflow_start", "callerKey") => "Job key echoed in evidenceKey.",
         ("download_url", "expectedContentType") => "Content type the response must have.",
         ("intent_complete_form", "fields") => "Fields to fill in order. Field purpose defaults to name.",
@@ -1431,7 +1436,10 @@ fn tool_argument_example(name: &str) -> Option<Value> {
             "sessionId": session,
             "url": "https://example.test/"
         }),
-        "workflow_start" => json!({}),
+        "workflow_start" => json!({"profile":"default"}),
+        "wait_for" => {
+            json!({"workflowHandle":"wf_0123456789abcdef0123456789abcdef","durationMs":100})
+        }
         "workflow_observe" => json!({
             "workflowHandle":"wf_0123456789abcdef0123456789abcdef"
         }),
@@ -2592,6 +2600,11 @@ fn wait_conditions() -> Vec<Value> {
         &["conditions"],
     );
     leaves.push(all);
+    leaves.push(tagged_fields(
+        "delay",
+        json!({"durationMs":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_MS}}),
+        &["durationMs"],
+    ));
     leaves
 }
 
@@ -2661,6 +2674,11 @@ fn evidence_variants() -> Vec<Value> {
             "submitSettlement",
             json!({"outcome":{"type":"string","enum":["settled","validationRejected"]}}),
             &["outcome"],
+        ),
+        tagged_fields(
+            "networkActivity",
+            json!({"requests":array(object(json!({"method":string(1,128),"url":string(1,MAX_URL_BYTES),"status":{"type":"integer","minimum":0,"maximum":65535},"pending":{"type":"boolean"}}), &["method", "pending"]),16),"pageDerived":{"const":true}}),
+            &["requests"],
         ),
         tagged_fields(
             "element",

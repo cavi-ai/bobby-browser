@@ -113,8 +113,9 @@ pub async fn select_option<C: ComboboxControl + ?Sized>(
         ));
     };
     let readback = format!(
-        "const chosen={}; {COMBOBOX_OPTIONS} {roleless} {} {COMBOBOX_CHOICE_STATE}",
+        "const chosen={}; const displayLabel={}; {COMBOBOX_OPTIONS} {roleless} {} {COMBOBOX_CHOICE_STATE}",
         option_json(&text)?,
+        option_json(option.label.as_deref().unwrap_or_default())?,
         crate::form_snapshot::SHOWN_VALUE_FUNCTION
     );
     let before = if takes_text {
@@ -316,6 +317,7 @@ const COMBOBOX_SETTLE_POLL: Duration = Duration::from_millis(50);
 #[derive(Deserialize)]
 struct ComboboxOption {
     text: Option<String>,
+    label: Option<String>,
     x: Option<f64>,
     y: Option<f64>,
     #[serde(default)]
@@ -402,10 +404,15 @@ const COMBOBOX_OPTIONS: &str = r#"
     const roots = ids.length
         ? [...new Set(ids.map(id => home.getElementById?.(id) || doc.getElementById(id)).filter(Boolean))]
         : pageRoots;
-    const listed = roots.flatMap(r => [...r.querySelectorAll(
+    const calendar = ['dialog', 'grid'].includes(el.getAttribute('aria-haspopup'));
+    const dateOption = o => o.getAttribute('data-date') || o.getAttribute('datetime') || o.getAttribute('aria-label') || o.textContent;
+    const optionText = o => norm(calendar ? dateOption(o) : o.textContent);
+    const listed = roots.flatMap(r => [...r.querySelectorAll(calendar
+        ? '[role="grid"] button[data-date],[role="grid"] button[aria-label],[role="grid"] [role="gridcell"][data-date],[role="grid"] time[datetime]'
+        :
         '[role="option"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="menuitem"]'
     )]);
-    let options = listed.filter(o => visible(o) && o.getAttribute('aria-disabled') !== 'true');
+    let options = listed.filter(o => visible(o) && !o.matches(':disabled, [aria-disabled="true"]'));
     let inferredOptions = false;
 "#;
 
@@ -414,7 +421,7 @@ const COMBOBOX_OPTIONS: &str = r#"
 /// Visible live containers can hold options alongside announcement nodes.
 const COMBOBOX_ROLELESS: &str = r#"
     const rolelessOptions = includeExisting => {
-        if (options.length) return;
+        if (options.length || calendar) return;
         const useExisting = includeExisting && ids.length > 0 && el.getAttribute('aria-expanded') !== 'false';
         const before = el[Symbol.for('bobby.shownBeforeOptions')];
         if (!before && !useExisting) return;
@@ -445,9 +452,10 @@ const COMBOBOX_ROLELESS: &str = r#"
 /// After the option lists: prefer exact text, then ignore case. Inferred
 /// rows have no semantic identity to break a tie.
 const COMBOBOX_PICK: &str = r#"
-    const exact = options.filter(o => norm(o.textContent) === norm(wanted));
-    const matches = exact.length ? exact : options.filter(o => key(o.textContent) === key(wanted));
-    const ambiguous = inferredOptions && matches.length > 1;
+    const names = o => calendar ? [optionText(o), norm(o.getAttribute('aria-label'))].filter(Boolean) : [optionText(o)];
+    const exact = options.filter(o => names(o).includes(norm(wanted)));
+    const matches = exact.length ? exact : options.filter(o => names(o).some(name => key(name) === key(wanted)));
+    const ambiguous = (inferredOptions || calendar) && matches.length > 1;
     const match = ambiguous ? null : matches[0];
 "#;
 
@@ -457,14 +465,17 @@ const COMBOBOX_OPTION_FOUND: &str = r#"
     if (ambiguous) return {ambiguous};
     if (!match) {
         const busy = n => n.getAttribute?.('aria-busy') === 'true';
-        const loading = busy(el) || roots.some(busy) ||
+        const loading = busy(el) || roots.some(busy) || roots.some(root =>
+            [...root.querySelectorAll('[role="status"],[aria-busy="true"]')].some(o =>
+                visible(o) && (busy(o) || /^(loading|searching|please wait)\b/i.test(norm(o.textContent))))) ||
             options.some(o => /^(loading|searching|please wait)\b/i.test(norm(o.textContent)));
         return {shown: options.slice(0, 10).map(o => norm(o.textContent).slice(0, 80)), loading};
     }
     match.scrollIntoView({block: 'nearest'});
     const r = match.getBoundingClientRect();
     return {
-        text: norm(match.textContent), x: r.left + r.width / 2, y: r.top + r.height / 2,
+        text: optionText(match), label: calendar ? norm(match.getAttribute('aria-label')) : null,
+        x: r.left + r.width / 2, y: r.top + r.height / 2,
         tracks_selection: match.hasAttribute('aria-checked') || (match.hasAttribute('aria-selected') &&
             match.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true')
     };
@@ -500,11 +511,11 @@ const COMBOBOX_CHOICE_STATE: &str = r#"
     const own = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
         ? el.value : el.innerText ?? el.textContent;
     const label = key(chosen);
-    const readsChoice = o => key(o.textContent) === label;
+    const readsChoice = o => key(optionText(o)) === label;
     // In a single-select popup aria-selected can follow the highlighted row.
     const selected = listed.some(o => readsChoice(o) &&
         (o.getAttribute('aria-checked') === 'true' || (o.getAttribute('aria-selected') === 'true' &&
-            o.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true')));
+            (calendar || o.closest('[role="listbox"]')?.getAttribute('aria-multiselectable') === 'true'))));
     const shownText = shownValue(el);
     const shown = key(shownText);
 "#;
@@ -513,6 +524,8 @@ const COMBOBOX_CHOICE_STATE: &str = r#"
 /// A button may display the choice in its own text or adjacent visible text.
 const COMBOBOX_SHOWS_SCRIPT: &str = r#"
     const value = key(own);
+    if (calendar && key(el.getAttribute('data-date') || el.getAttribute('value')) === label) return {chosen:true,value:label};
+    if (calendar && displayLabel && [value, shown].includes(key(displayLabel))) return {chosen:true,value:label};
     if (selected && (!before || !before.selected)) return {chosen: true, value: label};
     if (value === label && (!before || own !== before.own ||
         (allowDismissal && !options.some(readsChoice)))) return {chosen: true, value};

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -31,7 +31,8 @@ pub struct HarEntry {
 /// Bounded per-page network recorder backing the `network_log` primitive.
 /// Each worker keeps one; the oldest entries drop past capacity.
 pub struct HarRecorder {
-    entries: RwLock<VecDeque<HarEntry>>,
+    entries: RwLock<VecDeque<(Option<String>, HarEntry)>>,
+    pub(crate) pending: RwLock<HashMap<String, (HarEntry, f64)>>,
     capacity: usize,
 }
 
@@ -45,25 +46,87 @@ impl HarRecorder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(capacity)),
+            pending: RwLock::default(),
             capacity,
         }
     }
 
     pub async fn record(&self, entry: HarEntry) {
+        self.record_for(None, entry).await;
+    }
+
+    pub async fn record_for(&self, context: Option<String>, entry: HarEntry) {
         let mut entries = self.entries.write().await;
         if entries.len() >= self.capacity {
             entries.pop_front();
         }
-        entries.push_back(entry);
+        entries.push_back((context, entry));
     }
 
     pub async fn take(&self, clear: bool) -> Vec<HarEntry> {
         if clear {
             let mut entries = self.entries.write().await;
-            entries.drain(..).collect()
+            entries.drain(..).map(|(_, entry)| entry).collect()
         } else {
-            self.entries.read().await.iter().cloned().collect()
+            self.entries
+                .read()
+                .await
+                .iter()
+                .map(|(_, entry)| entry.clone())
+                .collect()
         }
+    }
+
+    pub async fn activity<'a>(
+        &self,
+        contexts: Option<&[String]>,
+        pending: impl Iterator<Item = &'a HarEntry> + Send,
+        since: f64,
+    ) -> types::Evidence {
+        let entries = self.entries.read().await;
+        let mut recent = pending
+            .filter(|entry| entry.started_unix_ms >= since)
+            .map(|entry| (entry, true))
+            .collect::<Vec<_>>();
+        recent.extend(
+            entries
+                .iter()
+                .filter(|(context, entry)| {
+                    entry.started_unix_ms >= since
+                        && contexts.is_none_or(|contexts| {
+                            context
+                                .as_ref()
+                                .is_some_and(|context| contexts.contains(context))
+                        })
+                })
+                .map(|(_, entry)| (entry, false)),
+        );
+        recent.sort_by(|(a, pending_a), (b, pending_b)| {
+            pending_b
+                .cmp(pending_a)
+                .then_with(|| b.started_unix_ms.total_cmp(&a.started_unix_ms))
+        });
+        let requests = recent
+            .into_iter()
+            .filter_map(|(entry, pending)| {
+                let mut url = url::Url::parse(&entry.url).ok()?;
+                if !matches!(url.scheme(), "http" | "https") {
+                    return None;
+                }
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                Some(types::NetworkRequestSummary {
+                    method: entry.method.clone(),
+                    url: Some(url.to_string()),
+                    status: entry.status,
+                    pending,
+                })
+            })
+            .take(16)
+            .collect();
+        types::Evidence::NetworkActivity { requests }
     }
 }
 

@@ -876,8 +876,8 @@ impl ResolvedTarget {
     }
 
     pub async fn screenshot(&self, page: &Page) -> Result<Vec<u8>, CommandError> {
-        let page = self.execution_page(page);
         let rect: Rect = match &self.native {
+            _ if self.frame_id.is_some() => self.frame_screenshot_rect(page).await?,
             Some(element) => serde_json::from_value(
                 element
                     .call_js_fn_by_value(
@@ -913,6 +913,53 @@ impl ResolvedTarget {
         )
         .await
         .map_err(cdp_error)
+    }
+
+    async fn frame_screenshot_rect(&self, page: &Page) -> Result<Rect, CommandError> {
+        self.scroll_into_view(page).await?;
+        let node = self.backend_node_id(page).await?;
+        let quad = self
+            .execution_page(page)
+            .execute(GetBoxModelParams::builder().backend_node_id(node).build())
+            .await
+            .map_err(cdp_error)?
+            .result
+            .model
+            .border;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for corner in quad.inner().chunks_exact(2) {
+            let mut point = Point {
+                x: corner[0],
+                y: corner[1],
+            };
+            for owner in self.frame_owners.iter().rev() {
+                point = self.point_in_parent(owner, point).await?.ok_or_else(|| {
+                    target_error(
+                        ErrorCode::ScreenshotCaptureFailed,
+                        "frame has no usable content geometry",
+                    )
+                })?;
+            }
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        let (scroll_x, scroll_y): (f64, f64) = page
+            .evaluate("[window.scrollX, window.scrollY]")
+            .await
+            .map_err(cdp_error)?
+            .into_value()
+            .map_err(|error| target_error(ErrorCode::ScreenshotCaptureFailed, error))?;
+        Ok(Rect {
+            x: min_x + scroll_x,
+            y: min_y + scroll_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        })
     }
 
     /// Sets `paths` on the file input the target is, labels or holds; a target
@@ -1017,7 +1064,7 @@ impl ResolvedTarget {
             .await
     }
 
-    async fn eval<T: DeserializeOwned>(
+    pub(crate) async fn eval<T: DeserializeOwned>(
         &self,
         page: &Page,
         operation: &str,
@@ -1464,6 +1511,23 @@ pub async fn inspect_page_scoped_target(
     Ok((observed.text, observed.html, evidence))
 }
 
+pub(crate) async fn read_static_text(
+    page: &Page,
+    target: &TargetSpec,
+    browser: Option<&BrowserHandle>,
+) -> Result<Vec<String>, CommandError> {
+    let scope = open_target_scope(page, target, browser).await?;
+    let encoded: String = evaluate_in_context(
+        &scope.execution_page,
+        scope.context_id,
+        crate::wait::VISIBLE_TEXT_NODES.to_owned(),
+        false,
+    )
+    .await?;
+    serde_json::from_str(&encoded)
+        .map_err(|error| target_error(ErrorCode::BrowserCommandFailed, error))
+}
+
 /// The hop that re-resolves `frame` among `candidates`: role, name and
 /// ordinal, the shape every frame path carries.
 fn frame_hop(frame: &Candidate, candidates: &[Candidate]) -> Box<TargetSpec> {
@@ -1755,6 +1819,13 @@ fn into_candidate(mut item: BrowserCandidate) -> Candidate {
 
 /// The CSS selector of a target that carries `css` and nothing else.
 pub(crate) fn css_only_selector(target: &TargetSpec) -> Option<&str> {
+    if !target.frame_path.is_empty() {
+        return None;
+    }
+    scoped_css_only_selector(target)
+}
+
+fn scoped_css_only_selector(target: &TargetSpec) -> Option<&str> {
     target.css.as_deref().filter(|_| {
         target.test_id.is_none()
             && target.role.is_none()
@@ -1762,7 +1833,6 @@ pub(crate) fn css_only_selector(target: &TargetSpec) -> Option<&str> {
             && target.label.is_none()
             && target.text.is_none()
             && target.attributes.is_empty()
-            && target.frame_path.is_empty()
             && target.shadow_path.is_empty()
             && target.ordinal.is_none()
     })
@@ -1843,17 +1913,29 @@ pub async fn resolve_target_with_visibility(
         // A css-only target on an element no candidate covers (a container,
         // a landmark, a class or combinator selector) resolves as a selector.
         Err(error) if error.code == ErrorCode::TargetNotFound => {
-            let Some(css) = css_only_selector(target) else {
+            let Some(css) = scoped_css_only_selector(target) else {
                 return Err(error);
             };
-            return match query_css_target(page, css, require_visible, target.allow_best_match).await
+            return match query_css_target(
+                &scope.execution_page,
+                scope.context_id,
+                css,
+                require_visible,
+                target.allow_best_match,
+            )
+            .await
             {
-                Ok(Some((element, best_match_authorized))) => Ok(selector_target(
-                    page_id,
-                    element,
-                    target.clone(),
-                    best_match_authorized,
-                )),
+                Ok(Some((element, best_match_authorized))) => {
+                    let mut resolved =
+                        selector_target(page_id, element, target.clone(), best_match_authorized);
+                    resolved.execution_page = (scope.execution_page.target_id()
+                        != page.target_id())
+                    .then_some(scope.execution_page);
+                    resolved.frame_id = (!target.frame_path.is_empty()).then_some(scope.frame_id);
+                    resolved.frame_path = scope.frame_path;
+                    resolved.frame_owners = scope.frame_owners;
+                    Ok(resolved)
+                }
                 Err(ambiguous) if ambiguous.code == ErrorCode::TargetAmbiguous => Err(ambiguous),
                 _ => Err(error),
             };
@@ -2506,6 +2588,7 @@ async fn element_from_remote_object(
 /// selected node and its uniqueness check in the same DOM read.
 async fn query_css_target(
     page: &Page,
+    context: Option<ExecutionContextId>,
     selector: &str,
     require_visible: bool,
     allow_best_match: bool,
@@ -2530,6 +2613,7 @@ async fn query_css_target(
     ));
     params.return_by_value = Some(false);
     params.object_group = Some(group.clone());
+    params.context_id = context;
     let matched = async {
         let result = page.evaluate(params).await.map_err(cdp_error)?;
         let Some(array_id) = result.object().object_id.clone() else {

@@ -486,11 +486,12 @@ function isNetworkQuietCondition(value: Record<string, unknown>): boolean {
 
 function isWaitCondition(value: unknown): value is WaitCondition {
   if (!isRecord(value)) return false;
+  if (value.kind === "delay") return hasExactKeys(value, ["kind", "durationMs"]) && isSafeUnsigned(value.durationMs) && value.durationMs > 0;
   if (value.kind === "element") return hasExactKeys(value, ["kind", "target", "state"]) && isTargetSpec(value.target) && (value.state === "attached" || value.state === "detached" || value.state === "visible" || value.state === "hidden" || value.state === "enabled" || value.state === "disabled");
   if (value.kind === "text" || value.kind === "value") return hasExactKeys(value, ["kind", "target", "matcher"]) && isTargetSpec(value.target) && isTextMatch(value.matcher);
   if (value.kind === "url") return hasExactKeys(value, ["kind", "matcher"]) && isTextMatch(value.matcher);
   if (value.kind === "document") return hasExactKeys(value, ["kind", "ready"]) && (value.ready === "commit" || value.ready === "domContentLoaded" || value.ready === "interactive" || value.ready === "networkIdle");
-  if (value.kind === "all") return hasExactKeys(value, ["kind", "conditions"]) && Array.isArray(value.conditions) && value.conditions.length >= 1 && value.conditions.length <= 16 && value.conditions.every((condition) => isRecord(condition) && condition.kind !== "all" && isWaitCondition(condition));
+  if (value.kind === "all") return hasExactKeys(value, ["kind", "conditions"]) && Array.isArray(value.conditions) && value.conditions.length >= 1 && value.conditions.length <= 16 && value.conditions.every((condition) => isRecord(condition) && condition.kind !== "all" && condition.kind !== "delay" && isWaitCondition(condition));
   return isNetworkQuietCondition(value);
 }
 
@@ -525,6 +526,13 @@ export function isEvidence(value: unknown): value is Evidence {
     case "navigation": return hasExactKeys(value, ["kind", "url", "title"]) && isString(value.url) && isString(value.title);
     case "inspection": return hasExactKeys(value, ["kind", "selector", "url", "title", "text", "html"], ["truncated", "pageDerived"]) && (value.truncated === undefined || value.truncated === true) && (value.pageDerived === undefined || value.pageDerived === true) && isNullableString(value.selector) && isString(value.url) && isString(value.title) && isString(value.text) && isNullableString(value.html);
     case "submitSettlement": return hasExactKeys(value, ["kind", "outcome"]) && (value.outcome === "settled" || value.outcome === "validationRejected");
+    case "networkActivity": return hasExactKeys(value, ["kind", "requests"], ["pageDerived"])
+      && (value.pageDerived === undefined || value.pageDerived === true)
+      && Array.isArray(value.requests) && value.requests.length <= 16
+      && value.requests.every((request) => hasExactKeys(request, ["method", "pending"], ["url", "status"])
+        && isString(request.method) && typeof request.pending === "boolean"
+        && optional(request, "url", isString)
+        && optional(request, "status", (status): status is number => isSafeUnsigned(status, 65_535)));
     case "element": return hasExactKeys(value, ["kind", "selector", "text"]) && isString(value.selector) && isNullableString(value.text);
     case "upload": return hasExactKeys(value, ["kind", "selector", "paths"], ["sha256"]) && isString(value.selector) && isStringArray(value.paths) && optional(value, "sha256", (digests): digests is string[] => Array.isArray(digests) && digests.every(isLowerSha256));
     case "page": return hasExactKeys(value, ["kind", "pageId", "url", "title"]) && isUuid(value.pageId) && isString(value.url) && isString(value.title);

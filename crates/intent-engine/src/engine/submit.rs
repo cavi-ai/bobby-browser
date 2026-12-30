@@ -77,6 +77,20 @@ pub(super) async fn execute_submit_and_verify(
     expected_state: Option<WaitForCommand>,
     command_deadline: Option<tokio::time::Instant>,
 ) -> IntentOutcome {
+    if expected_state
+        .as_ref()
+        .is_some_and(|expected| matches!(expected.condition, WaitCondition::Delay { .. }))
+    {
+        return IntentOutcome::Failed {
+            error: CommandError {
+                code: ErrorCode::InvalidRequest,
+                message: "submit verification requires a page state".into(),
+                layer: ErrorLayer::Page,
+                retryable: false,
+            },
+            evidence: Vec::new(),
+        };
+    }
     let (purpose, purpose_is_implicit_match) = match intent {
         IntentCommand::SubmitAndVerify(submit) => (
             Some(submit.purpose.clone()),
@@ -163,6 +177,12 @@ pub(super) async fn execute_submit_and_verify(
         Some(_) => page_change::Baseline::default(),
         None => page_change::baseline(page_id, browser).await,
     };
+    browser.watch_network_activity(page_id).await;
+    let submit_started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1_000.0;
     let mut click_evidence = match browser.click(page_id, &click).await {
         Ok(evidence) => evidence,
         Err(error) if post_navigation_context_loss(&error) => {
@@ -196,7 +216,18 @@ pub(super) async fn execute_submit_and_verify(
 
     let mut settlement_verification = "submitted";
     let waited = match &expected_state {
-        Some(expected_state) => browser.wait_for(page_id, expected_state).await,
+        Some(expected_state) => browser.wait_for(page_id, expected_state).await.and_then(|evidence| {
+            if evidence.iter().any(|item| matches!(item, Evidence::Wait { condition, .. } if condition == &expected_state.condition)) {
+                Ok(evidence)
+            } else {
+                Err(CommandError {
+                    code: ErrorCode::VerificationFailed,
+                    message: "the expected state produced no wait observation".into(),
+                    layer: ErrorLayer::Page,
+                    retryable: false,
+                })
+            }
+        }),
         None => match page_change::await_change(
             page_id,
             browser,
@@ -247,6 +278,9 @@ pub(super) async fn execute_submit_and_verify(
             Err(error) => Err(error),
         },
     };
+    if waited.is_err() {
+        click_evidence.extend(browser.network_activity(page_id, submit_started).await);
+    }
     // A submit that lands on a one-time-code step is the next step of the
     // sign-in, not a failure to repair: say so, with where the code goes.
     // An expected state that held is trusted as is.

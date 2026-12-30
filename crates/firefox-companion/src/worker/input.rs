@@ -36,14 +36,31 @@ impl FirefoxCompanionWorker {
                 ));
             }
         }
-        let (context, selector) = self
+        let (context, selector, alternate_role) = match self
             .resolve_input_target(
                 page_id,
                 &context,
                 &command.selector,
                 command.target.as_ref(),
             )
-            .await?;
+            .await
+        {
+            Ok((context, selector)) => (context, selector, false),
+            Err(error) if error.code == ErrorCode::TargetNotFound => {
+                let Some(alternate) = command
+                    .target
+                    .as_ref()
+                    .and_then(worker_pool::alternate_text_input_role)
+                else {
+                    return Err(error);
+                };
+                let (context, selector) = self
+                    .resolve_input_target(page_id, &context, &command.selector, Some(&alternate))
+                    .await?;
+                (context, selector, true)
+            }
+            Err(error) => return Err(error),
+        };
         let selector_json = serde_json::to_string(&selector)
             .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
         let value_json = serde_json::to_string(&command.value)
@@ -61,6 +78,7 @@ impl FirefoxCompanionWorker {
                 const kind = typingTargetKind(element);
                 if (kind === 'uneditable') return kind;
                 if (kind === 'text') return 'not-select';
+                if ({alternate_role}) return 'uneditable';
                 const wanted = {value_json};
                 if (kind === 'checkable') {{
                     if (wanted !== 'true' && wanted !== 'false') return 'invalid-checked';
@@ -269,6 +287,9 @@ impl FirefoxCompanionWorker {
             },
             self.evidence(InteractionPath::EngineNative),
         ];
+        if alternate_role {
+            evidence.push(worker_pool::typed_focus::alternate_role_evidence());
+        }
         if replaced {
             evidence.push(Evidence::Configuration {
                 name: "typedControlReplaced".into(),

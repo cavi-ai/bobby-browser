@@ -67,14 +67,9 @@ pub(crate) struct SessionCreateArgs {
     pub(crate) zigzagzig: bool,
 }
 
-fn default_workflow_profile() -> String {
-    "default".into()
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WorkflowStartArgs {
-    #[serde(default = "default_workflow_profile")]
     pub(crate) profile: String,
     #[serde(default)]
     pub(crate) include_post_state: bool,
@@ -295,6 +290,8 @@ pub(crate) struct RecoveryStatusArgs {
     pub(crate) session_id: Option<types::SessionId>,
     #[serde(default)]
     pub(crate) limit: Option<usize>,
+    #[serde(default)]
+    pub(crate) summary: bool,
 }
 
 macro_rules! page_scoped_args {
@@ -360,6 +357,8 @@ intent_args!(IntentCompleteFormArgs {
     fields: Vec<CompleteFormFieldArgs>,
     evidence_detail: Option<EvidenceDetail>,
     screenshot: Option<bool>,
+    #[serde(rename = "fileOnly")]
+    _file_only: Option<bool>,
 });
 
 #[derive(Deserialize)]
@@ -396,6 +395,8 @@ intent_args!(IntentSubmitAndVerifyArgs {
     // workflow is refused with `boundaryAlreadyExecuted`.
     re_submit: Option<bool>,
     screenshot: Option<bool>,
+    #[serde(rename = "fileOnly")]
+    _file_only: Option<bool>,
 });
 
 intent_args!(IntentWaitForStateArgs {
@@ -568,11 +569,13 @@ page_scoped_args!(ScreenshotArgs {
     mode: Option<types::ScreenshotMode>,
     max_edge: Option<u32>,
     save_as: Option<String>,
+    file_only: Option<bool>,
 });
 
 page_scoped_args!(WaitForArgs {
-    condition: types::WaitCondition,
-    timeout_ms: u64,
+    condition: Option<types::WaitCondition>,
+    timeout_ms: Option<u64>,
+    duration_ms: Option<u64>,
 });
 
 page_scoped_args!(UploadFilesArgs {
@@ -917,16 +920,15 @@ mod tests {
     }
 
     #[test]
-    fn workflow_start_defaults_profile_when_omitted() {
+    fn workflow_start_requires_a_profile() {
         let args = serde_json::from_value::<super::WorkflowStartArgs>(serde_json::json!({
             "url": "https://example.test/"
-        }))
-        .expect("workflow_start without profile parses");
-        assert_eq!(args.profile, "default");
+        }));
+        assert!(args.is_err());
         assert!(crate::schema::validate_tool_arguments(
             "workflow_start",
             &serde_json::json!({"url": "https://example.test/"})
         )
-        .is_ok());
+        .is_err());
     }
 }

@@ -137,6 +137,34 @@ impl WaitDom for FirefoxWaitObserver<'_> {
     async fn text(&self, target: &TargetSpec, is_value: bool) -> Result<TextProbe, CommandError> {
         let worker = self.worker;
         let page_id = self.page_id;
+        if !is_value && worker_pool::wait::is_static_text_target(target) {
+            let context = worker.context(page_id).await?;
+            let context = match worker.resolve_input_context(&context, target).await {
+                Ok(context) => context,
+                Err(error) if error.code == ErrorCode::FrameNotFound => {
+                    return Ok(TextProbe::Missing)
+                }
+                Err(error) => return Err(error),
+            };
+            let response = worker
+                .transport
+                .send(
+                    "script.evaluate",
+                    json!({
+                        "expression": worker_pool::wait::VISIBLE_TEXT_NODES,
+                        "target": {"context": context, "sandbox": COMPANION_SANDBOX},
+                        "awaitPromise": false,
+                        "resultOwnership": "none",
+                    }),
+                )
+                .await?;
+            let values = response
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .and_then(|encoded| serde_json::from_str(encoded).ok())
+                .unwrap_or_default();
+            return Ok(worker_pool::wait::static_text_values(values, target));
+        }
         if !target.shadow_path.is_empty() {
             let top_context = worker.context(page_id).await?;
             let context = worker.resolve_input_context(&top_context, target).await?;

@@ -56,6 +56,21 @@ macro_rules! case_table {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed Firefox and paired test profile"]
+async fn verified_form_workflows() {
+    let rig = Rig::firefox().await;
+    let table = case_table!(
+        submit_verifies_static_text_and_reports_unsettled_requests,
+        enter_code_verifies_a_confirmation_url_after_http_428,
+        form_widgets_keep_verified_values,
+        iframe_screenshots_are_clipped_and_can_be_file_only,
+    );
+    for (_, case) in table {
+        case(&rig).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed headed Firefox and paired test profile"]
 async fn site_regressions_hold_on_firefox() {
     let rig = Rig::firefox().await;

@@ -101,6 +101,7 @@ export interface TargetFingerprint { pageId: Id; frame: string | null; role: str
 export interface CandidateEvidence { role: string | null; name: string | null; ordinal?: number; score: number; reasons: string[]; }
 export interface PageEvidence { pageId: Id; url: string; title: string; }
 export type WaitCondition =
+  | { kind: "delay"; durationMs: number }
   | { kind: "element"; target: TargetSpec; state: "attached" | "detached" | "visible" | "hidden" | "enabled" | "disabled" }
   | { kind: "text" | "value"; target: TargetSpec; matcher: TextMatch }
   | { kind: "url"; matcher: TextMatch }
@@ -156,6 +157,7 @@ export type Evidence =
   | { kind: "navigation"; url: string; title: string }
   | { kind: "inspection"; selector: string | null; url: string; title: string; text: string; html: string | null; truncated?: true; pageDerived?: true }
   | { kind: "submitSettlement"; outcome: "settled" | "validationRejected" }
+  | { kind: "networkActivity"; requests: { method: string; url?: string; status?: number; pending: boolean }[]; pageDerived?: true }
   | { kind: "element"; selector: string; text: string | null }
   | { kind: "upload"; selector: string; paths: string[]; sha256?: string[] }
   | { kind: "page"; pageId: Id; url: string; title: string }

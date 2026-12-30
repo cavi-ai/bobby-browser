@@ -20,8 +20,8 @@ use crate::{
 /// Page primitives a browser adapter performs. The shared sequence lives in
 /// [`run`]; an adapter does not snapshot, validate, or build evidence.
 #[async_trait]
-pub trait ControlActionAdapter: Send + Sync {
-    type Prepared: Send;
+pub trait ControlActionAdapter: crate::EventsEngine + Send + Sync {
+    type Prepared: Send + Sync;
 
     fn invalid_action(&self, message: String) -> CommandError {
         CommandError {
@@ -105,6 +105,19 @@ pub trait ControlActionAdapter: Send + Sync {
         target: &FormControlTarget,
         checked: bool,
     ) -> Result<(), CommandError>;
+
+    async fn native_options(
+        &self,
+        _page_id: &PageId,
+        prepared: &Self::Prepared,
+        target: &FormControlTarget,
+    ) -> Result<Vec<types::FormOption>, CommandError> {
+        Ok(self
+            .describe(prepared, target)
+            .await?
+            .ok_or_else(|| self.missing_control())?
+            .options)
+    }
 
     async fn select_one(
         &self,
@@ -191,6 +204,22 @@ pub const PEER_NEW_PASSWORD_SCRIPT: &str = "\
     el.dispatchEvent(new Event('change', { bubbles: true })); \
     return true;";
 
+pub const MULTILINE_CONTROL_SCRIPT: &str =
+    "return el instanceof HTMLTextAreaElement || el.isContentEditable;";
+pub const NATIVE_SELECT_OPTIONS: &str = "return [...el.options].map(option => ({value:option.value,label:option.label,disabled:option.matches(':disabled')}));";
+
+pub fn reject_single_line_newline(value: &str, multiline: bool) -> Result<(), CommandError> {
+    if value.contains(['\r', '\n']) && !multiline {
+        return Err(CommandError {
+            code: ErrorCode::InvalidRequest,
+            message: "setText cannot insert line breaks into a single-line control".into(),
+            layer: ErrorLayer::Driver,
+            retryable: false,
+        });
+    }
+    Ok(())
+}
+
 /// Validate, read, dispatch one primitive, and emit control-action evidence.
 pub async fn run<A: ControlActionAdapter + ?Sized>(
     adapter: &A,
@@ -214,8 +243,25 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
         .ok_or_else(|| adapter.missing_control())?;
     validate_control_action(&before_control, &command.action)?;
     adapter.before_primitive(&prepared).await?;
+    let lookup_started = if matches!(command.action, ControlAction::SelectOne { .. })
+        && crate::presses_options(before_control.control_kind)
+        || matches!(command.action, ControlAction::SetText { .. })
+            && before_control.control_kind == FormControlKind::Combobox
+    {
+        adapter.watch_network_activity(page_id).await;
+        Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                * 1_000.0,
+        )
+    } else {
+        None
+    };
 
     let mut committed: Option<Vec<String>> = None;
+    let mut option_confidence = None;
     let mut upload = None;
     match &command.action {
         ControlAction::SetText { value, clear_first } => {
@@ -229,17 +275,32 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
                 .await?;
         }
         ControlAction::SelectOne { value } => {
-            committed = Some(vec![
-                adapter
-                    .select_one(
-                        page_id,
-                        &prepared,
-                        &command.target,
-                        value,
-                        before_control.control_kind,
-                    )
-                    .await?,
-            ]);
+            let options;
+            let value = if before_control.control_kind == FormControlKind::SelectOne {
+                options = adapter
+                    .native_options(page_id, &prepared, &command.target)
+                    .await?;
+                let (selected, confidence) = resolve_native_option(&options, value)?;
+                option_confidence = Some(confidence);
+                selected
+            } else {
+                value
+            };
+            let selected = adapter
+                .select_one(
+                    page_id,
+                    &prepared,
+                    &command.target,
+                    value,
+                    before_control.control_kind,
+                )
+                .await;
+            committed = Some(vec![match selected {
+                Ok(selected) => selected,
+                Err(error) => {
+                    return Err(lookup_error(adapter, page_id, lookup_started, error).await)
+                }
+            }]);
         }
         ControlAction::SelectMany { values } => {
             committed = adapter
@@ -382,9 +443,9 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
             if matches!(&control.state, FormControlState::Empty)
                 || matches!(&control.state, FormControlState::Text { value } if value.is_empty())
             {
-                return Err(postcondition(
+                return Err(lookup_error(adapter, page_id, lookup_started, postcondition(
                     "the field emptied when focus left it; a suggestion box keeps only a picked suggestion, so use selectOne",
-                ));
+                )).await);
             }
             let matched = evidence_action(&command.action, &control);
             action = control_action_evidence(&control, matched.as_ref(), false, None)?;
@@ -398,8 +459,88 @@ pub async fn run<A: ControlActionAdapter + ?Sized>(
     };
     action.revealed_controls = revealed_controls(&before, after);
     let mut evidence = vec![Evidence::ControlAction { action }];
+    if let Some(confidence) = option_confidence {
+        evidence.push(Evidence::Configuration {
+            name: "selectOneMatchConfidence".into(),
+            value: confidence.into(),
+        });
+    }
     evidence.extend(upload);
     Ok(adapter.decorate(evidence))
+}
+
+async fn lookup_error(
+    adapter: &(impl ControlActionAdapter + ?Sized),
+    page_id: &PageId,
+    started: Option<f64>,
+    mut error: CommandError,
+) -> CommandError {
+    if let Some(since) = started {
+        if let Some(Evidence::NetworkActivity { requests }) =
+            adapter.network_activity(page_id, since).await
+        {
+            if !requests.is_empty() {
+                error.message.push_str(". Lookup network activity: ");
+                error
+                    .message
+                    .push_str(&serde_json::to_string(&requests).unwrap_or_default());
+            }
+        }
+    }
+    error
+}
+
+fn resolve_native_option<'a>(
+    options: &'a [types::FormOption],
+    wanted: &str,
+) -> Result<(&'a str, &'static str), CommandError> {
+    let normalize = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let exact = options
+        .iter()
+        .filter(|option| option.value == wanted)
+        .collect::<Vec<_>>();
+    let exact = if exact.is_empty() {
+        options
+            .iter()
+            .filter(|option| option.label == wanted)
+            .collect()
+    } else {
+        exact
+    };
+    let (matches, confidence) = if exact.is_empty() {
+        let wanted = normalize(wanted);
+        (
+            options
+                .iter()
+                .filter(|option| !wanted.is_empty() && normalize(&option.label) == wanted)
+                .collect::<Vec<_>>(),
+            "0.95",
+        )
+    } else {
+        (exact, "1.0")
+    };
+    match matches.as_slice() {
+        [option] if !option.disabled => Ok((&option.value, confidence)),
+        _ => Err(CommandError {
+            code: if matches.len() > 1 {
+                ErrorCode::TargetAmbiguous
+            } else {
+                ErrorCode::TargetNotFound
+            },
+            message: format!(
+                "select option is missing, ambiguous, or disabled. Available options: {}",
+                serde_json::to_string(options).unwrap_or_default()
+            ),
+            layer: ErrorLayer::Driver,
+            retryable: false,
+        }),
+    }
 }
 
 async fn read_after<A: ControlActionAdapter + ?Sized>(
@@ -598,6 +739,8 @@ mod tests {
             snapshot_ref: None,
         }
     }
+
+    impl crate::EventsEngine for FakeAdapter {}
 
     #[async_trait]
     impl ControlActionAdapter for FakeAdapter {

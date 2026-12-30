@@ -128,7 +128,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 
 | Tool | Parameters |
 |---|---|
-| `session_create`, `workflow_start` | `profile` (required by `session_create`; `workflow_start` uses `default` without it), `proxy`, `executionPolicy`, `zigzagzig`; `workflow_start` also takes `url` and `callerKey` (1 to 128 characters) |
+| `session_create`, `workflow_start` | `profile` (required), `proxy`, `executionPolicy`, `zigzagzig`; `workflow_start` also takes `url` and `callerKey` (1 to 128 characters) |
 | `page_open` | `sessionId` (required), `url`. With `url` the result includes `navigationOutcome`. A load that runs out of time keeps the page open; any other failed load closes it and sets `pageClosed` |
 | `page_list`, `page_close`, `page_activate` | `sessionId`, `pageId` or `workflowHandle` |
 | `toolset_select` | `toolset`: `explore`, `act`, `intent`, `verify` or `full` |
@@ -147,7 +147,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `network_log` | `clear`. Recording starts at the first call; `clear: false` keeps the buffer |
 | `page_health` | `clear` empties the record after reading it. Recording starts when the page opens |
 | `context_ask`, `context_neighbors` | `description` (required, up to 256 bytes) |
-| `wait_for` | `condition` and `timeoutMs` (both required). `{"kind":"all","conditions":[...]}` holds when its 1 to 16 conditions hold in the same poll, and its timeout names each unmet one. A `waitConditionTimedOut` message ends with the text, value, URL or ready state the last poll read, as does an `upload_files` or intent `expectedState` wait that times out |
+| `wait_for` | `condition` with `timeoutMs`, or `durationMs` for a fixed delay. Condition waits in `wait_for` and `intent_wait_for_state` are capped at 54 seconds. An `all` condition holds when its 1 to 16 conditions hold in the same poll. `waitConditionTimedOut` includes the last observation where available |
 | `extract_structured` | `schema` (required), `purpose`. Needs `executionPolicy.visionAssist` |
 
 Every action result carries `pageHealth` evidence with the console errors, uncaught exceptions, failed requests and 4xx/5xx responses recorded since the previous result, so a problem shows on the step that caused it. Each entry has `kind` (`consoleError`, `exception`, `requestFailed` or `httpError`), `message` (at most 300 characters), `source` (script location or request URL) and `count`. A page keeps 64 distinct entries; `dropped` counts the rest.
@@ -191,13 +191,15 @@ On Chromium, `inspect` and `form_snapshot` wait up to 2 seconds while a rendered
 
 On Chromium, `navigate` with `waitUntil: "commit"` returns the committed URL with an empty title. Use `domContentLoaded` when the title matters. `interactive` adds a document settling check after `DOMContentLoaded`, and `networkIdle` waits for network idle before settling. See [Firefox navigation](../guides/firefox-companion.md#navigation) for its readiness behavior.
 
-A `callerKey` passed to `workflow_start` ties later results on that session to your job. Each `screenshot`, `checkpoint_save` and `intent_submit_and_verify` result then carries `evidenceKey` with the `callerKey`, the page `url` when observed, and the `sha256` of the result's screenshot (`null` when it has none). A `screenshot` with `saveAs` requires `file:download` and returns `savedTo`. A refused path, such as an existing file, fails the call with `policyDenied`.
+A `callerKey` passed to `workflow_start` ties later results on that session to your job. Each `screenshot`, `checkpoint_save` and `intent_submit_and_verify` result then carries `evidenceKey` with the `callerKey`, the page `url` when observed, and the `sha256` of the result's screenshot (`null` when it has none). A `screenshot` with `saveAs` requires `file:download` and returns `savedTo`. A refused path, such as an existing file, fails the call with `policyDenied`. Set `fileOnly: true` on `screenshot`, `intent_complete_form`, or `intent_submit_and_verify` to receive screenshot artifact links without inline PNGs.
 
 `download_url` saves under the configured downloads directory, which the advertised `saveAs` description names. `saveAs` must be a filename or an absolute path directly in that directory. The result echoes `savedTo` and a `sha256`, which is the proof of the saved bytes. The transfer requires equivalent HTTP cookie state and enforces destination policy on every redirect. `maxBytes` must be between 1 and the advertised maximum (`[http].max_download_bytes`). Text-like downloads also return `downloadPreviews` of up to 4 KiB.
 
 On Chromium, `click_and_wait_for_download` uses browser events to associate the finished file with the clicked page or its new tab.
 
-`selectOne` and `selectMany` match an option's value first, then its visible label. On Chromium they also drive a button that opens a menu or listbox, and `selectOne` on a text box types the value and clicks the suggestion that reads it. If the widget requires a separate search action, run that action first and use `selectOne` on the open results. `selectOne` verifies the choice after clicking. A value no option reads fails with the options offered.
+`selectOne` and `selectMany` match an option's value first, then its visible label. For `selectOne` on a native select, a unique label can also match after ignoring case, spaces and punctuation. The result reports `selectOneMatchConfidence`, and a failed match lists the available options.
+
+`selectOne` opens supported menus and listboxes and verifies the choice after clicking. For a text suggestion box, it types the value and clicks the matching suggestion. If the widget requires a separate search action, run that action first and use `selectOne` on the open results. A timed-out lookup reports recent request activity when available. For a date picker with an ARIA grid, use the visible date's `data-date` or accessible label. `setText` rejects CR and LF in single-line controls.
 
 Boundary tools (`click_and_wait_for_*`, `intent_follow` with `boundary`, `intent_submit_and_verify`) accept `autoCheckpoint` to checkpoint around a page-changing step. `click` and the `click_and_wait_for_*` tools accept pinned `commandId` and `attemptId`.
 
@@ -230,7 +232,7 @@ A workflow file's result also has `runId` and `outputs`, its steps carry their `
 | Tool | Parameters |
 |---|---|
 | `checkpoint_save` | `checkpoint` (required), `evidenceRefs` |
-| `recovery_status` | Exactly one of `workflowId`, `workflowHandle` or `sessionId`; `limit` |
+| `recovery_status` | Exactly one of `workflowId`, `workflowHandle` or `sessionId`; `limit`; `summary: true` for checkpoint and receipt status without retained evidence |
 | `workflow_recover` | `workflowId` |
 | `events_read` | `limit` (required), `cursor` |
 | `job_submit` | `name` (required), `payload`, `priority`, `maxRetries`, `timeoutMs`. Built-in names: `echo`, `sleep`, `http_probe`, `http_wait`, `http_fetch` |

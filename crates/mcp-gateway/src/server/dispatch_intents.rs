@@ -16,6 +16,7 @@ impl Server {
         handle: Option<&str>,
         defaulted_handle: Option<&str>,
     ) -> Value {
+        let inline_images = call.arguments["fileOnly"] != true;
         let result = match call.name.as_str() {
             "intent_locate" => {
                 let input: IntentLocateArgs = match bounded_parse(call.arguments) {
@@ -213,8 +214,15 @@ impl Server {
                         input.screenshot,
                     )
                     .await;
-                self.attach_post_state(result, observe_context, session_id, page_id, handle)
-                    .await
+                self.attach_post_state_with_detail(
+                    result,
+                    observe_context,
+                    session_id,
+                    page_id,
+                    handle,
+                    evidence_detail,
+                )
+                .await
             }
             "intent_submit_and_verify" => {
                 let input: IntentSubmitAndVerifyArgs = match bounded_parse(call.arguments) {
@@ -356,8 +364,15 @@ impl Server {
                         input.screenshot,
                     )
                     .await;
-                self.attach_post_state(result, observe_context, session_id, page_id, handle)
-                    .await
+                self.attach_post_state_with_detail(
+                    result,
+                    observe_context,
+                    session_id,
+                    page_id,
+                    handle,
+                    evidence_detail,
+                )
+                .await
             }
             "intent_wait_for_state" => {
                 let input: IntentWaitForStateArgs = match bounded_parse(call.arguments) {
@@ -366,7 +381,7 @@ impl Server {
                 };
                 let intent = types::IntentCommand::WaitForState(types::WaitForStateIntent {
                     condition: input.condition,
-                    timeout_ms: input.timeout_ms,
+                    timeout_ms: input.timeout_ms.min(MAX_MCP_WAIT_MS),
                 });
                 match apply_idempotency_key(&mut context, input.idempotency_key) {
                     Ok(()) => {}
@@ -440,8 +455,15 @@ impl Server {
                 };
                 let result =
                     result.map(|outcome| project_verified_action_outcome(outcome, evidence_detail));
-                self.attach_post_state(result, observe_context, session_id, page_id, handle)
-                    .await
+                self.attach_post_state_with_detail(
+                    result,
+                    observe_context,
+                    session_id,
+                    page_id,
+                    handle,
+                    evidence_detail,
+                )
+                .await
             }
             "intent_dismiss_obstruction" => {
                 let input: IntentDismissObstructionArgs = match bounded_parse(call.arguments) {
@@ -584,8 +606,14 @@ impl Server {
             }
             _ => unreachable!("dispatch_intents received a tool it does not own"),
         };
-        self.finish_tool(id, result, defaulted_handle, call.name.as_str())
-            .await
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
     }
 }
 

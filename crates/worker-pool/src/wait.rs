@@ -170,7 +170,7 @@ pub async fn observe_condition(
                 excluded_classes,
             })
         }
-        WaitCondition::All { .. } => Err(error(
+        WaitCondition::Delay { .. } | WaitCondition::All { .. } => Err(error(
             ErrorCode::InvalidRequest,
             "an all condition is observed one listed condition at a time",
         )),
@@ -259,6 +259,48 @@ pub fn is_page_scoped_text_target(target: &TargetSpec) -> bool {
         (None, None) => false,
     }
 }
+
+pub fn is_static_text_target(target: &TargetSpec) -> bool {
+    target
+        .role
+        .as_deref()
+        .is_some_and(|role| role.eq_ignore_ascii_case("StaticText"))
+        && target.css.is_none()
+        && target.test_id.is_none()
+        && target.label.is_none()
+        && target.text.is_none()
+        && target.attributes.is_empty()
+        && target.shadow_path.is_empty()
+        && target.snapshot_ref.is_none()
+}
+
+pub fn static_text_values(values: Vec<String>, target: &TargetSpec) -> TextProbe {
+    let values = values.into_iter().filter(|value| {
+        target
+            .accessible_name
+            .as_ref()
+            .is_none_or(|name| value.trim().eq_ignore_ascii_case(name.trim()))
+    });
+    TextProbe::Values(match target.ordinal {
+        Some(ordinal) => values.skip(ordinal).take(1).collect(),
+        None => values.collect(),
+    })
+}
+
+pub const VISIBLE_TEXT_NODES: &str = r#"(() => {
+    const values = [];
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node; (node = walker.nextNode());) {
+        const text = node.data.trim().replace(/\s+/g, ' ');
+        const parent = node.parentElement;
+        if (!text || !parent || parent.closest('[aria-hidden="true"], [inert]') ||
+            getComputedStyle(parent).visibility !== 'visible') continue;
+        range.selectNodeContents(node);
+        if ([...range.getClientRects()].some(rect => rect.width && rect.height)) values.push(text);
+    }
+    return JSON.stringify(values);
+})()"#;
 
 struct Match {
     satisfied: bool,
@@ -364,6 +406,7 @@ fn leaf_conditions(condition: &WaitCondition) -> Result<&[WaitCondition], Comman
 
 pub fn condition_kind(condition: &WaitCondition) -> &'static str {
     match condition {
+        WaitCondition::Delay { .. } => "delay",
         WaitCondition::Element { .. } => "element",
         WaitCondition::Text { .. } => "text",
         WaitCondition::Value { .. } => "value",
@@ -387,6 +430,23 @@ pub async fn poll_until(
         ));
     }
     let leaves = leaf_conditions(&command.condition)?;
+    if let WaitCondition::Delay { duration_ms } = command.condition {
+        if duration_ms == 0 || duration_ms > command.timeout_ms {
+            return Err(error(
+                ErrorCode::InvalidRequest,
+                "wait duration must be positive and within its timeout",
+            ));
+        }
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+        return Ok(vec![Evidence::Wait {
+            condition: command.condition.clone(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            observations: 0,
+            excluded_classes: Vec::new(),
+            observed: None,
+        }]);
+    }
     for leaf in leaves {
         if let WaitCondition::Text { matcher, .. }
         | WaitCondition::Value { matcher, .. }

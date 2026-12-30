@@ -101,6 +101,23 @@ pub fn textbox_target(target: &types::TargetSpec) -> Option<types::TargetSpec> {
     })
 }
 
+pub fn alternate_text_input_role(target: &types::TargetSpec) -> Option<types::TargetSpec> {
+    if target.accessible_name.as_deref().is_none_or(str::is_empty)
+        && target.label.as_deref().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let role = match target.role.as_deref()? {
+        "textbox" => "combobox",
+        "combobox" => "textbox",
+        _ => return None,
+    };
+    Some(types::TargetSpec {
+        role: Some(role.into()),
+        ..target.clone()
+    })
+}
+
 /// Most frames an action's candidate census reads; frames past it are left
 /// out. Each costs a browser round trip, and the census repeats while its
 /// target is absent.

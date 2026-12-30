@@ -269,6 +269,12 @@ pub trait InputEngine: Send + Sync {
 
 #[async_trait]
 pub trait EventsEngine: Send + Sync {
+    async fn watch_network_activity(&self, _page_id: &PageId) {}
+
+    async fn network_activity(&self, _page_id: &PageId, _since_unix_ms: f64) -> Option<Evidence> {
+        None
+    }
+
     /// In-memory viewport PNG for machine consumers (vision assist). Unlike
     /// `capture_screenshot`, no artifact is persisted and no evidence emitted.
     async fn network_log(

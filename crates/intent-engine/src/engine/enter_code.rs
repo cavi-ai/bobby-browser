@@ -219,6 +219,7 @@ impl Run<'_> {
             Ok(evidence) => evidence,
             Err(error)
                 if (error.code == ErrorCode::TargetDetached
+                    || error.code == ErrorCode::VerificationFailed
                     || post_navigation_context_loss(&error))
                     && !self.on_page(field).await =>
             {
@@ -461,6 +462,11 @@ pub(super) async fn execute_enter_code(
     request: EnterCodeRequest<'_>,
 ) -> IntentOutcome {
     let code = request.code.normalized();
+    let original_url = if request.submit {
+        page_change::read_url(page_id, browser).await
+    } else {
+        None
+    };
     let mut run = Run {
         page_id,
         browser,
@@ -631,7 +637,21 @@ pub(super) async fn execute_enter_code(
                     verification = "codeAccepted";
                 }
                 Err(error) => {
-                    return run.rejected(request.hints, Some(error), &evidence).await;
+                    let destination = match (&expected.condition, original_url.as_deref()) {
+                        (WaitCondition::Text { .. }, Some(original_url)) => {
+                            run.changed_destination(original_url, expected).await
+                        }
+                        _ => None,
+                    };
+                    let Some(mut destination) = destination else {
+                        return run.rejected(request.hints, Some(error), &evidence).await;
+                    };
+                    wait_elapsed_ms = destination.iter().find_map(|item| match item {
+                        Evidence::Wait { elapsed_ms, .. } => Some(*elapsed_ms),
+                        _ => None,
+                    });
+                    evidence.append(&mut destination);
+                    verification = "codeAccepted";
                 }
             },
             None => {
@@ -656,6 +676,58 @@ pub(super) async fn execute_enter_code(
 }
 
 impl Run<'_> {
+    async fn changed_destination(
+        &self,
+        original_url: &str,
+        expected: &WaitForCommand,
+    ) -> Option<Vec<Evidence>> {
+        let url = page_change::read_url(self.page_id, self.browser).await?;
+        if !matches!(
+            read_code_step(self.page_id, self.browser, None).await,
+            Ok(None)
+        ) {
+            return None;
+        }
+        if let WaitCondition::Text { target, matcher } = &expected.condition {
+            let page = WaitForCommand {
+                condition: WaitCondition::Text {
+                    target: Box::new(TargetSpec {
+                        role: Some("document".into()),
+                        frame_path: target.frame_path.clone(),
+                        ..TargetSpec::default()
+                    }),
+                    matcher: matcher.clone(),
+                },
+                timeout_ms: 500,
+            };
+            if let Ok(evidence) = self.browser.wait_for(self.page_id, &page).await {
+                return Some(evidence);
+            }
+        }
+        let confirmation = url::Url::parse(&url)
+            .ok()?
+            .path_segments()?
+            .rfind(|part| !part.is_empty())
+            .is_some_and(|part| {
+                matches!(part, "confirmation" | "confirmed" | "success" | "signed-in")
+            });
+        if !confirmation || url.split('#').next() == original_url.split('#').next() {
+            return None;
+        }
+        self.browser
+            .wait_for(
+                self.page_id,
+                &WaitForCommand {
+                    condition: WaitCondition::Url {
+                        matcher: types::TextMatch::Exact(url),
+                    },
+                    timeout_ms: 1_000,
+                },
+            )
+            .await
+            .ok()
+    }
+
     /// The submitted code did not reach the expected state. When the page
     /// still asks for a code it was not accepted; hand back where to enter a
     /// new one.

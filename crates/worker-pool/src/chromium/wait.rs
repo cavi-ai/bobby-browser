@@ -121,6 +121,14 @@ impl WaitDom for ChromiumWaitDom<'_> {
         if is_value && is_extension_page(page).await {
             return Err(extension_page_refusal(page, "wait on field values in").await);
         }
+        if !is_value && crate::wait::is_static_text_target(target) {
+            let handle = self.browser.lock().await.as_ref().map(Browser::handle);
+            return match crate::targeting::read_static_text(page, target, handle.as_ref()).await {
+                Ok(values) => Ok(crate::wait::static_text_values(values, target)),
+                Err(error) if error.code == ErrorCode::FrameNotFound => Ok(TextProbe::Missing),
+                Err(error) => Err(error),
+            };
+        }
         if !is_value && is_page_scoped_text_target(target) {
             let value = read_page_scoped_text(self.browser, self.page_id, page, target).await?;
             return Ok(TextProbe::Values(vec![value]));

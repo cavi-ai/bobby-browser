@@ -20,6 +20,10 @@ macro_rules! chromium_cases {
 // Cases the Firefox engine does not pass yet run on Chromium only.
 cases::every_case!(
     chromium_cases,
+    submit_verifies_static_text_and_reports_unsettled_requests,
+    enter_code_verifies_a_confirmation_url_after_http_428,
+    form_widgets_keep_verified_values,
+    iframe_screenshots_are_clipped_and_can_be_file_only,
     form_snapshot_lists_a_form_inside_a_frame_from_another_site,
     form_snapshot_reserves_control_ids_before_stamping_a_frame,
     scoped_frame_descent_respects_target_path_depth,
@@ -48,6 +52,7 @@ cases::every_case!(
     a_collect_links_workflow_reads_every_page,
     intent_extract_reads_href_and_attributes,
     a_navigation_that_starts_a_service_worker_completes,
+    long_intent_wait_returns_a_typed_timeout,
 );
 
 #[tokio::test(flavor = "multi_thread")]

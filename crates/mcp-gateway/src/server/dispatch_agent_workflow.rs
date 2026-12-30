@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 const CLEANUP_DEADLINE_SECONDS: i64 = 30;
 const DEFAULT_WORKFLOW_OBSERVE_MAX_NODES: u32 = 256;
+const COMPACT_POST_STATE_MAX_NODES: u32 = 48;
 const DEFAULT_WORKFLOW_OBSERVE_MAX_CONTROLS: u32 = 128;
 
 fn project_observation_outcome(mut outcome: Value, detail: EvidenceDetail) -> Value {
@@ -489,6 +490,30 @@ impl Server {
         page_id: types::PageId,
         handle: Option<&str>,
     ) -> interface_core::InterfaceResult<Value> {
+        self.attach_post_state_with_detail(
+            result,
+            context,
+            session_id,
+            page_id,
+            handle,
+            EvidenceDetail::Compact,
+        )
+        .await
+    }
+
+    pub(super) async fn attach_post_state_with_detail(
+        &self,
+        result: interface_core::InterfaceResult<Value>,
+        context: types::RequestContext,
+        session_id: types::SessionId,
+        page_id: types::PageId,
+        handle: Option<&str>,
+        detail: EvidenceDetail,
+    ) -> interface_core::InterfaceResult<Value> {
+        let max_nodes = match detail {
+            EvidenceDetail::Compact => COMPACT_POST_STATE_MAX_NODES,
+            EvidenceDetail::Full => DEFAULT_WORKFLOW_OBSERVE_MAX_NODES,
+        };
         let workflow_id = result
             .as_ref()
             .ok()
@@ -535,9 +560,9 @@ impl Server {
                         page_id,
                         workflow_id,
                         handle,
-                        DEFAULT_WORKFLOW_OBSERVE_MAX_NODES,
+                        max_nodes,
                         None,
-                        EvidenceDetail::Compact,
+                        detail,
                     )
                 },
             )
@@ -589,7 +614,7 @@ impl Server {
         let response = self
             .call_tool(
                 json!("eval-fixture"),
-                json!({"name":"workflow_start","arguments":{}}),
+                json!({"name":"workflow_start","arguments":{"profile":"eval-fixture"}}),
                 None,
                 None,
             )
@@ -613,7 +638,7 @@ impl Server {
             Ok(input) => input,
             Err(()) => return invalid_params_reason(id, "malformedArguments"),
         };
-        if input.profile.is_empty()
+        if input.profile.trim().is_empty()
             || input.profile.len() > 128
             || input.proxy.as_ref().is_some_and(|proxy| proxy.len() > 2048)
         {
@@ -763,7 +788,7 @@ impl Server {
                     page.id.clone(),
                     Some(workflow_id.clone()),
                     None,
-                    DEFAULT_WORKFLOW_OBSERVE_MAX_NODES,
+                    COMPACT_POST_STATE_MAX_NODES,
                     None,
                     EvidenceDetail::Compact,
                 )

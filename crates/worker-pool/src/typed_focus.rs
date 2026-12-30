@@ -20,6 +20,15 @@ pub const TYPING_TARGET_SCRIPT: &str = include_str!("page_scripts/typing_target.
 pub const NOT_EDITABLE_MESSAGE: &str =
     "target is not an editable control (disabled, readonly, hidden, or not a text/select/checkable control)";
 
+pub const TYPED_WITH_ALTERNATE_ROLE: &str = "typedWithAlternateRole";
+
+pub fn alternate_role_evidence() -> types::Evidence {
+    types::Evidence::Configuration {
+        name: TYPED_WITH_ALTERNATE_ROLE.into(),
+        value: "true".into(),
+    }
+}
+
 /// Function body with `el` bound: whether focus left `el` for a frame from
 /// another origin, such as an inline menu opened as the field took focus.
 pub const FOREIGN_FRAME_FOCUS_SCRIPT: &str = "const a=el.ownerDocument.activeElement;if(!a||a===el||a.tagName!=='IFRAME')return false;try{return a.contentDocument===null}catch(e){return true}";

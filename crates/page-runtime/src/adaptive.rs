@@ -566,6 +566,18 @@ impl IntentBrowser for WorkerIntentBrowser<'_> {
             .await
     }
 
+    async fn watch_network_activity(&self, page_id: &PageId) {
+        worker_pool::events_or_default(self.lease.worker().events())
+            .watch_network_activity(page_id)
+            .await;
+    }
+
+    async fn network_activity(&self, page_id: &PageId, since_unix_ms: f64) -> Option<Evidence> {
+        worker_pool::events_or_default(self.lease.worker().events())
+            .network_activity(page_id, since_unix_ms)
+            .await
+    }
+
     async fn wait_and_collect_candidates(
         &self,
         page_id: &PageId,

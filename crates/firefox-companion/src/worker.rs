@@ -118,6 +118,7 @@ fn session_subscribe_params() -> Value {
         "browsingContext.userPromptOpened",
         "browsingContext.domContentLoaded",
         "network.beforeRequestSent",
+        "network.responseStarted",
         "network.responseCompleted",
         "network.fetchError",
         "log.entryAdded"
@@ -912,6 +913,8 @@ impl PointerOriginBounds {
     }
 }
 
+type PendingHarRequests = HashMap<String, (Option<String>, worker_pool::HarEntry)>;
+
 pub struct FirefoxCompanionWorker {
     id: WorkerId,
     profile_dir: PathBuf,
@@ -922,6 +925,7 @@ pub struct FirefoxCompanionWorker {
     page_cleanups: Arc<RwLock<HashMap<PageId, OpenPageCleanup>>>,
     pending_prompts: Arc<RwLock<HashMap<String, PendingPrompt>>>,
     har_recorder: Arc<worker_pool::HarRecorder>,
+    har_pending: Arc<RwLock<PendingHarRequests>>,
     page_health: Arc<worker_pool::PageHealthLogs<String>>,
     network_quiet: Arc<AsyncMutex<FirefoxNetworkQuiet>>,
     redacted_fields: TaskMutex<BTreeSet<String>>,
@@ -1638,10 +1642,7 @@ impl FirefoxCompanionWorker {
         let pending_prompts = Arc::new(RwLock::new(HashMap::<String, PendingPrompt>::new()));
         let cleanup_prompts = Arc::clone(&pending_prompts);
         let har_recorder = Arc::new(worker_pool::HarRecorder::default());
-        let har_pending = Arc::new(RwLock::new(HashMap::<
-            String,
-            (Option<String>, worker_pool::HarEntry),
-        >::new()));
+        let har_pending = Arc::new(RwLock::new(PendingHarRequests::new()));
         let har_recorder_task = Arc::clone(&har_recorder);
         let page_health = Arc::new(worker_pool::PageHealthLogs::<String>::default());
         let health_task = Arc::clone(&page_health);
@@ -1748,6 +1749,21 @@ impl FirefoxCompanionWorker {
                             );
                         }
                     }
+                    Ok(event) if event.method == "network.responseStarted" => {
+                        if let Some(id) = event
+                            .params
+                            .pointer("/request/request")
+                            .and_then(Value::as_str)
+                        {
+                            if let Some((_, entry)) = har_pending_task.write().await.get_mut(id) {
+                                entry.status = event
+                                    .params
+                                    .pointer("/response/status")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|status| u16::try_from(status).ok());
+                            }
+                        }
+                    }
                     Ok(event) if event.method == "network.responseCompleted" => {
                         network_quiet_task
                             .lock()
@@ -1780,7 +1796,8 @@ impl FirefoxCompanionWorker {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                         if let Some(id) = id {
-                            if let Some((_, mut entry)) = har_pending_task.write().await.remove(&id)
+                            if let Some((context, mut entry)) =
+                                har_pending_task.write().await.remove(&id)
                             {
                                 entry.status = event
                                     .params
@@ -1802,7 +1819,12 @@ impl FirefoxCompanionWorker {
                                     .pointer("/response/content/size")
                                     .and_then(Value::as_u64);
                                 entry.elapsed_ms = Some(0.0);
-                                har_recorder_task.record(entry).await;
+                                har_recorder_task
+                                    .record_for(
+                                        context.map(|context| top_context(&frame_tops, &context)),
+                                        entry,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -1833,14 +1855,20 @@ impl FirefoxCompanionWorker {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                         if let Some(id) = id {
-                            if let Some((_, mut entry)) = har_pending_task.write().await.remove(&id)
+                            if let Some((context, mut entry)) =
+                                har_pending_task.write().await.remove(&id)
                             {
                                 entry.error_text = event
                                     .params
                                     .get("errorText")
                                     .and_then(Value::as_str)
                                     .map(str::to_owned);
-                                har_recorder_task.record(entry).await;
+                                har_recorder_task
+                                    .record_for(
+                                        context.map(|context| top_context(&frame_tops, &context)),
+                                        entry,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -1959,6 +1987,7 @@ impl FirefoxCompanionWorker {
             page_cleanups,
             pending_prompts,
             har_recorder,
+            har_pending,
             page_health,
             network_quiet,
             redacted_fields: TaskMutex::new(BTreeSet::new()),
@@ -2555,7 +2584,9 @@ impl FirefoxCompanionWorker {
             .gather_candidates_for_context(page_id, top_context, &context)
             .await?;
         let resolution = resolve_candidates(target, &candidates, &ResolutionPolicy::default());
-        if matches!(resolution, Ok(ResolutionDecision::NotFound)) {
+        if matches!(&resolution, Ok(ResolutionDecision::NotFound))
+            || matches!(&resolution, Ok(ResolutionDecision::Resolved { candidate, .. }) if candidate.css.as_deref().is_none_or(str::is_empty))
+        {
             let located = self
                 .observer
                 .locate_target(&self.current_lease(), page_id, target)
@@ -2578,6 +2609,7 @@ impl FirefoxCompanionWorker {
         match resolution {
             Ok(ResolutionDecision::Resolved { candidate, .. }) => candidate
                 .css
+                .filter(|selector| !selector.is_empty())
                 .map(|selector| (context, selector, owners))
                 .ok_or_else(|| {
                     driver_error(
@@ -3293,7 +3325,17 @@ impl FirefoxCompanionWorker {
                     false,
                 )
             })?;
-        let mut point = json!({"x":bounds.cx,"y":bounds.cy,"width":viewport.0,"height":viewport.1});
+        let point = json!({"x":bounds.cx,"y":bounds.cy,"width":viewport.0,"height":viewport.1});
+        self.point_through_frames(point, owners, true).await?;
+        Ok(())
+    }
+
+    async fn point_through_frames(
+        &self,
+        mut point: Value,
+        owners: &[FramePointerOwner],
+        check_hit: bool,
+    ) -> Result<Value, CommandError> {
         for owner in owners.iter().rev() {
             let selector = serde_json::to_string(&owner.selector).map_err(|error| {
                 driver_error(ErrorCode::InvalidRequest, error.to_string(), false)
@@ -3328,7 +3370,7 @@ const ly=frame.clientTop+py+point.y/point.height*(frame.clientHeight-py-(parseFl
 const x=rect.left+(matrix.a*lx+matrix.c*ly-Math.min(...xs))*rect.width/spanX;
 const y=rect.top+(matrix.b*lx+matrix.d*ly-Math.min(...ys))*rect.height/spanY;
 const root=frame.getRootNode(), hit=root.elementFromPoint(x,y);
-return JSON.stringify({{verdict:hit===frame?'ok':'obscured',x,y,width:window.innerWidth,height:window.innerHeight}});
+return JSON.stringify({{verdict:!{check_hit}||hit===frame?'ok':'obscured',x,y,width:window.innerWidth,height:window.innerHeight}});
 }})()"#
             );
             let response = self.transport.send("script.evaluate", json!({"expression":expression,
@@ -3376,7 +3418,7 @@ return JSON.stringify({{verdict:hit===frame?'ok':'obscured',x,y,width:window.inn
                 }
             }
         }
-        Ok(())
+        Ok(point)
     }
 
     async fn pointer_origin_bounds(
@@ -5523,6 +5565,79 @@ impl FirefoxCompanionWorker {
     }
 }
 
+impl FirefoxCompanionWorker {
+    async fn element_screenshot_clip(
+        &self,
+        page_id: &PageId,
+        top_context: &str,
+        target: &TargetSpec,
+    ) -> Result<Value, CommandError> {
+        let (context, selector, owners) = self
+            .resolve_input_target_with_frames(page_id, top_context, "", Some(target))
+            .await?;
+        let selector = serde_json::to_string(&selector)
+            .map_err(|error| driver_error(ErrorCode::InvalidRequest, error.to_string(), false))?;
+        let bounds = self.transport.send("script.evaluate", json!({
+            "expression": format!("(()=>{{const el={COMPOSED_QUERY}({selector});if(!el)return null;el.scrollIntoView({{block:'nearest',inline:'nearest'}});const r=el.getBoundingClientRect();return JSON.stringify([r.left,r.top,r.right,r.bottom,window.innerWidth,window.innerHeight]);}})()"),
+            "target": {"context":context,"sandbox":COMPANION_SANDBOX},
+            "awaitPromise":false,"resultOwnership":"none",
+        })).await?;
+        let failure = || {
+            driver_error(
+                ErrorCode::ScreenshotCaptureFailed,
+                "resolved target has no visible screenshot bounds",
+                false,
+            )
+        };
+        let [left, top, right, bottom, width, height]: [f64; 6] = bounds
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .and_then(|value| serde_json::from_str(value).ok())
+            .ok_or_else(failure)?;
+        if right <= left || bottom <= top {
+            return Err(failure());
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+            let point = self
+                .point_through_frames(
+                    json!({"x":x,"y":y,"width":width,"height":height}),
+                    &owners,
+                    false,
+                )
+                .await?;
+            let x = point["x"].as_f64().ok_or_else(failure)?;
+            let y = point["y"].as_f64().ok_or_else(failure)?;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let offset = self
+            .transport
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression":"JSON.stringify([window.scrollX,window.scrollY])",
+                    "target":{"context":top_context,"sandbox":COMPANION_SANDBOX},
+                    "awaitPromise":false,"resultOwnership":"none",
+                }),
+            )
+            .await?;
+        let [scroll_x, scroll_y]: [f64; 2] = offset
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .and_then(|value| serde_json::from_str(value).ok())
+            .ok_or_else(failure)?;
+        Ok(
+            json!({"type":"box","x":min_x+scroll_x,"y":min_y+scroll_y,"width":max_x-min_x,"height":max_y-min_y}),
+        )
+    }
+}
+
 #[async_trait]
 impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
     async fn capture_screenshot(
@@ -5530,6 +5645,7 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &CaptureScreenshotCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
+        let context = self.context(page_id).await?;
         let (origin, clip) = match &command.mode {
             ScreenshotMode::Viewport => ("viewport", None),
             ScreenshotMode::FullPage => ("document", None),
@@ -5562,13 +5678,13 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
                     })),
                 )
             }
-            ScreenshotMode::Element { .. } => {
-                return Err(driver_error(
-                    ErrorCode::InvalidRequest,
-                    "Firefox currently supports viewport, full-page and clip screenshots",
-                    false,
-                ));
-            }
+            ScreenshotMode::Element { target } => (
+                "document",
+                Some(
+                    self.element_screenshot_clip(page_id, &context, target)
+                        .await?,
+                ),
+            ),
         };
         let session_id = self.session_id.as_ref().ok_or_else(|| {
             driver_error(
@@ -5584,7 +5700,6 @@ impl worker_pool::CaptureEngine for FirefoxCompanionWorker {
                 false,
             )
         })?;
-        let context = self.context(page_id).await?;
         let captured_at = types::WireTimestamp::now();
         let url = self
             .transport
