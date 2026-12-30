@@ -77,10 +77,16 @@ impl IntentBrowser for FakeBrowser {
     async fn wait_for(
         &self,
         _page_id: &PageId,
-        _command: &WaitForCommand,
+        command: &WaitForCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
         if self.verified {
-            Ok(Vec::new())
+            Ok(vec![Evidence::Wait {
+                condition: command.condition.clone(),
+                elapsed_ms: 1,
+                observations: 1,
+                excluded_classes: Vec::new(),
+                observed: Some("https://example.test/welcome".into()),
+            }])
         } else {
             Err(CommandError {
                 code: ErrorCode::WaitConditionTimedOut,
