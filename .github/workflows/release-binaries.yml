@@ -16,7 +16,7 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 1
     outputs:
       sha: ${{ steps.gate.outputs.sha }}
     permissions:
@@ -45,13 +45,11 @@ jobs:
           test "$TAG" = "v$VERSION"
           python3 scripts/release-gate.py "$TAG" --output-sha
 
-  # addons.mozilla.org accepts one upload per extension version, so the tag
-  # push submits the companion once, to the listed channel, before the
-  # platform builds. Manual re-attach runs fetch the approved signed file.
+  # Submit once per tag while the platform binaries compile.
   sign-companion:
     needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
     outputs:
       signed: ${{ steps.fetch.outputs.signed }}
     steps:
@@ -69,6 +67,7 @@ jobs:
           pnpm --filter @cavi-ai/bobby-firefox-companion build
       - name: Submit the companion to addons.mozilla.org
         id: submit
+        timeout-minutes: 2
         if: github.event_name == 'push'
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
@@ -94,6 +93,7 @@ jobs:
       # then ships the companion unsigned; a re-attach run after approval adds it.
       - name: Fetch the signed companion from addons.mozilla.org
         id: fetch
+        timeout-minutes: 3
         if: github.event_name == 'workflow_dispatch' || steps.submit.outputs.submitted == 'true'
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
@@ -106,7 +106,7 @@ jobs:
           status=0
           python3 scripts/amo_signed_companion.py \
             --manifest packages/firefox-companion/manifest.json \
-            --out bobby-firefox-companion.xpi \
+            --out packages/firefox-companion/dist/bobby-firefox-companion.xpi \
             --wait "$wait" || status=$?
           if [[ $status -eq 0 ]]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -116,17 +116,17 @@ jobs:
           else
             exit 1
           fi
-      - if: steps.fetch.outputs.signed == 'true'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          name: bobby-firefox-companion-signed
-          path: bobby-firefox-companion.xpi
+          name: firefox-companion-release
+          path: packages/firefox-companion/dist/
+          if-no-files-found: error
 
   build:
-    needs: [preflight, sign-companion]
+    needs: preflight
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &release-platforms
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -150,35 +150,11 @@ jobs:
             asset_os: windows
             asset_arch: x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 9
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      # No `version:` input. pnpm/action-setup@v6 errors on a version given both
-      # here and as `packageManager` in package.json, which failed all five
-      # v0.9.0 binary builds. ci.yml, publish.yml, and publish-docs.yml already
-      # take the version from package.json alone.
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24.18.1
-          cache: pnpm
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - name: Build Firefox companion bundle
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter @cavi-ai/bobby-firefox-companion build
-      # `bobby install --companion` installs this build into the profile, so
-      # release Firefox accepts it; it rides inside firefox-companion/.
-      - name: Add the signed companion build
-        if: needs.sign-companion.outputs.signed == 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: bobby-firefox-companion-signed
-          path: packages/firefox-companion/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -187,32 +163,63 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build release bobby + gateways
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cargo build --release --locked \
             -p bobby-browser -p mcp-gateway -p acp-gateway \
             --target "${{ matrix.target }}"
+          OUT="target/${{ matrix.target }}/release"
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            tar -cf release-binaries.tar -C "$OUT" bobby.exe mcp-gateway.exe acp-gateway.exe
+          else
+            strip "$OUT/bobby" "$OUT/mcp-gateway" "$OUT/acp-gateway"
+            tar -cf release-binaries.tar -C "$OUT" bobby mcp-gateway acp-gateway
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compiled-${{ matrix.target }}
+          path: release-binaries.tar
+          compression-level: 0
+          if-no-files-found: error
+
+  package:
+    needs: [build, sign-companion]
+    strategy:
+      fail-fast: false
+      matrix: *release-platforms
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiled-${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: firefox-companion-release
+          path: packages/firefox-companion/dist
+      - name: Package the release archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
           VERSION="${TAG#v}"
           STAGE="bobby-browser-${VERSION}-${{ matrix.asset_os }}-${{ matrix.asset_arch }}"
-          OUT="target/${{ matrix.target }}/release"
           mkdir -p "$STAGE"
+          tar -xf release-binaries.tar -C "$STAGE"
           cp LICENSE "$STAGE/LICENSE"
           git archive HEAD -- scripts/vision-mlx | tar -xf - -C "$STAGE"
           cp -R packages/firefox-companion/dist "$STAGE/firefox-companion"
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
-            cp "$OUT/bobby.exe" "$STAGE/bobby.exe"
-            cp "$OUT/mcp-gateway.exe" "$STAGE/mcp-gateway.exe"
-            cp "$OUT/acp-gateway.exe" "$STAGE/acp-gateway.exe"
             python -m zipfile -c "${STAGE}.zip" "$STAGE"
             echo "ASSET=${STAGE}.zip" >> "$GITHUB_ENV"
           else
-            # Drop debug symbols from released binaries; local cargo builds stay unstripped.
-            strip "$OUT/bobby" "$OUT/mcp-gateway" "$OUT/acp-gateway"
-            cp "$OUT/bobby" "$STAGE/bobby"
-            cp "$OUT/mcp-gateway" "$STAGE/mcp-gateway"
-            cp "$OUT/acp-gateway" "$STAGE/acp-gateway"
             COPYFILE_DISABLE=1 tar -czf "${STAGE}.tar.gz" "$STAGE"
             echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
           fi
@@ -252,9 +259,11 @@ jobs:
         with:
           name: bobby-browser-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
           path: ${{ env.ASSET }}
+          compression-level: 0
+          if-no-files-found: error
 
   release:
-    needs: [preflight, build]
+    needs: [preflight, package]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     # Uploading assets needs write here even though the workflow already
@@ -275,6 +284,7 @@ jobs:
         run: python3 scripts/release-gate.py "$TAG"
       - uses: actions/download-artifact@v8
         with:
+          pattern: bobby-browser-*
           path: dist
           merge-multiple: true
       # Nothing else creates the release. `gh release upload` answers "release
@@ -343,15 +353,18 @@ jobs:
   dispatch-sdks:
     needs: [preflight, release, docs]
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 1
     permissions:
       actions: write
       contents: read
+    outputs:
+      runs: ${{ steps.dispatch.outputs.runs }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
       - name: Verify release assets and dispatch SDK publishers
+        id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -359,6 +372,47 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/release-gate.py "$TAG" --assets
+          runs=()
           for workflow in publish.yml publish-crates.yml publish-python.yml; do
-            gh workflow run "$workflow" --ref "$TAG" -f tag="$TAG" -f commit="$RELEASE_COMMIT" -f dry_run=false
+            run="$(gh api --method POST \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
+              -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[commit]=$RELEASE_COMMIT" \
+              -f "inputs[dry_run]=false" --jq '.workflow_run_id | numbers')"
+            [[ "$run" =~ ^[0-9]+$ ]]
+            runs+=("$run")
           done
+          echo "runs=${runs[*]}" >> "$GITHUB_OUTPUT"
+
+  complete:
+    needs: [homebrew, dispatch-sdks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: read
+    steps:
+      - name: Require all publishers to finish within 15 minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_RUNS: ${{ needs.dispatch-sdks.outputs.runs }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [[ "$GITHUB_RUN_ATTEMPT" == "1" ]]; then
+            start="$(gh api "$endpoint" --jq '.created_at | fromdateiso8601')"
+          else
+            start="$(gh api "$endpoint/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at | fromdateiso8601')"
+          fi
+          read -r -a runs <<< "$SDK_RUNS"
+          [[ ${#runs[@]} -eq 3 ]]
+          for run in "${runs[@]}"; do
+            remaining=$((start + 900 - $(date +%s)))
+            if (( remaining <= 0 )); then
+              echo "::error::Release exceeded 15 minutes"
+              exit 1
+            fi
+            timeout "${remaining}s" gh run watch "$run" --repo "$GITHUB_REPOSITORY" --compact --exit-status
+          done
+          elapsed=$(( $(date +%s) - start ))
+          echo "Release and SDK publication finished in ${elapsed}s"
+          (( elapsed <= 900 ))

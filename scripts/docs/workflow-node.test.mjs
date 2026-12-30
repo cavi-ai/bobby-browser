@@ -102,7 +102,7 @@ test("release archives certify clean installs and upgrades on every release plat
   assert.match(releaseWorkflow, /git rev-parse --verify "refs\/tags\/\$\{TAG\}\^\{commit\}"/);
   assert.match(releaseWorkflow, /test "\$GITHUB_REF_TYPE" = tag/);
   assert.match(releaseWorkflow, /git merge-base --is-ancestor "\$sha" HEAD\s+test "\$sha" = "\$\(git rev-parse --verify "\$\{GITHUB_SHA\}\^\{commit\}"\)"\s+git checkout --detach "\$GITHUB_SHA"/);
-  assert.equal(releaseWorkflow.match(/ref: \$\{\{ github\.sha \}\}/g)?.length, 4);
+  assert.equal(releaseWorkflow.match(/ref: \$\{\{ github\.sha \}\}/g)?.length, 5);
   assert.match(releaseWorkflow, /cargo build --release --locked/);
   assert.match(releaseWorkflow, /cp LICENSE "\$STAGE\/LICENSE"/);
   assert.match(releaseWorkflow, /cmp LICENSE "\$\{STAGE_DIR\}\/LICENSE"/);
@@ -126,7 +126,7 @@ test("release workflows bind packaged sources to the verified tag", async () => 
   assert.match(release, /test "\$TAG" = "v\$VERSION"/);
   assert.match(release, /VERSION="\$\{TAG#v\}"/);
   assert.doesNotMatch(release, /VERSION="\$\{GITHUB_REF_NAME#v\}"/);
-  assert.match(release, /--ref "\$TAG" -f tag="\$TAG" -f commit="\$RELEASE_COMMIT"/);
+  assert.match(release, /-f ref="\$TAG" -f "inputs\[tag\]=\$TAG" -f "inputs\[commit\]=\$RELEASE_COMMIT"/);
   assert.match(docs, /COMMIT="\$\(git rev-parse HEAD\)"/);
   assert.match(docs, /if \[ "\$DRY_RUN" != "true" \]/);
   assert.match(docs, /"\$COMMIT" != "\$TAG_COMMIT"/);
@@ -136,4 +136,16 @@ test("release workflows bind packaged sources to the verified tag", async () => 
     assert.match(publisher, /test "\$GITHUB_SHA" = "\$RELEASE_COMMIT"/);
     assert.match(publisher, /release-gate\.py "\$RELEASE_TAG" --assets/);
   }
+});
+
+test("release builds overlap AMO signing and time the completed publications", async () => {
+  const release = await readFile(new URL(".github/workflows/release-binaries.yml", root), "utf8");
+  assert.match(release, /sign-companion:\s+needs: preflight/);
+  assert.match(release, /build:\s+needs: preflight\s+strategy:/);
+  assert.match(release, /package:\s+needs: \[build, sign-companion\]/);
+  assert.match(release, /release:\s+needs: \[preflight, package\]/);
+  assert.match(release, /complete:\s+needs: \[homebrew, dispatch-sdks\]/);
+  assert.match(release, /\.created_at \| fromdateiso8601/);
+  assert.match(release, /timeout "\$\{remaining\}s" gh run watch .*--exit-status/);
+  assert.match(release, /elapsed <= 900/);
 });
