@@ -248,6 +248,9 @@ pub struct AppState {
     // One `Semaphore` per principal, created lazily on a principal's first request.
     // Bounded by `max_principals` in the steady state; entries are not evicted on revoke.
     principal_permits: Arc<RwLock<HashMap<PrincipalId, Arc<Semaphore>>>>,
+    // Dedicated SSE stream permits per principal, separate from RPC permits so
+    // an open stream does not block `POST /v1/mcp` or REST calls.
+    principal_stream_permits: Arc<RwLock<HashMap<PrincipalId, Arc<Semaphore>>>>,
     mcp_servers: mcp_http::McpServers,
     mcp_resources: mcp_gateway::ArtifactResources,
     mcp_startup_toolset: Option<mcp_gateway::toolset::Toolset>,
@@ -279,6 +282,7 @@ impl AppState {
             artifacts: ArtifactCatalog::default(),
             in_flight_requests: Arc::new(Semaphore::new(interface.max_connections)),
             principal_permits: Arc::new(RwLock::new(HashMap::new())),
+            principal_stream_permits: Arc::new(RwLock::new(HashMap::new())),
             mcp_servers: mcp_http::McpServers::default(),
             mcp_resources: mcp_gateway::ArtifactResources::default(),
             mcp_startup_toolset: None,

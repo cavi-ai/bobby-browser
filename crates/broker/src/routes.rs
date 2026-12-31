@@ -20,7 +20,10 @@ use types::{
 use uuid::Uuid;
 
 use crate::{
-    auth::{authorize_boundary, interface_error, AuthenticatedRequest, ProtocolError},
+    auth::{
+        acquire_principal_stream_permit, authorize_boundary, interface_error, AuthenticatedRequest,
+        ProtocolError,
+    },
     jobs::JobSubmitOutcome,
     AppState,
 };
@@ -430,11 +433,18 @@ async fn events(
 ) -> Result<Response, ProtocolError> {
     authorize_boundary(&request, InterfaceOperation::SubscribeEvents)?;
     if query.stream {
+        let permit = acquire_principal_stream_permit(
+            &state,
+            request.handle.principal_id(),
+            request.context.correlation_id.clone(),
+        )
+        .await?;
         return Ok(event_stream_response(
             state.events.clone(),
             request.handle.clone(),
             query.after,
             query.limit,
+            permit,
         ));
     }
     let wait =
@@ -472,6 +482,7 @@ fn event_stream_response(
     handle: interface_core::CapabilityHandle,
     after: u64,
     limit: usize,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
     use axum::response::sse::Event as SseEvent;
     use futures_util::stream;
@@ -501,8 +512,9 @@ fn event_stream_response(
                 pending: Default::default(),
                 done: false,
             },
+            permit,
         ),
-        move |(store, handle, mut cursor)| async move {
+        move |(store, handle, mut cursor, permit)| async move {
             let authorized = || started_at.elapsed() < lifetime && event_stream_authorized(&handle);
             loop {
                 if cursor.done || !authorized() {
@@ -517,7 +529,7 @@ fn event_stream_response(
                         .unwrap_or_else(|_| SseEvent::default().data(""));
                     return Some((
                         Ok::<_, std::convert::Infallible>(sse),
-                        (store, handle, cursor),
+                        (store, handle, cursor, permit),
                     ));
                 }
                 let outcome = {
@@ -552,7 +564,7 @@ fn event_stream_response(
                             .event("event.gap")
                             .json_data(gap)
                             .unwrap_or_else(|_| SseEvent::default().data(""));
-                        return Some((Ok(sse), (store, handle, cursor)));
+                        return Some((Ok(sse), (store, handle, cursor, permit)));
                     }
                     Read::Heartbeat => {
                         if !authorized() {
@@ -560,7 +572,7 @@ fn event_stream_response(
                         }
                         return Some((
                             Ok(SseEvent::default().comment("keep-alive")),
-                            (store, handle, cursor),
+                            (store, handle, cursor, permit),
                         ));
                     }
                 }
