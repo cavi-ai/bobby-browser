@@ -70,6 +70,13 @@ test("reusable docs workflow preserves caller dry-run through every publish guar
   );
 });
 
+test("the docs publish job fails when consumer dispatch fails", async () => {
+  const workflow = await readFile(new URL(".github/workflows/publish-docs.yml", root), "utf8");
+  const dispatch = workflow.split("\n      - name: Notify the documentation consumer\n")[1]?.split("\n      - ")[0];
+  assert.ok(dispatch, "the documentation consumer must be notified");
+  assert.doesNotMatch(dispatch, /^\s*continue-on-error:/m);
+});
+
 test("binary releases carry the Firefox companion through supported installers", async () => {
   const [workflow, installer, formula] = await Promise.all([
     readFile(new URL("../../.github/workflows/release-binaries.yml", import.meta.url), "utf8"),
@@ -152,6 +159,8 @@ test("release reuses platform builds and records publication time without enforc
   assert.match(probe, /name: compiled-x86_64-unknown-linux-gnu/);
   assert.match(probe, /name: Build bobby and the MCP gateway\s+if: \$\{\{ !inputs\.use-release-binaries \}\}/);
   assert.doesNotMatch(probe, /tags:/);
+  assert.match(probe, /concurrency:\s+group: mcp-eval-\$\{\{ inputs\.use-release-binaries && 'release' \|\| 'manual' \}\}-\$\{\{ github\.ref \}\}/,
+    "manual and release probes on the same ref must use different concurrency groups");
   assert.match(release, /release:\s+needs: \[preflight, sign-companion, package, mcp-eval\]/);
   assert.match(release, /complete:\s+needs: \[homebrew, dispatch-sdks\]/);
   assert.match(release, /\.created_at \| fromdateiso8601/);

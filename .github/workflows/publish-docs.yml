@@ -162,7 +162,6 @@ jobs:
 
       - name: Notify the documentation consumer
         if: ${{ env.DRY_RUN != 'true' }}
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           ENVELOPE: ${{ steps.artifact.outputs.envelope }}
