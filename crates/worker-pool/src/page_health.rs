@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use types::{PageHealthEntry, PageHealthKind};
 
 const MAX_ENTRIES: usize = 64;
+pub(crate) const MAX_PENDING_REQUESTS: usize = 512;
 const MAX_MESSAGE_CHARS: usize = 300;
 const MAX_SOURCE_CHARS: usize = 2048;
 /// Pages probe for installed extensions by fetching their resources; those
@@ -14,6 +15,56 @@ const EXTENSION_SCHEMES: [&str; 3] = [
     "moz-extension:",
     "safari-web-extension:",
 ];
+
+/// Bounded FIFO map of in-flight request IDs to URL strings.
+/// Evicts the oldest inserted entry once `cap` is reached.
+pub(crate) struct PendingRequestUrls<K> {
+    cap: usize,
+    order: VecDeque<K>,
+    entries: HashMap<K, String>,
+}
+
+impl<K: Eq + Hash + Clone> PendingRequestUrls<K> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: K, url: String) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = url;
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, url);
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<String> {
+        let value = self.entries.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+        }
+        Some(value)
+    }
+}
+
+impl<K: Eq + Hash + Clone> Default for PendingRequestUrls<K> {
+    fn default() -> Self {
+        Self::new(MAX_PENDING_REQUESTS)
+    }
+}
 
 /// Bounded per-page record of console errors, uncaught exceptions and failed
 /// requests. Repeats of one problem raise its count instead of adding entries.
@@ -198,5 +249,41 @@ mod tests {
         logs.record(&0, PageHealthKind::ConsoleError, &"x".repeat(400), None);
         let long = logs.take_new(&0).pop().unwrap();
         assert_eq!(long.message.chars().count(), MAX_MESSAGE_CHARS + 1);
+    }
+
+    #[test]
+    fn pending_request_urls_are_capped_and_evict_oldest_first() {
+        let mut urls = PendingRequestUrls::<usize>::default();
+        for id in 0..MAX_PENDING_REQUESTS + 5 {
+            urls.insert(id, format!("https://example.test/{id}"));
+        }
+        assert_eq!(urls.entries.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(urls.order.len(), MAX_PENDING_REQUESTS);
+        for evicted in 0..5 {
+            assert_eq!(urls.remove(&evicted), None);
+        }
+        assert_eq!(urls.remove(&5), Some("https://example.test/5".to_owned()));
+        assert_eq!(
+            urls.remove(&(MAX_PENDING_REQUESTS + 4)),
+            Some(format!("https://example.test/{}", MAX_PENDING_REQUESTS + 4))
+        );
+        assert_eq!(urls.entries.len(), urls.order.len());
+    }
+
+    #[test]
+    fn pending_request_urls_update_in_place_and_keep_order_in_sync() {
+        let mut urls = PendingRequestUrls::new(3);
+        urls.insert("a", "https://example.test/1".to_owned());
+        urls.insert("b", "https://example.test/2".to_owned());
+        urls.insert("a", "https://example.test/1b".to_owned());
+        urls.insert("c", "https://example.test/3".to_owned());
+        urls.insert("d", "https://example.test/4".to_owned());
+        assert_eq!(urls.entries.len(), 3);
+        assert_eq!(urls.order.len(), 3);
+        assert_eq!(urls.remove(&"a"), None);
+        assert_eq!(urls.remove(&"b"), Some("https://example.test/2".to_owned()));
+        assert_eq!(urls.remove(&"c"), Some("https://example.test/3".to_owned()));
+        assert_eq!(urls.remove(&"d"), Some("https://example.test/4".to_owned()));
+        assert_eq!(urls.order.len(), 0);
     }
 }
