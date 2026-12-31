@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `WaitCondition` supports fixed delays and restricts `all` to pollable conditions.
+- Form outcomes can carry page-derived `networkActivity` evidence.
+
 ## 0.30.0
 
 - `issuePrincipal()` and `revokePrincipal()` issue and revoke scoped principals.

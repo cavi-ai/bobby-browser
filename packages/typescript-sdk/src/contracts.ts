@@ -100,14 +100,11 @@ export interface FocusedControl { tag: string; role?: string; name?: string; }
 export interface TargetFingerprint { pageId: Id; frame: string | null; role: string | null; name: string | null; stableAttributes: Record<string, string>; }
 export interface CandidateEvidence { role: string | null; name: string | null; ordinal?: number; score: number; reasons: string[]; }
 export interface PageEvidence { pageId: Id; url: string; title: string; }
-export type WaitCondition =
-  | { kind: "delay"; durationMs: number }
+type PollWaitCondition =
   | { kind: "element"; target: TargetSpec; state: "attached" | "detached" | "visible" | "hidden" | "enabled" | "disabled" }
   | { kind: "text" | "value"; target: TargetSpec; matcher: TextMatch }
   | { kind: "url"; matcher: TextMatch }
   | { kind: "document"; ready: "commit" | "domContentLoaded" | "interactive" | "networkIdle" }
-  /** Holds when every listed condition, 1 to 16 and not nested, holds in the same poll. */
-  | { kind: "all"; conditions: WaitCondition[] }
   | {
       kind: "networkQuiet";
       idleMs: number;
@@ -116,6 +113,12 @@ export type WaitCondition =
       ignoreResourceTypes?: NetworkResourceType[];
       ignoreLongLived?: boolean;
     };
+
+export type WaitCondition =
+  | PollWaitCondition
+  | { kind: "delay"; durationMs: number }
+  /** Holds when its 1 to 16 conditions hold in the same poll. */
+  | { kind: "all"; conditions: PollWaitCondition[] };
 
 export type NetworkResourceType =
   | "Document"

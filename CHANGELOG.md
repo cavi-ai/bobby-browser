@@ -2,9 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- `wait_for` accepts `durationMs` for a fixed delay, and the SDK exposes the `delay` wait condition.
+- `screenshot`, `intent_complete_form`, and `intent_submit_and_verify` accept `fileOnly` for screenshot artifact links without inline images.
+- `recovery_status` can return a workflow's checkpoint and receipt summary, and form timeouts can include recent network activity.
+
 ### Changed
 
+- `workflow_start` requires an explicit `profile`. Pass `"profile": "default"` to select the default profile.
+- Use `make setup` for first-time onboarding. `make install` and `make upgrade` install the CLI and gateways.
+- The MCP Explore catalog fits within 7,000 tokens.
 - Release binaries build with the default release profile, and the macOS x64 archive is cross-built on arm64.
+
+### Fixed
+
+- Form workflows verify native selects, suggestion boxes, visible date cells, and submit validation more reliably.
+- Event streams enforce principal quotas and stop delivering events when the credential expires or is revoked.
+- Firefox network logs stay scoped to their page, and unsupported focus emulation reports a non-retryable error.
+- Page health bounds request tracking and filters extension-initiated request failures.
+- Saved workflows redact username-only URL credentials, and HTTP caching keeps ETag and Last-Modified validators separate.
 
 ## 0.30.0 - 2026-12-29
 

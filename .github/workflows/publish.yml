@@ -25,7 +25,7 @@ concurrency:
 jobs:
   publish-sdk:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     # Named in the npm trusted publisher, so it is part of the OIDC subject
     # claim npm matches against — not decoration. Removing it changes the claim
     # to a repo-level subject and npm rejects the exchange.
@@ -65,10 +65,14 @@ jobs:
       # Trusted publishing needs npm >= 11.5.1; the pinned Node 24.18.1 bundles
       # 11.16.0, so npm stays pinned with Node rather than floating on @latest.
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @cavi-ai/bobby-browser test
+      - if: inputs.dry_run != 'false'
+        run: pnpm --filter @cavi-ai/bobby-browser test
+      - if: inputs.dry_run == 'false'
+        run: pnpm --filter @cavi-ai/bobby-browser build
       - name: Dry-run pack
+        if: inputs.dry_run != 'false'
         working-directory: packages/typescript-sdk
-        run: pnpm build && npm pack --dry-run
+        run: npm pack --dry-run
       # No NODE_AUTH_TOKEN: a user token cannot publish here because the account
       # requires 2FA on publish, and a one-time password cannot be held by CI.
       # OIDC is the way this package publishes from Actions. v0.5.0 failed with

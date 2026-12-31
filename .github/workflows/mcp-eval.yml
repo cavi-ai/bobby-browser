@@ -1,15 +1,18 @@
 name: mcp-eval
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      use-release-binaries:
+        type: boolean
+        required: true
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: mcp-eval-${{ github.ref }}
+  group: mcp-eval-${{ inputs.use-release-binaries && 'release' || 'manual' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -17,18 +20,21 @@ jobs:
     name: mcp-eval · probe bobby's MCP surface
     if: ${{ !github.event.repository.private }} # public repos only (Actions is billed when private)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
       BOBBY_CHROME_NO_SANDBOX: "1"
       BOBBY_MCP_EVAL_FIXTURE: "1"
+      BINARY_DIR: ${{ inputs.use-release-binaries && 'target/release-eval' || 'target/debug' }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
+        if: ${{ !inputs.use-release-binaries }}
         run: rustup show
 
       - name: Cache cargo
+        if: ${{ !inputs.use-release-binaries }}
         uses: actions/cache@v6
         with:
           path: |
@@ -39,7 +45,18 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Build bobby and the MCP gateway
+        if: ${{ !inputs.use-release-binaries }}
         run: cargo build -p bobby-browser -p mcp-gateway --locked
+
+      - uses: actions/download-artifact@v8
+        if: inputs.use-release-binaries
+        with:
+          name: compiled-x86_64-unknown-linux-gnu
+          path: ${{ env.BINARY_DIR }}
+
+      - name: Extract the release binaries
+        if: inputs.use-release-binaries
+        run: tar -xf "$BINARY_DIR/release-binaries.tar" -C "$BINARY_DIR"
 
       - name: Install Chrome
         uses: browser-actions/setup-chrome@latest
@@ -54,7 +71,7 @@ jobs:
           "$(readlink -f "$BIN")" --version
 
       - name: Mint a loopback bootstrap credential
-        run: ./target/debug/bobby init --path "$RUNNER_TEMP/bootstrap.env" --force
+        run: ./"$BINARY_DIR"/bobby init --path "$RUNNER_TEMP/bootstrap.env" --force
 
       - name: Probe the MCP server with mcpeval
         uses: cavi-ai/mcp-eval@main
@@ -62,6 +79,6 @@ jobs:
           server: bobby-browser
           manifest: mcp-eval.manifest.json
           command: >-
-            ["./target/debug/bobby", "mcp-stdio",
+            ["./${{ env.BINARY_DIR }}/bobby", "mcp-stdio",
              "--bootstrap-env", "${{ runner.temp }}/bootstrap.env",
              "--no-vision"]

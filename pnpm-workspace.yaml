@@ -4,3 +4,6 @@ packages:
 
 onlyBuiltDependencies:
   - esbuild
+
+overrides:
+  'puppeteer-core>ws': ^8.23.4
