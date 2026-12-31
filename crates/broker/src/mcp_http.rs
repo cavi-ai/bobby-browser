@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 use types::{CorrelationId, PrincipalId};
 
 use crate::{
-    auth::{acquire_principal_permit, ProtocolError},
+    auth::{acquire_principal_permit, acquire_principal_stream_permit, ProtocolError},
     AppState,
 };
 
@@ -157,6 +157,7 @@ const MCP_STREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs
 struct McpStream {
     handle: CapabilityHandle,
     notifications: mcp_gateway::NotificationStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// `GET /v1/mcp`: the streamable-HTTP SSE channel, one JSON-RPC frame per SSE
@@ -176,6 +177,14 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         Err(error) => return ProtocolError::from(error).into_response(),
     };
     drop(bearer);
+
+    let permit =
+        match acquire_principal_stream_permit(&state, handle.principal_id(), CorrelationId::new())
+            .await
+        {
+            Ok(permit) => permit,
+            Err(error) => return error.into_response(),
+        };
 
     let notifications = {
         let server = state
@@ -199,6 +208,7 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         McpStream {
             handle,
             notifications,
+            _permit: permit,
         },
         |mut stream| async move {
             // Must be re-checked every poll, not just at connect: the stream
