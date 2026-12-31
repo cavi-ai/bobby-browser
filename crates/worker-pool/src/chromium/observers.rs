@@ -1,6 +1,9 @@
 //! Per-page Chromium event observers for HAR capture, page health, and dialogs.
 
 use super::*;
+use crate::page_health::PendingRequestUrls;
+use chromiumoxide::cdp::browser_protocol::network::{EventLoadingFailed, RequestId};
+use types::PageHealthKind;
 
 impl ChromiumWorker {
     /// Lazily attaches the per-page HAR collector: three CDP network event
@@ -157,14 +160,12 @@ impl ChromiumWorker {
     /// errors (see `set_runtime_events`); network problems always do.
     pub(super) async fn watch_page_health(&self, page_id: &PageId, page: &Page) {
         use chromiumoxide::cdp::browser_protocol::network::{
-            EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-            EventResponseReceived, RequestId,
+            EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
         };
         use chromiumoxide::cdp::js_protocol::runtime::{
             ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown,
         };
         use chromiumoxide::MethodType;
-        use types::PageHealthKind;
 
         let Ok(mut events) = page
             .ordered_event_listener(vec![
@@ -182,7 +183,7 @@ impl ChromiumWorker {
         let logs = Arc::downgrade(&self.page_health);
         let key = page_id.clone();
         let task = tokio::spawn(async move {
-            let mut urls = crate::page_health::PendingRequestUrls::<RequestId>::default();
+            let mut urls = PendingRequestUrls::default();
             while let Some(event) = events.next().await {
                 let event = event.as_any();
                 let (kind, message, source, extension_initiated) =
@@ -197,20 +198,10 @@ impl ChromiumWorker {
                         urls.remove(&event.request_id);
                         continue;
                     } else if let Some(event) = event.downcast_ref::<EventLoadingFailed>() {
-                        let pending = urls.remove(&event.request_id);
-                        if event.canceled == Some(true) {
+                        let Some(failure) = request_failure(&mut urls, event) else {
                             continue;
-                        }
-                        let (url, extension_initiated) = match pending {
-                            Some(pending) => (Some(pending.url), pending.extension_initiated),
-                            None => (None, false),
                         };
-                        (
-                            PageHealthKind::RequestFailed,
-                            event.error_text.clone(),
-                            url,
-                            extension_initiated,
-                        )
+                        failure
                     } else if let Some(event) = event.downcast_ref::<EventResponseReceived>() {
                         // A response can still fail while its body is loading.
                         if event.response.status < 400 {
@@ -326,6 +317,23 @@ impl ChromiumWorker {
             previous.abort();
         }
     }
+}
+
+pub(super) fn request_failure(
+    urls: &mut PendingRequestUrls<RequestId>,
+    event: &EventLoadingFailed,
+) -> Option<(PageHealthKind, String, Option<String>, bool)> {
+    // Without the request URL, the log cannot filter extension probes.
+    let pending = urls.remove(&event.request_id)?;
+    if event.canceled == Some(true) {
+        return None;
+    }
+    Some((
+        PageHealthKind::RequestFailed,
+        event.error_text.clone(),
+        Some(pending.url),
+        pending.extension_initiated,
+    ))
 }
 
 pub(super) fn chromium_initiator_is_extension(

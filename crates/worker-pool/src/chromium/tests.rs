@@ -1,5 +1,46 @@
 use super::bound_observed;
 
+#[test]
+fn page_health_ignores_request_failures_after_url_eviction() {
+    use super::observers::request_failure;
+    use crate::page_health::PendingRequestUrls;
+    use chromiumoxide::cdp::browser_protocol::network::{EventLoadingFailed, RequestId};
+    use types::PageHealthKind;
+
+    let mut urls = PendingRequestUrls::new(1);
+    urls.insert(
+        RequestId::new("extension"),
+        "chrome-extension://probe/icon.png".into(),
+        None,
+    );
+    urls.insert(
+        RequestId::new("current"),
+        "https://example.test/resource".into(),
+        None,
+    );
+
+    let mut event: EventLoadingFailed = serde_json::from_value(serde_json::json!({
+        "requestId": "extension",
+        "timestamp": 1.0,
+        "type": "Image",
+        "errorText": "net::ERR_FAILED",
+        "canceled": false,
+    }))
+    .unwrap();
+    assert!(request_failure(&mut urls, &event).is_none());
+
+    event.request_id = RequestId::new("current");
+    assert_eq!(
+        request_failure(&mut urls, &event),
+        Some((
+            PageHealthKind::RequestFailed,
+            "net::ERR_FAILED".into(),
+            Some("https://example.test/resource".into()),
+            false,
+        )),
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn headless_profile_conflicts_refuse_before_launch_or_notification() {

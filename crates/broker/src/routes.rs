@@ -20,7 +20,10 @@ use types::{
 use uuid::Uuid;
 
 use crate::{
-    auth::{authorize_boundary, interface_error, AuthenticatedRequest, ProtocolError},
+    auth::{
+        acquire_principal_stream_permit, authorize_boundary, interface_error, AuthenticatedRequest,
+        ProtocolError,
+    },
     jobs::JobSubmitOutcome,
     AppState,
 };
@@ -430,11 +433,18 @@ async fn events(
 ) -> Result<Response, ProtocolError> {
     authorize_boundary(&request, InterfaceOperation::SubscribeEvents)?;
     if query.stream {
+        let permit = acquire_principal_stream_permit(
+            &state,
+            request.handle.principal_id(),
+            request.context.correlation_id.clone(),
+        )
+        .await?;
         return Ok(event_stream_response(
             state.events.clone(),
-            request.context.principal_id.clone(),
+            request.handle.clone(),
             query.after,
             query.limit,
+            permit,
         ));
     }
     let wait =
@@ -464,12 +474,15 @@ const EVENT_STREAM_HEARTBEAT: std::time::Duration = std::time::Duration::from_se
 /// Server-sent-event stream of the principal-scoped event history. Each event's
 /// `id` is its cursor, so clients resume with `after` or `Last-Event-ID`. A
 /// cursor gap is terminal: an `event.gap` notification is emitted and the
-/// stream closes, matching the 409 poll path.
+/// stream closes, matching the 409 poll path. Revocation, expiry, or loss of
+/// `SubscribeEvents` terminates the stream before reading or emitting further
+/// frames (including already-buffered events).
 fn event_stream_response(
     store: interface_core::EventStore,
-    principal: types::PrincipalId,
+    handle: interface_core::CapabilityHandle,
     after: u64,
     limit: usize,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
     use axum::response::sse::Event as SseEvent;
     use futures_util::stream;
@@ -486,20 +499,25 @@ fn event_stream_response(
         done: bool,
     }
 
+    let started_at = tokio::time::Instant::now();
+    let lifetime = std::time::Duration::try_from(handle.expires_at() - types::WireTimestamp::now())
+        .unwrap_or_default();
     let stream = stream::unfold(
         (
             store,
-            principal,
+            handle,
             Cursor {
                 after,
                 limit,
                 pending: Default::default(),
                 done: false,
             },
+            permit,
         ),
-        |(store, principal, mut cursor)| async move {
+        move |(store, handle, mut cursor, permit)| async move {
+            let authorized = || started_at.elapsed() < lifetime && event_stream_authorized(&handle);
             loop {
-                if cursor.done {
+                if cursor.done || !authorized() {
                     return None;
                 }
                 if let Some(event) = cursor.pending.pop_front() {
@@ -511,13 +529,23 @@ fn event_stream_response(
                         .unwrap_or_else(|_| SseEvent::default().data(""));
                     return Some((
                         Ok::<_, std::convert::Infallible>(sse),
-                        (store, principal, cursor),
+                        (store, handle, cursor, permit),
                     ));
                 }
                 let outcome = {
-                    let read = store.read_after_for(&principal, cursor.after.into(), cursor.limit);
-                    tokio::pin!(read);
-                    match tokio::time::timeout(EVENT_STREAM_HEARTBEAT, read).await {
+                    let read = store.read_after_for(
+                        handle.principal_id(),
+                        cursor.after.into(),
+                        cursor.limit,
+                    );
+                    let wait =
+                        EVENT_STREAM_HEARTBEAT.min(lifetime.saturating_sub(started_at.elapsed()));
+                    let result = tokio::select! {
+                        biased;
+                        () = handle.wait_until_revoked() => return None,
+                        result = tokio::time::timeout(wait, read) => result,
+                    };
+                    match result {
                         Ok(Ok(batch)) => Read::Events(batch.events.into()),
                         Ok(Err(gap)) => Read::Gap(gap),
                         Err(_) => Read::Heartbeat,
@@ -528,17 +556,23 @@ fn event_stream_response(
                         cursor.pending = events;
                     }
                     Read::Gap(gap) => {
+                        if !authorized() {
+                            return None;
+                        }
                         cursor.done = true;
                         let sse = SseEvent::default()
                             .event("event.gap")
                             .json_data(gap)
                             .unwrap_or_else(|_| SseEvent::default().data(""));
-                        return Some((Ok(sse), (store, principal, cursor)));
+                        return Some((Ok(sse), (store, handle, cursor, permit)));
                     }
                     Read::Heartbeat => {
+                        if !authorized() {
+                            return None;
+                        }
                         return Some((
                             Ok(SseEvent::default().comment("keep-alive")),
-                            (store, principal, cursor),
+                            (store, handle, cursor, permit),
                         ));
                     }
                 }
@@ -546,6 +580,17 @@ fn event_stream_response(
         },
     );
     axum::response::sse::Sse::new(stream).into_response()
+}
+
+fn event_stream_authorized(handle: &interface_core::CapabilityHandle) -> bool {
+    let now = types::WireTimestamp::now();
+    if !handle.is_valid_at(now) {
+        return false;
+    }
+    let context = handle.context(now + jiff::SignedDuration::from_mins(1), None);
+    interface_core::AuthorizationGuard::new(handle.clone())
+        .authorize(&context, InterfaceOperation::SubscribeEvents)
+        .is_ok()
 }
 
 async fn artifact(

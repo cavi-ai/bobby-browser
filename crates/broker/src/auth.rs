@@ -331,30 +331,65 @@ pub(crate) async fn acquire_principal_permit(
     principal: &PrincipalId,
     correlation_id: CorrelationId,
 ) -> Result<OwnedSemaphorePermit, ProtocolError> {
-    let existing = state.principal_permits.read().await.get(principal).cloned();
+    acquire_scoped_principal_permit(
+        &state.principal_permits,
+        principal,
+        state.interface.max_principals,
+        state.interface.max_in_flight_per_principal,
+        correlation_id,
+        "principal in-flight capacity exhausted",
+    )
+    .await
+}
+
+/// Acquires a dedicated owned SSE stream permit for `principal`, separate from
+/// RPC in-flight permits so open streams do not block `POST /v1/mcp` or REST calls.
+pub(crate) async fn acquire_principal_stream_permit(
+    state: &AppState,
+    principal: &PrincipalId,
+    correlation_id: CorrelationId,
+) -> Result<OwnedSemaphorePermit, ProtocolError> {
+    acquire_scoped_principal_permit(
+        &state.principal_stream_permits,
+        principal,
+        state.interface.max_principals,
+        state.interface.max_in_flight_per_principal,
+        correlation_id,
+        "principal stream capacity exhausted",
+    )
+    .await
+}
+
+async fn acquire_scoped_principal_permit(
+    permits_map: &tokio::sync::RwLock<std::collections::HashMap<PrincipalId, Arc<Semaphore>>>,
+    principal: &PrincipalId,
+    max_principals: usize,
+    max_permits: usize,
+    correlation_id: CorrelationId,
+    message: &'static str,
+) -> Result<OwnedSemaphorePermit, ProtocolError> {
+    let existing = permits_map.read().await.get(principal).cloned();
     let semaphore = match existing {
         Some(semaphore) => semaphore,
         None => {
-            let mut permits = state.principal_permits.write().await;
-            // Bound churn: past max_principals entries, evict fully idle
-            // semaphores (every permit available means nothing in flight).
-            // A reauthenticating principal just gets a fresh semaphore.
-            if permits.len() >= state.interface.max_principals {
-                let max = state.interface.max_in_flight_per_principal;
-                permits.retain(|_, semaphore| semaphore.available_permits() < max);
+            let mut permits = permits_map.write().await;
+            // Bound churn: past max_principals entries, evict only fully idle
+            // semaphores with no external Arc clones or held permits.
+            if permits.len() >= max_principals {
+                permits.retain(|_, semaphore| {
+                    semaphore.available_permits() < max_permits || Arc::strong_count(semaphore) > 1
+                });
             }
             permits
                 .entry(principal.clone())
-                .or_insert_with(|| {
-                    Arc::new(Semaphore::new(state.interface.max_in_flight_per_principal))
-                })
+                .or_insert_with(|| Arc::new(Semaphore::new(max_permits)))
                 .clone()
         }
     };
     semaphore.try_acquire_owned().map_err(|_| {
         ProtocolError::from(interface_error(
             InterfaceErrorCode::ResourceExhausted,
-            "principal in-flight capacity exhausted",
+            message,
             correlation_id,
             Some(1_000),
         ))

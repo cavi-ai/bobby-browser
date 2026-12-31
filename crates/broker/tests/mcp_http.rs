@@ -449,16 +449,19 @@ async fn issue_for(
         .expose_once()
 }
 
-async fn open_mcp_stream(app: &axum::Router, bearer: &str) -> axum::body::BodyDataStream {
+async fn get_mcp(app: &axum::Router, bearer: &str) -> axum::response::Response {
     let request = Request::get("/v1/mcp")
         .header("authorization", format!("Bearer {bearer}"))
         .body(Body::empty())
         .expect("get request builds");
-    let response = app
-        .clone()
+    app.clone()
         .oneshot(request)
         .await
-        .expect("router accepts get to /v1/mcp");
+        .expect("router accepts get to /v1/mcp")
+}
+
+async fn open_mcp_stream(app: &axum::Router, bearer: &str) -> axum::body::BodyDataStream {
+    let response = get_mcp(app, bearer).await;
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().into_data_stream()
 }
@@ -708,4 +711,46 @@ async fn rotating_capabilities_notifies_the_open_mcp_stream_to_relist_tools() {
             .is_none(),
         "the stream bound to the replaced Server must end, not keep serving a stale tool list"
     );
+}
+
+#[tokio::test]
+async fn rotating_capabilities_via_get_retires_the_stream_at_quota() {
+    use futures_util::{FutureExt, StreamExt};
+
+    let (app, _authority, admin_bearer) = app_with_admin_and_quota(4, 1).await;
+    let original = issue_bearer(&app, &admin_bearer, PRINCIPAL_C, &["session:read"]).await;
+    let mut stream = open_mcp_stream(&app, &original).await;
+    assert_eq!(
+        get_mcp(&app, &original).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(
+        stream.next().now_or_never().is_none(),
+        "a GET with unchanged capabilities leaves the stream open"
+    );
+
+    let rotated = issue_bearer(
+        &app,
+        &admin_bearer,
+        PRINCIPAL_C,
+        &["session:read", "session:write"],
+    )
+    .await;
+    assert_eq!(
+        get_mcp(&app, &rotated).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let frame = next_mcp_frame(&mut stream, Duration::from_secs(2))
+        .await
+        .expect("the quota-limited GET notifies the old stream of rotation");
+    assert_eq!(
+        frame["method"], "notifications/tools/list_changed",
+        "{frame}"
+    );
+    assert!(tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("the old stream ends after the notification")
+        .is_none());
+    assert_eq!(get_mcp(&app, &rotated).await.status(), StatusCode::OK);
 }
