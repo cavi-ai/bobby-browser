@@ -2409,7 +2409,7 @@ impl ChromiumWorker {
         let logs = Arc::downgrade(&self.page_health);
         let key = page_id.clone();
         let task = tokio::spawn(async move {
-            let mut urls: HashMap<RequestId, String> = HashMap::new();
+            let mut urls = crate::page_health::PendingRequestUrls::<RequestId>::default();
             while let Some(event) = events.next().await {
                 let event = event.as_any();
                 let (kind, message, source) =
