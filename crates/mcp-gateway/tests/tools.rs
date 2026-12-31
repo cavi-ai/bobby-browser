@@ -6075,3 +6075,130 @@ async fn hints_less_submits_are_neither_guarded_nor_recorded() {
         continue;
     }
 }
+
+#[tokio::test]
+async fn full_toolset_wait_for_and_recovery_status_eval_fixture_schemas() {
+    let authority = AuthorityStore::in_memory();
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid!("10000000-0000-4000-0000-000000000077")),
+            Capability::ALL.to_vec(),
+            types::WireTimestamp::now() + Duration::from_mins(5),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let handle = authority.verify(&token).await.unwrap();
+    let live = common::live_server_eval_fixture(handle).await;
+    initialize(&live.server).await;
+
+    live.server
+        .handle_message(request(
+            200,
+            "tools/call",
+            json!({"name": "toolset_select", "arguments": {"toolset": "full"}}),
+        ))
+        .await
+        .unwrap();
+
+    let sessions = live
+        .server
+        .handle_message(request(
+            201,
+            "tools/call",
+            json!({"name": "session_list", "arguments": {}}),
+        ))
+        .await
+        .unwrap();
+    let fixture_session = sessions["result"]["structuredContent"]["sessions"][0]["id"]
+        .as_str()
+        .expect("eval fixture session")
+        .to_owned();
+
+    let listed = live
+        .server
+        .handle_message(request(202, "tools/list", json!({})))
+        .await
+        .unwrap();
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    let find_schema = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} must be advertised on full toolset"))["inputSchema"]
+            .clone()
+    };
+
+    let wait_for = find_schema("wait_for");
+    assert_eq!(
+        wait_for["properties"]["timeoutMs"]["examples"],
+        json!([1000])
+    );
+    assert!(
+        wait_for.get("oneOf").is_none(),
+        "wait_for must avoid root oneOf so sibling fields stay visible"
+    );
+    let wait_validator =
+        jsonschema::validator_for(&wait_for).expect("wait_for schema must compile");
+    let duration_call = json!({"durationMs": 10});
+    assert!(wait_validator.is_valid(&duration_call));
+    let condition_call = json!({
+        "condition": wait_for["properties"]["condition"]["examples"][0].clone(),
+        "timeoutMs": wait_for["properties"]["timeoutMs"]["examples"][0].clone()
+    });
+    assert!(wait_validator.is_valid(&condition_call));
+    assert!(!wait_validator.is_valid(&json!({})));
+    assert!(!wait_validator.is_valid(&json!({"condition": condition_call["condition"].clone()})));
+    assert!(!wait_validator.is_valid(&json!({"durationMs": 10, "timeoutMs": 1000})));
+    for (id, args) in [(203u64, duration_call), (204u64, condition_call)] {
+        let response = live
+            .server
+            .handle_message(request(
+                id,
+                "tools/call",
+                json!({"name": "wait_for", "arguments": args}),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(
+            response["error"]["code"], -32602,
+            "wait_for call synthesized from advertised schema must not fail with -32602: {response}"
+        );
+    }
+
+    let wait_for_state = find_schema("intent_wait_for_state");
+    assert_eq!(
+        wait_for_state["properties"]["timeoutMs"]["examples"],
+        json!([1000])
+    );
+
+    let recovery_status = find_schema("recovery_status");
+    let session_prop = &recovery_status["properties"]["sessionId"];
+    assert_eq!(session_prop["format"], json!("uuid"));
+    assert_eq!(session_prop["default"], json!(fixture_session));
+    assert_eq!(session_prop["examples"], json!([fixture_session]));
+    let recovery_validator =
+        jsonschema::validator_for(&recovery_status).expect("recovery_status schema must compile");
+    assert!(recovery_validator.is_valid(&json!({"sessionId": fixture_session})));
+    assert!(recovery_validator.is_valid(&json!({})));
+    assert!(!recovery_validator.is_valid(&json!({
+        "sessionId": fixture_session,
+        "workflowId": "10000000-0000-4000-8000-000000000002"
+    })));
+    let recovery_response = live
+        .server
+        .handle_message(request(
+            205,
+            "tools/call",
+            json!({
+                "name": "recovery_status",
+                "arguments": {"sessionId": fixture_session}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        recovery_response.get("error").is_none(),
+        "recovery_status with advertised fixture sessionId must succeed: {recovery_response}"
+    );
+}
