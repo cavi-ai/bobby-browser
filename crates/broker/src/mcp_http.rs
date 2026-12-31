@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     body::Bytes,
@@ -43,17 +46,13 @@ impl McpServers {
     ) -> Arc<Server> {
         let principal = handle.principal_id().clone();
         if let Some((cached_handle, server)) = self.entries.read().await.get(&principal) {
-            if cached_handle.capabilities() == handle.capabilities()
-                && cached_handle.is_valid_at(types::WireTimestamp::now())
-            {
+            if Self::can_reuse(cached_handle, &handle) {
                 return server.clone();
             }
         }
         let mut entries = self.entries.write().await;
         if let Some((cached_handle, server)) = entries.get(&principal) {
-            if cached_handle.capabilities() == handle.capabilities()
-                && cached_handle.is_valid_at(types::WireTimestamp::now())
-            {
+            if Self::can_reuse(cached_handle, &handle) {
                 return server.clone();
             }
         }
@@ -70,6 +69,23 @@ impl McpServers {
             replaced.notify_tools_list_changed();
         }
         server
+    }
+
+    async fn retire_if_stale(&self, handle: &CapabilityHandle) {
+        let mut entries = self.entries.write().await;
+        let Entry::Occupied(entry) = entries.entry(handle.principal_id().clone()) else {
+            return;
+        };
+        let (cached_handle, _) = entry.get();
+        if !Self::can_reuse(cached_handle, handle) {
+            let (_, retired) = entry.remove();
+            retired.notify_tools_list_changed();
+        }
+    }
+
+    fn can_reuse(cached: &CapabilityHandle, authenticated: &CapabilityHandle) -> bool {
+        cached.capabilities() == authenticated.capabilities()
+            && cached.is_valid_at(types::WireTimestamp::now())
     }
 }
 
@@ -183,7 +199,11 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
             .await
         {
             Ok(permit) => permit,
-            Err(error) => return error.into_response(),
+            Err(error) => {
+                // A stale stream may hold the permit the rotated client needs.
+                state.mcp_servers.retire_if_stale(&handle).await;
+                return error.into_response();
+            }
         };
 
     let notifications = {
