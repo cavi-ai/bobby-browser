@@ -387,7 +387,7 @@ async fn event_stream_emits_sse_frames_with_cursor_ids() {
 
 #[tokio::test]
 async fn event_stream_closes_on_mid_stream_revocation_without_emitting_buffered_or_new_events() {
-    use futures_util::StreamExt;
+    use futures_util::{poll, StreamExt};
 
     let authority = AuthorityStore::in_memory();
     let admin_token = issue(&authority, 99, [Capability::AuthorityAdmin]).await;
@@ -436,6 +436,20 @@ async fn event_stream_closes_on_mid_stream_revocation_without_emitting_buffered_
     let first_text = std::str::from_utf8(&first).unwrap();
     assert!(first_text.contains("event: first"), "{first_text}");
 
+    let idle_response = app
+        .clone()
+        .oneshot(authorized(
+            "GET",
+            "/v1/events?stream=1&after=2&limit=8",
+            &subscriber_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(idle_response.status(), StatusCode::OK);
+    let mut idle = idle_response.into_body().into_data_stream();
+    let mut idle_next = std::pin::pin!(idle.next());
+    assert!(poll!(idle_next.as_mut()).is_pending());
+
     let revoke = app
         .oneshot(authorized(
             "DELETE",
@@ -445,6 +459,13 @@ async fn event_stream_closes_on_mid_stream_revocation_without_emitting_buffered_
         .await
         .unwrap();
     assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), idle_next)
+            .await
+            .expect("idle stream closed promptly after revocation")
+            .is_none()
+    );
 
     // Also append a post-revocation event to ensure neither buffered nor new events leak.
     events
@@ -460,17 +481,18 @@ async fn event_stream_closes_on_mid_stream_revocation_without_emitting_buffered_
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn event_stream_closes_after_credential_expiry() {
-    use futures_util::StreamExt;
+    use futures_util::{poll, StreamExt};
 
     let authority = AuthorityStore::in_memory();
     let subscriber_id = PrincipalId::from_uuid(Uuid::from_u128(43));
+    let lifetime = Duration::from_mins(5);
     let subscriber_token = authority
         .issue(
             subscriber_id.clone(),
             [Capability::SessionRead],
-            types::WireTimestamp::now() + Duration::from_millis(250),
+            types::WireTimestamp::now() + lifetime,
         )
         .await
         .unwrap()
@@ -490,6 +512,7 @@ async fn event_stream_closes_after_credential_expiry() {
     );
 
     let response = app
+        .clone()
         .oneshot(authorized(
             "GET",
             "/v1/events?stream=1&after=0&limit=8",
@@ -509,7 +532,29 @@ async fn event_stream_closes_after_credential_expiry() {
         .unwrap()
         .contains("event: first"));
 
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let idle_response = app
+        .oneshot(authorized(
+            "GET",
+            "/v1/events?stream=1&after=1&limit=8",
+            &subscriber_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(idle_response.status(), StatusCode::OK);
+    let mut idle = idle_response.into_body().into_data_stream();
+    let mut idle_next = std::pin::pin!(idle.next());
+    let idle_window = std::time::Duration::from_secs(10);
+    tokio::time::advance(std::time::Duration::try_from(lifetime).unwrap() - idle_window).await;
+    assert!(poll!(idle_next.as_mut()).is_pending());
+
+    tokio::time::advance(idle_window).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), idle_next)
+            .await
+            .expect("idle stream closed promptly after expiry")
+            .is_none()
+    );
+
     events
         .append_for(subscriber_id, Event::new("after_expiry", json!({ "n": 2 })))
         .await;

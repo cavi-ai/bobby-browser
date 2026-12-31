@@ -499,6 +499,9 @@ fn event_stream_response(
         done: bool,
     }
 
+    let started_at = tokio::time::Instant::now();
+    let lifetime = std::time::Duration::try_from(handle.expires_at() - types::WireTimestamp::now())
+        .unwrap_or_default();
     let stream = stream::unfold(
         (
             store,
@@ -511,9 +514,10 @@ fn event_stream_response(
             },
             permit,
         ),
-        |(store, handle, mut cursor, permit)| async move {
+        move |(store, handle, mut cursor, permit)| async move {
+            let authorized = || started_at.elapsed() < lifetime && event_stream_authorized(&handle);
             loop {
-                if cursor.done || !event_stream_authorized(&handle) {
+                if cursor.done || !authorized() {
                     return None;
                 }
                 if let Some(event) = cursor.pending.pop_front() {
@@ -534,8 +538,14 @@ fn event_stream_response(
                         cursor.after.into(),
                         cursor.limit,
                     );
-                    tokio::pin!(read);
-                    match tokio::time::timeout(EVENT_STREAM_HEARTBEAT, read).await {
+                    let wait =
+                        EVENT_STREAM_HEARTBEAT.min(lifetime.saturating_sub(started_at.elapsed()));
+                    let result = tokio::select! {
+                        biased;
+                        () = handle.wait_until_revoked() => return None,
+                        result = tokio::time::timeout(wait, read) => result,
+                    };
+                    match result {
                         Ok(Ok(batch)) => Read::Events(batch.events.into()),
                         Ok(Err(gap)) => Read::Gap(gap),
                         Err(_) => Read::Heartbeat,
@@ -546,7 +556,7 @@ fn event_stream_response(
                         cursor.pending = events;
                     }
                     Read::Gap(gap) => {
-                        if !event_stream_authorized(&handle) {
+                        if !authorized() {
                             return None;
                         }
                         cursor.done = true;
@@ -557,7 +567,7 @@ fn event_stream_response(
                         return Some((Ok(sse), (store, handle, cursor, permit)));
                     }
                     Read::Heartbeat => {
-                        if !event_stream_authorized(&handle) {
+                        if !authorized() {
                             return None;
                         }
                         return Some((
