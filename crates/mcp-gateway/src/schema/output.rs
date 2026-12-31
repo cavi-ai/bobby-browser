@@ -233,8 +233,8 @@ pub(crate) fn tool_output_schema(name: &str) -> Value {
 /// advertise-only collapses for tools whose nested `$defs` dominate the entry
 /// (`form_snapshot`, `workflow_recover`, `recovery_status`, `page_open`,
 /// `session_create`, `session_list`, `checkpoint_save`, `workflow_run`); wire types stay
-/// unchanged. Every entry also drops the constant `$schema` URL (see
-/// [`advertised_tool_schema`]).
+/// unchanged. Constrained output schemas also accept a tool-level argument
+/// rejection. Every entry drops the constant `$schema` URL (see [`advertised_tool_schema`]).
 pub(crate) fn advertised_tool_output_schema(name: &str) -> Value {
     static CACHE: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| {
@@ -252,7 +252,28 @@ pub(crate) fn advertised_tool_output_schema(name: &str) -> Value {
 fn build_advertised_tool_output_schema(name: &str) -> Value {
     let mut schema = advertised_output_shape(name);
     compact_advertised_schema(&mut schema);
-    schema
+    if schema == json!({"type":"object"}) {
+        return schema;
+    }
+    let definitions = schema
+        .as_object_mut()
+        .expect("advertised output schemas are objects")
+        .remove("$defs");
+    let rejection = object(
+        json!({
+            "status":{"const":"rejected"},
+            "reason":{"const":"schemaViolation"},
+            "pointer":{"type":"string"},
+            "constraint":{"type":"string"},
+            "repair":{"type":"object"}
+        }),
+        &["status", "repair"],
+    );
+    let mut advertised = json!({"type":"object","anyOf":[schema, rejection]});
+    if let Some(definitions) = definitions {
+        advertised["$defs"] = definitions;
+    }
+    advertised
 }
 
 fn advertised_output_shape(name: &str) -> Value {

@@ -934,6 +934,50 @@ async fn workflow_run_replays_a_keyed_http_request_and_rejects_changed_input() {
 }
 
 #[tokio::test]
+async fn workflow_run_reports_schema_repair_over_http() {
+    let (app, token) = authenticated_app(
+        [
+            Capability::BrowserMutate,
+            Capability::IntentExecute,
+            Capability::SessionWrite,
+            Capability::PageWrite,
+        ],
+        InterfaceConfig::default(),
+    )
+    .await;
+    let response = app
+        .oneshot(authorized(
+            "POST",
+            "/v1/workflows/run",
+            &token,
+            Body::from(
+                serde_json::json!({
+                    "sessionId": types::SessionId::new(),
+                    "pageId": types::PageId::new(),
+                    "workflow": "fillForm",
+                    "inputs": []
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "invalidRequest", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("schemaViolation at /inputs: type"),
+        "{body}"
+    );
+    assert!(
+        message.contains("Fix the argument named by pointer"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn workflow_run_requires_intent_capability_over_http() {
     let (app, token) =
         authenticated_app([Capability::BrowserMutate], InterfaceConfig::default()).await;

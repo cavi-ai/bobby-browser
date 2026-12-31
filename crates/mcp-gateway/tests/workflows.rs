@@ -186,6 +186,26 @@ async fn workflow_run_names_why_a_workflow_cannot_start() {
 }
 
 #[tokio::test]
+async fn workflow_run_preserves_schema_repair_in_failed_step_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("probe.json"),
+        r#"{"name":"probe","steps":[{"id":"open","tool":"navigate","args":{"url":false}}]}"#,
+    )
+    .unwrap();
+    let server = server(dir.path()).await;
+    let response = run(&server, json!({"workflow":"probe"})).await;
+    let outcome = &response["result"]["structuredContent"];
+    assert_eq!(outcome["status"], "failed", "{response}");
+    let error = &outcome["error"];
+    assert_eq!(error["code"], "invalidRequest", "{response}");
+    assert_eq!(error["data"]["pointer"], "/url", "{response}");
+    let repair = error["data"]["repair"]["action"].as_str().unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with(repair), "{response}");
+}
+
+#[tokio::test]
 async fn workflow_run_counts_once_with_an_internal_tool_call() {
     let dir = tempfile::tempdir().unwrap();
     write_files(dir.path());

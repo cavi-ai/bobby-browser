@@ -185,3 +185,44 @@ async fn eval_fixture_session_capabilities_uses_the_live_session() {
         "sessionId should drop its fixture example"
     );
 }
+
+#[tokio::test]
+async fn eval_fixture_keeps_a_page_without_browser_mutate() {
+    let authority = AuthorityStore::in_memory();
+    let token = authority
+        .issue(
+            PrincipalId::from_uuid(uuid::Uuid::new_v4()),
+            [
+                Capability::SessionRead,
+                Capability::SessionWrite,
+                Capability::PageWrite,
+                Capability::PageRead,
+            ],
+            types::WireTimestamp::now() + Duration::from_mins(5),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let live = common::live_server_eval_fixture(authority.verify(&token).await.unwrap()).await;
+    common::initialize(&live.server).await;
+
+    let response = rpc(
+        &live.server,
+        2,
+        "tools/call",
+        json!({"name":"session_list","arguments":{}}),
+    )
+    .await;
+    let sessions: Vec<types::SessionState> =
+        serde_json::from_value(response["result"]["structuredContent"]["sessions"].clone())
+            .unwrap();
+    assert_eq!(sessions.len(), 1, "{response}");
+    assert_eq!(sessions[0].profile, "eval-fixture");
+    assert_eq!(sessions[0].page_ids.len(), 1, "{response}");
+
+    let tools = rpc(&live.server, 3, "tools/list", json!({})).await;
+    assert_eq!(
+        listed_session_id_schema(&tools)["default"],
+        json!(sessions[0].id)
+    );
+}

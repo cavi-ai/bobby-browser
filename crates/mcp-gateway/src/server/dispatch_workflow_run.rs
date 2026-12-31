@@ -11,7 +11,7 @@ use types::{
     InterfaceError, InterfaceErrorCode, InterfaceOperation, RequestContext, WireTimestamp,
 };
 
-use super::workflow_outcome::{Run, Stop};
+use super::workflow_outcome::{schema_rejection, Run, Stop};
 use super::*;
 use crate::schema::{MAX_WORKFLOW_LINKS, MAX_WORKFLOW_PAGES};
 use crate::tool_args::{BuiltinInputs, NamedWorkflow, WorkflowRunArgs, WorkflowSaveArgs};
@@ -245,23 +245,18 @@ impl Server {
                     .unwrap_or("workflow run failed"),
             ));
         }
+        if let Some((_, message)) = schema_rejection(&response) {
+            if let Some(permit) = permit {
+                self.http_workflow_requests.abandon(permit).await;
+            }
+            return Err(request_error(InterfaceErrorCode::InvalidRequest, message));
+        }
         let result = response
             .pointer("/result/structuredContent")
             .cloned()
             .ok_or_else(|| {
                 request_error(InterfaceErrorCode::Internal, "workflow returned no result")
             })?;
-        if result["reason"] == "schemaViolation" && result["status"] == "rejected" {
-            if let Some(permit) = permit {
-                self.http_workflow_requests.abandon(permit).await;
-            }
-            let pointer = result["pointer"].as_str().unwrap_or("/");
-            let constraint = result["constraint"].as_str().unwrap_or("schemaViolation");
-            return Err(request_error(
-                InterfaceErrorCode::InvalidRequest,
-                &format!("Invalid argument at {pointer}: {constraint}"),
-            ));
-        }
         if let Some(permit) = permit {
             self.http_workflow_requests
                 .finish(

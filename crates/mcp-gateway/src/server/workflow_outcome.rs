@@ -2,6 +2,21 @@
 
 use serde_json::{json, Value};
 
+pub(super) fn schema_rejection(response: &Value) -> Option<(&Value, &str)> {
+    let result = &response["result"];
+    let data = &result["structuredContent"];
+    if result["isError"] == true
+        && data["status"] == "rejected"
+        && data["reason"] == "schemaViolation"
+    {
+        let message = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("Invalid tool arguments");
+        return Some((data, message));
+    }
+    None
+}
+
 pub(super) struct Stop {
     status: Value,
     error: Value,
@@ -60,17 +75,13 @@ impl Run {
     /// The outcome a step's response carries; a refused call reads as a
     /// failed outcome with the refusal's message.
     pub(super) fn outcome(mut response: Value) -> Value {
+        if let Some((data, message)) = schema_rejection(&response) {
+            return json!({
+                "status":"failed",
+                "error":{"code":"invalidRequest","message":message,"data":data}
+            });
+        }
         if let Some(result) = response.pointer_mut("/result/structuredContent") {
-            if result["reason"] == "schemaViolation" && result["status"] == "rejected" {
-                return json!({
-                    "status":"failed",
-                    "error":{
-                        "code":"invalidRequest",
-                        "message":format!("Invalid argument at {}: {}", result["pointer"], result["constraint"]),
-                        "data":result.take()
-                    }
-                });
-            }
             return result.take();
         }
         let refusal = &response["error"];

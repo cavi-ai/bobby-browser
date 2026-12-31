@@ -2884,7 +2884,7 @@ fn runtime_info_output_schema_advertises_operational_metrics_and_vision_budget()
     assert!(properties.contains_key("providerHealth"), "{properties:?}");
     let advertised = advertised_tool_output_schema("runtime_info");
     assert!(
-        advertised["properties"]["operationalMetrics"].is_object(),
+        advertised["anyOf"][0]["properties"]["operationalMetrics"].is_object(),
         "{advertised}"
     );
 }

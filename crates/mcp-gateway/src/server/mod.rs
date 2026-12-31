@@ -114,6 +114,7 @@ const EVAL_FIXTURE_CONTROL: &str = "Check readiness";
 struct EvalFixture {
     session_id: types::SessionId,
     job_id: Option<String>,
+    has_control: bool,
 }
 
 fn workflow_call_class(name: &str) -> observability::WorkflowCallClass {
@@ -1054,7 +1055,7 @@ impl Server {
                                 example.remove("workflowHandle");
                             }
                         }
-                        "intent_locate" => {
+                        "intent_locate" if fixture.has_control => {
                             bind_eval_fixture_argument(
                                 &mut input_schema,
                                 "purpose",
@@ -2512,7 +2513,7 @@ fn invalid_params_message(reason: &str, repair: Option<&Value>) -> String {
     }
 }
 
-/// `-32602` with the schema keyword and JSON Pointer that rejected the call.
+/// Tool rejection with the schema keyword and JSON Pointer that rejected the call.
 ///
 /// `pointer` and `constraint` must describe the schema, never the submitted
 /// value, so they disclose nothing `tools/list` does not. `tool` and

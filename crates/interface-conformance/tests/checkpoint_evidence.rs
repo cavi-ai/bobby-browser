@@ -143,9 +143,14 @@ async fn mcp_refuses_caller_authored_checkpoint_evidence() {
         }))
         .await
         .expect("tools/call answers");
-    assert!(
-        response.get("error").is_some(),
-        "MCP accepted caller-authored evidence: {response}"
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let rejection = &response["result"]["structuredContent"];
+    assert_eq!(rejection["status"], "rejected", "{response}");
+    assert_eq!(rejection["reason"], "schemaViolation", "{response}");
+    assert_eq!(rejection["pointer"], "/evidence", "{response}");
+    assert_eq!(
+        rejection["constraint"], "additionalProperties",
+        "{response}"
     );
 }
 

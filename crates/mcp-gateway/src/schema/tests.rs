@@ -1027,7 +1027,7 @@ fn workflow_contract_schemas_bound_inputs_and_define_object_outputs() {
     // FormSnapshot has one use, so the advertisement inlines it into the
     // nullable `formSnapshot` property.
     let advertised_observe = advertised_tool_output_schema("workflow_observe");
-    let form_snapshot = &advertised_observe["properties"]["formSnapshot"];
+    let form_snapshot = &advertised_observe["anyOf"][0]["properties"]["formSnapshot"];
     assert_eq!(form_snapshot["type"], json!(["object", "null"]));
     assert_eq!(
         form_snapshot["properties"]["forms"]["items"],

@@ -942,6 +942,29 @@ async fn session_list_round_trips_through_its_output_schema() {
 }
 
 #[tokio::test]
+async fn schema_rejection_matches_advertised_output_schemas() {
+    let server = fixture_server(all_capabilities()).await;
+    let response = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_list","arguments":{"unexpected":true}}),
+        ))
+        .await
+        .expect("tools/call responds");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let rejection = &response["result"]["structuredContent"];
+    assert_eq!(rejection["reason"], "schemaViolation", "{response}");
+    for tool in list_tools(all_capabilities()).await {
+        assert_validates(
+            &tool["outputSchema"],
+            rejection,
+            tool["name"].as_str().unwrap(),
+        );
+    }
+}
+
+#[tokio::test]
 async fn workflow_recover_resumed_evidence_round_trips_through_its_output_schema() {
     let tools = list_tools(all_capabilities()).await;
     let workflow_recover = find_tool(&tools, "workflow_recover");

@@ -613,8 +613,10 @@ impl Server {
             job_id = previous.job_id.take();
             *fixture = None;
         }
-        let url = format!("data:text/html,<button>{EVAL_FIXTURE_CONTROL}</button>");
         let context = self.request_context();
+        let has_control = context
+            .capabilities
+            .contains(types::Capability::BrowserMutate);
         let vision_assist = context
             .capabilities
             .contains(types::Capability::VisionAssist)
@@ -623,17 +625,19 @@ impl Server {
                     .iter()
                     .any(|name| name == "vision-provider")
             });
+        let mut arguments = json!({
+            "profile":"eval-fixture",
+            "executionPolicy":{"visionAssist":vision_assist}
+        });
+        if has_control {
+            arguments["url"] = json!(format!(
+                "data:text/html,<button>{EVAL_FIXTURE_CONTROL}</button>"
+            ));
+        }
         let response = self
             .call_tool(
                 json!("eval-fixture"),
-                json!({
-                    "name":"workflow_start",
-                    "arguments":{
-                        "profile":"eval-fixture",
-                        "url":url,
-                        "executionPolicy":{"visionAssist":vision_assist}
-                    }
-                }),
+                json!({"name":"workflow_start","arguments":arguments}),
                 None,
                 None,
             )
@@ -660,7 +664,11 @@ impl Server {
                 .as_str()
                 .map(str::to_owned);
         }
-        *fixture = Some(EvalFixture { session_id, job_id });
+        *fixture = Some(EvalFixture {
+            session_id,
+            job_id,
+            has_control,
+        });
     }
 
     async fn dispatch_workflow_start(
