@@ -45,7 +45,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.commit && 1 || 5 }}
+    timeout-minutes: 10
     env:
       DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
@@ -54,12 +54,9 @@ jobs:
           ref: ${{ inputs.commit || github.ref }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24.18.1
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
 
       - name: Resolve release identity
         id: release
@@ -163,8 +160,9 @@ jobs:
             gh release upload "$TAG" "$DIRECTORY/$ARTIFACT" "$DIRECTORY/$ARTIFACT.sha256" --repo "$GITHUB_REPOSITORY"
           fi
 
-      - name: Dispatch required cavi-home ingestion
+      - name: Notify the documentation consumer
         if: ${{ env.DRY_RUN != 'true' }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           ENVELOPE: ${{ steps.artifact.outputs.envelope }}

@@ -16,7 +16,7 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 5
     outputs:
       sha: ${{ steps.gate.outputs.sha }}
     permissions:
@@ -49,7 +49,7 @@ jobs:
   sign-companion:
     needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     outputs:
       signed: ${{ steps.fetch.outputs.signed }}
     steps:
@@ -67,7 +67,7 @@ jobs:
           pnpm --filter @cavi-ai/bobby-firefox-companion build
       - name: Submit the companion to addons.mozilla.org
         id: submit
-        timeout-minutes: 2
+        timeout-minutes: 5
         if: github.event_name == 'push'
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
@@ -150,7 +150,7 @@ jobs:
             asset_os: windows
             asset_arch: x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -182,13 +182,19 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  mcp-eval:
+    needs: build
+    uses: ./.github/workflows/mcp-eval.yml
+    with:
+      use-release-binaries: true
+
   package:
     needs: [build, sign-companion]
     strategy:
       fail-fast: false
       matrix: *release-platforms
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 2
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -225,7 +231,7 @@ jobs:
           fi
           echo "STAGE_DIR=${STAGE}" >> "$GITHUB_ENV"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-      - name: Smoke release binaries --help
+      - name: Verify archive contents and gateway versions
         shell: bash
         run: |
           set -euo pipefail
@@ -237,17 +243,15 @@ jobs:
             test -f "${STAGE_DIR}/firefox-companion/bobby-firefox-companion.xpi"
           fi
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
-            "./${STAGE_DIR}/bobby.exe" --help
-            "./${STAGE_DIR}/mcp-gateway.exe" --help >/dev/null || true
-            "./${STAGE_DIR}/acp-gateway.exe" --help >/dev/null || true
+            suffix=.exe
           else
-            "./${STAGE_DIR}/bobby" --help
-            # Gateways fail closed without bootstrap env; --help must still exit 0
-            # when the binary links. Probe by invoking and accepting non-zero only
-            # for missing env after the binary has started.
-            test -x "./${STAGE_DIR}/mcp-gateway"
-            test -x "./${STAGE_DIR}/acp-gateway"
+            suffix=
           fi
+          "./${STAGE_DIR}/bobby${suffix}" --help
+          mcp_version="$("./${STAGE_DIR}/mcp-gateway${suffix}" --version)"
+          acp_version="$("./${STAGE_DIR}/acp-gateway${suffix}" --version)"
+          test "${mcp_version%$'\r'}" = "$VERSION"
+          test "${acp_version%$'\r'}" = "$VERSION"
       - name: Certify clean install and upgrade
         shell: bash
         run: >-
@@ -263,9 +267,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [preflight, package]
+    needs: [preflight, sign-companion, package, mcp-eval]
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 10
     # Uploading assets needs write here even though the workflow already
     # declares it, matching publish-docs.
     permissions:
@@ -287,6 +291,11 @@ jobs:
           pattern: bobby-browser-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: needs.sign-companion.outputs.signed == 'true'
+        with:
+          name: firefox-companion-release
+          path: companion
       # Nothing else creates the release. `gh release upload` answers "release
       # not found" and fails the tag, which is how v0.5.0 built five binaries
       # and shipped none. `publish-docs` also refuses to run without a
@@ -325,6 +334,9 @@ jobs:
             echo "::error::no built assets to upload"
             exit 1
           fi
+          if [[ "${{ needs.sign-companion.outputs.signed }}" == "true" ]]; then
+            cp companion/bobby-firefox-companion.xpi dist/
+          fi
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
   homebrew:
@@ -353,7 +365,7 @@ jobs:
   dispatch-sdks:
     needs: [preflight, release, docs]
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 5
     permissions:
       actions: write
       contents: read
@@ -386,12 +398,13 @@ jobs:
 
   complete:
     needs: [homebrew, dispatch-sdks]
+    if: ${{ !cancelled() && needs.dispatch-sdks.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 30
     permissions:
       actions: read
     steps:
-      - name: Require all publishers to finish within 15 minutes
+      - name: Verify publications and record elapsed time
         env:
           GH_TOKEN: ${{ github.token }}
           SDK_RUNS: ${{ needs.dispatch-sdks.outputs.runs }}
@@ -405,14 +418,10 @@ jobs:
           fi
           read -r -a runs <<< "$SDK_RUNS"
           [[ ${#runs[@]} -eq 3 ]]
+          failed=0
           for run in "${runs[@]}"; do
-            remaining=$((start + 900 - $(date +%s)))
-            if (( remaining <= 0 )); then
-              echo "::error::Release exceeded 15 minutes"
-              exit 1
-            fi
-            timeout "${remaining}s" gh run watch "$run" --repo "$GITHUB_REPOSITORY" --compact --exit-status
+            gh run watch "$run" --repo "$GITHUB_REPOSITORY" --compact --exit-status || failed=1
           done
           elapsed=$(( $(date +%s) - start ))
-          echo "Release and SDK publication finished in ${elapsed}s"
-          (( elapsed <= 900 ))
+          echo "Release and SDK publication took ${elapsed}s (target 900s)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"

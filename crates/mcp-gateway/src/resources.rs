@@ -1081,7 +1081,7 @@ start again only after reconciling that state.
 
 ## Workflow handles and server generations
 
-`workflow_start` creates a session and page, optionally navigates it, and
+`workflow_start` requires `profile`, creates a session and page, optionally navigates it, and
 returns an opaque handle binding that session, page, and workflow. The handle
 is a server-generation-scoped convenience, never authority: normal ownership,
 capability, and operation checks still run after substitution. The V1
@@ -1369,9 +1369,10 @@ while it is not actually foregrounded.
 
     "input": { "enabled": boolean }   // required
 
-Capabilities: `browser:mutate` only. Reconciliable. Produces
+Capabilities: `browser:mutate` only. Reconciliable. On Chromium, produces
 `Evidence::Configuration` with `name` `"focusEmulation"` and `value` the
-boolean rendered as a string; anything else fails `verificationFailed`.
+boolean rendered as a string. Firefox returns a non-retryable
+`browserCommandFailed` because WebDriver BiDi has no per-context focus command.
 
 ## `setEmulatedMedia`
 

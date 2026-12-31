@@ -43,8 +43,9 @@ calls. Rules that govern every call:
   or `"firefox"` to `workflow_start` or `session_create`. Without it the session
   uses the runtime's default engine. Sessions on both engines can run at once;
   `session_capabilities` reports each session's `engine`.
-- `workflow_start` (optionally with `url`) creates session + page + workflow
-  and returns a `workflowHandle`. Use it over manual `session_create` +
+- `workflow_start` takes the intended `profile` and an optional `url`. It
+  creates the session, page, and workflow and returns a `workflowHandle`.
+  Use it over manual `session_create` +
   `page_open`. When you need the initial page, pass `includePostState: true`
   and reuse the returned `postState` when `postStateStatus.status` is `available`.
   If unavailable, inspect its code before another read. Omit the flag when setup alone is enough.
@@ -173,7 +174,8 @@ calls. Rules that govern every call:
 - **Success proof:** pass `screenshot: true` to `intent_complete_form` or
   `intent_submit_and_verify` for `screenshot` evidence of the viewport on
   success (at most 1280 px on its longest side). Unset follows
-  `success_screenshots` in the MCP configuration.
+  `success_screenshots` in the MCP configuration. Pass `fileOnly: true` to
+  receive the artifact link without the inline PNG.
 - **Submit without `expectedState`:** bobby watches the page for 10 seconds. A
   URL change, the submit control leaving, or new fields completes it. Fields
   marked invalid fail `verificationFailed` with `submitSettlement:
@@ -212,13 +214,14 @@ calls. Rules that govern every call:
 
 ## Testing an app
 
-- Start with `workflow_start` and `executionPolicy: {"headless": true, "pageErrors": true}`
+- Start with `workflow_start`, the intended `profile`, and
+  `executionPolicy: {"headless": true, "pageErrors": true}`
   for a windowless Chromium session that records console errors.
 - Read `pageHealth` evidence on every action result: console errors,
   exceptions and failed or 4xx/5xx requests since the previous step.
   `page_health` lists everything since the page opened.
-- Check several facts at once with one `wait_for` and
-  `{"kind":"all","conditions":[...]}`.
+- Check several facts at once with one `wait_for` using
+  `condition: {"kind":"all","conditions":[...]}` and a `timeoutMs`.
 - When the flow passes, `workflow_save` with a `name` writes it as a workflow
   file; name test values in `inputs`. Secret fields become inputs and are
   never written.

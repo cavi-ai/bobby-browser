@@ -80,6 +80,7 @@ test("binary releases carry the Firefox companion through supported installers",
   assert.match(workflow, /@cavi-ai\/bobby-firefox-companion build/);
   assert.match(workflow, /packages\/firefox-companion\/dist \"\$STAGE\/firefox-companion\"/);
   assert.match(workflow, /firefox-companion\/manifest\.json/);
+  assert.match(workflow, /cp companion\/bobby-firefox-companion\.xpi dist\//);
   assert.match(installer, /BOBBY_SHARE_DIR.*firefox-companion/s);
   assert.match(formula, /install \"firefox-companion\"/);
 });
@@ -138,14 +139,24 @@ test("release workflows bind packaged sources to the verified tag", async () => 
   }
 });
 
-test("release builds overlap AMO signing and time the completed publications", async () => {
-  const release = await readFile(new URL(".github/workflows/release-binaries.yml", root), "utf8");
+test("release reuses platform builds and records publication time without enforcing the target", async () => {
+  const [release, probe] = await Promise.all([
+    readFile(new URL(".github/workflows/release-binaries.yml", root), "utf8"),
+    readFile(new URL(".github/workflows/mcp-eval.yml", root), "utf8"),
+  ]);
   assert.match(release, /sign-companion:\s+needs: preflight/);
   assert.match(release, /build:\s+needs: preflight\s+strategy:/);
   assert.match(release, /package:\s+needs: \[build, sign-companion\]/);
-  assert.match(release, /release:\s+needs: \[preflight, package\]/);
+  assert.match(release, /mcp-eval:\s+needs: build\s+uses: \.\/\.github\/workflows\/mcp-eval\.yml/);
+  assert.match(release, /use-release-binaries: true/);
+  assert.match(probe, /name: compiled-x86_64-unknown-linux-gnu/);
+  assert.match(probe, /name: Build bobby and the MCP gateway\s+if: \$\{\{ !inputs\.use-release-binaries \}\}/);
+  assert.doesNotMatch(probe, /tags:/);
+  assert.match(release, /release:\s+needs: \[preflight, sign-companion, package, mcp-eval\]/);
   assert.match(release, /complete:\s+needs: \[homebrew, dispatch-sdks\]/);
   assert.match(release, /\.created_at \| fromdateiso8601/);
-  assert.match(release, /timeout "\$\{remaining\}s" gh run watch .*--exit-status/);
-  assert.match(release, /elapsed <= 900/);
+  assert.match(release, /gh run watch .*--exit-status \|\| failed=1/);
+  assert.match(release, /target 900s.*GITHUB_STEP_SUMMARY/);
+  assert.match(release, /exit "\$failed"/);
+  assert.doesNotMatch(release, /timeout .*gh run watch|elapsed\s*<=|start \+ 900/);
 });

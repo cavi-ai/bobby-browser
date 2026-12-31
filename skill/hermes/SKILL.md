@@ -43,8 +43,8 @@ stripped). Default loopback port is `7777`.
 ## Loop
 
 1. `runtime_info()` to confirm the runtime is the one you expect.
-2. `create_session({"profile": "default", "proxy": None})` then `open_page(...)`.
-   Session id is `session["id"]`.
+2. Call `session = client.create_session({"profile": "default", "proxy": None})`,
+   then `page = client.open_page({"session_id": session["id"]})`.
 3. Mutate with `submit_command(envelope)` (`POST /v1/commands`). Read
    `outcome["status"]` before the next mutating call. Any status other than
    `completed` is a failure (`retryableFailure`, `needsReconciliation`,

@@ -147,7 +147,7 @@ If `workflow_start` fails, it reports `pageOpenFailed`, `navigationFailed`, `wor
 | `network_log` | `clear`. Recording starts at the first call; `clear: false` keeps the buffer |
 | `page_health` | `clear` empties the record after reading it. Recording starts when the page opens |
 | `context_ask`, `context_neighbors` | `description` (required, up to 256 bytes) |
-| `wait_for` | `condition` with `timeoutMs`, or `durationMs` for a fixed delay. Condition waits in `wait_for` and `intent_wait_for_state` are capped at 54 seconds. An `all` condition holds when its 1 to 16 conditions hold in the same poll. `waitConditionTimedOut` includes the last observation where available |
+| `wait_for` | `condition` with `timeoutMs`, or `durationMs` alone for a fixed delay. The limit is 54 seconds. An `all` condition holds when its 1 to 16 pollable conditions hold in the same poll. `waitConditionTimedOut` includes the last observation where available |
 | `extract_structured` | `schema` (required), `purpose`. Needs `executionPolicy.visionAssist` |
 
 Every action result carries `pageHealth` evidence with the console errors, uncaught exceptions, failed requests and 4xx/5xx responses recorded since the previous result, so a problem shows on the step that caused it. Each entry has `kind` (`consoleError`, `exception`, `requestFailed` or `httpError`), `message` (at most 300 characters), `source` (script location or request URL) and `count`. A page keeps 64 distinct entries; `dropped` counts the rest.
@@ -232,7 +232,7 @@ A workflow file's result also has `runId` and `outputs`, its steps carry their `
 | Tool | Parameters |
 |---|---|
 | `checkpoint_save` | `checkpoint` (required), `evidenceRefs` |
-| `recovery_status` | Exactly one of `workflowId`, `workflowHandle` or `sessionId`; `limit`; `summary: true` for checkpoint and receipt status without retained evidence |
+| `recovery_status` | Use `workflowId` or `workflowHandle` for one workflow, with optional `summary: true` for checkpoint and receipt status. Use `sessionId` and optional `limit` to list recoverable workflows. With one live workflow, scope can be omitted |
 | `workflow_recover` | `workflowId` |
 | `events_read` | `limit` (required), `cursor` |
 | `job_submit` | `name` (required), `payload`, `priority`, `maxRetries`, `timeoutMs`. Built-in names: `echo`, `sleep`, `http_probe`, `http_wait`, `http_fetch` |
