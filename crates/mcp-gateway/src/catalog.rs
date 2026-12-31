@@ -151,13 +151,13 @@ pub(crate) fn tool_annotations(name: &str) -> Value {
 }
 
 tools! {
-    a11y_snapshot { order: 32, title: "Accessibility snapshot", description: "Accessibility tree with actionable targets and frame hops; use the in-frame target directly. Requires page:read.",
+    a11y_snapshot { order: 32, title: "Accessibility snapshot", description: "A11y tree with targets/frame hops; use the in-frame target directly. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: a11y_snapshot_schema, args: A11ySnapshotArgs,
         phases: EXPLORE | ACT | INTENT | VERIFY, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (true, false, false, false) }
     checkpoint_save { order: 0, title: "Save checkpoint", description: "Persist a verified checkpoint from evidenceRefs. Requires recovery:write. Save before Boundary commands with pinned boundary IDs. On failure, confirm each referenced command completed.",
         capabilities: &[types::Capability::RecoveryWrite], operation: Some(types::InterfaceOperation::CreateCheckpoint), schema: checkpoint_save_schema, args: CheckpointSaveArgs,
         phases: INTENT | VERIFY, group: Workflow, hints: (false, false, true, false) }
-    click { order: 1, title: "Click", description: "Click target/selector with workflowHandle; captures marked downloads. includePostState adds state. Requires browser:mutate. On failure refresh a11y_snapshot.",
+    click { order: 1, title: "Click", description: "Click target/selector (workflowHandle); captures downloads. On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: click_schema, args: ClickArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, true) }
     click_and_wait_for_download { order: 2, title: "Click and wait for download", description: "Click a control and wait for its browser download to finish (Boundary). Requires browser:mutate and file:download. On failure with needsReconciliation, call recovery_status.",
@@ -178,7 +178,7 @@ tools! {
     context_neighbors { order: 5, title: "Show remembered form structure around a control", description: "Recall a control's form, siblings and per-intent success counts. Unknown sites or controls return nothing. Requires context:read.",
         capabilities: &[types::Capability::ContextRead], operation: Some(types::InterfaceOperation::ReadContext), schema: context_ask_schema, args: ContextNeighborsArgs,
         phases: INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
-    control_action { order: 10, title: "Form control action", description: "Apply native action to a verbatim snapshot target and reread state. On failure with targetNotFound refresh form_snapshot. Requires browser:mutate; file:upload for setFiles.",
+    control_action { order: 10, title: "Form control action", description: "Native action on snapshot target+reread. On failure targetNotFound->form_snapshot. Requires browser:mutate; file:upload for setFiles.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: control_action_schema, args: ControlActionArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
     cookie_delete { order: 6, title: "Delete cookies", description: "Delete cookies from a page's jar by origin and optionally by name. Requires browser:mutate. Destructive: matching cookies are removed immediately. On failure with notFound, the page id is stale -- call page_list for current ids.",
@@ -217,13 +217,13 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: extract_structured_schema, args: ExtractStructuredArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: PageOps, page_derived: true, hints: (false, false, false, true) }
-    form_snapshot { order: 34, title: "Form snapshot", description: "Read form controls, values and validity (passwords redacted). Use accessible names to target fields in intent_complete_form. Requires page:read.",
+    form_snapshot { order: 34, title: "Form snapshot", description: "Form controls, values, validity (passwords redacted). Use accessible names to target fields in intent_complete_form. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: form_snapshot_input_schema, args: FormSnapshotArgs,
         phases: EXPLORE | INTENT | VERIFY, scope: SessionPage, group: PageOps, page_derived: true, hints: (true, false, false, false) }
-    inspect { order: 26, title: "Inspect page", description: "Read visible text, optionally scoped by selector or target, with HTML on request. Requires page:read.",
+    inspect { order: 26, title: "Inspect page", description: "Visible text (selector/target), optional HTML. Requires page:read.",
         capabilities: &[types::Capability::PageRead], operation: Some(types::InterfaceOperation::ReadPage), schema: inspect_schema, args: InspectArgs,
         phases: EXPLORE | VERIFY, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (true, false, false, false) }
-    intent_complete_form { order: 11, title: "Complete form", description: "Fill without submitting via workflowHandle. Resolve just-in-time; revealedBy activates first. Default evidenceDetail=compact. On failure retry remaining fields. Blocked: intent_dismiss_obstruction. Requires browser:mutate and intent:execute.",
+    intent_complete_form { order: 11, title: "Complete form", description: "Fill via workflowHandle (just-in-time; revealedBy first). evidenceDetail=compact. On failure retry remaining; blocked->intent_dismiss_obstruction. Requires browser:mutate, intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -236,7 +236,7 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_detect_challenge_schema, args: IntentDetectChallengeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("DetectChallenge", "Replayable"), hints: (true, false, false, false) }
-    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss a popup, overlay or cookie banner. On failure with obstructionSuspected, refresh a11y_snapshot and pass dismiss hints. Vision can help without hints. Requires browser:mutate and intent:execute.",
+    intent_dismiss_obstruction { order: 13, title: "Dismiss obstruction", description: "Dismiss popup/overlay. On failure obstructionSuspected->a11y_snapshot+hints/vision. Requires browser:mutate, intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -260,7 +260,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_fill_schema, args: IntentFillArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("Fill", "Reconciliable"), hints: (false, false, false, false) }
-    intent_follow { order: 16, title: "Follow link", description: "Prefer over click + wait_for. For unknown text use networkQuiet. On failure read postState if available. For duplicate named Chromium links prefer a known public snapshot URL in hints.attributes.href without ordinal. Vision can add outcomeReading. On needsReconciliation do not retry. Call recovery_status. Requires browser:mutate and intent:execute.",
+    intent_follow { order: 16, title: "Follow link", description: "Prefer over click+wait_for. Unknown text: networkQuiet. Duplicate Chromium links: public snapshot URL in hints.attributes.href, no ordinal. Vision: outcomeReading. On failure read postState; needsReconciliation->recovery_status, do not retry. Requires browser:mutate, intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -279,7 +279,7 @@ tools! {
             types::Capability::VisionAssist,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: intent_detect_challenge_schema, args: IntentSolveChallengeArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: Intents, intent: ("SolveChallenge", "Reconciliable"), hints: (false, false, false, false) }
-    intent_submit_and_verify { order: 19, title: "Submit and verify", description: "Submit once via workflowHandle. Without expectedState, URL, submit control or field changes verify. Read outcomeReading and submitSettlement=settled|validationRejected. Fix formValidation on rejection and do not inspect or blindly resubmit. On failure with needsReconciliation call recovery_status. Requires browser:mutate and intent:execute.",
+    intent_submit_and_verify { order: 19, title: "Submit and verify", description: "Submit once (workflowHandle); verify expectedState/URL/control/field. Check outcomeReading, submitSettlement=settled|validationRejected; fix formValidation, do not inspect or blindly resubmit. On failure needsReconciliation->recovery_status. Requires browser:mutate, intent:execute.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::IntentExecute,
@@ -300,7 +300,7 @@ tools! {
     job_submit { order: 29, title: "Submit job", description: "Submit a built-in job: echo; sleep (ms); http_probe (url); http_wait (url, contains); http_fetch (url). Requires job:submit; HTTP handlers also require network:egress. Same as POST /v1/jobs. On failure after submission, use job_status on the returned id; unknown names fail asynchronously, so do not resubmit.",
         capabilities: &[types::Capability::JobSubmit], operation: Some(types::InterfaceOperation::SubmitJob), schema: job_submit_schema, args: JobSubmitArgs,
         phases: ACT | VERIFY, group: Workflow, hints: (false, false, false, false) }
-    navigate { order: 30, title: "Navigate", description: "Navigate; includePostState adds state. Requires browser:mutate. On failure inspect error.code.",
+    navigate { order: 30, title: "Navigate", description: "Navigate; includePostState adds state. On failure check error.code. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: navigate_schema, args: NavigateArgs,
         phases: EXPLORE | ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, true) }
     network_log { order: 31, title: "Read network log", description: "Dump the page's recorded network log as a HAR artifact, then clear the buffer unless clear is false. Call it once before the traffic you want; recording starts at the first call. Requires browser:mutate. Produces HAR-artifact evidence. On failure retry; not caller-fixable.",
@@ -309,7 +309,7 @@ tools! {
     page_activate { order: 35, title: "Activate page", description: "Bring a page forward. Requires browser:mutate. On failure with notFound call page_list.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_activate_schema, args: PageCloseArgs,
         phases: ACT, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
-    page_close { order: 36, title: "Close page", description: "Close a page in an owned session. Requires browser:mutate. Destructive. On failure with notFound, call page_list for current ids.",
+    page_close { order: 36, title: "Close page", description: "Close page. Destructive. On failure notFound->page_list. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: page_close_schema, args: PageCloseArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: PageOps, hints: (false, true, false, false) }
     page_health { order: 57, title: "Read page health", description: "Console errors, exceptions and failed or 4xx/5xx requests since the page opened, with counts; clear empties it. Action results carry new ones as pageHealth evidence. Requires page:read.",
@@ -324,37 +324,37 @@ tools! {
     pdf { order: 39, title: "Print to PDF", description: "Print a page to a PDF artifact with optional layout and scale. Requires browser:mutate. Produces a PDF artifact with its size and checksum. On failure with invalidRequest, scale is out of range -- pass a value between 0.1 and 2.0.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: pdf_schema, args: PdfArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
-    press_key { order: 49, title: "Press key", description: "Press Tab, Enter, Escape, Backspace, Delete, Space, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Insert, F1-F12 or one character, with modifiers, on a target or the focused control. Returns the focused control. On failure refresh a11y_snapshot. Requires browser:mutate.",
+    press_key { order: 49, title: "Press key", description: "Press Tab, Enter, Escape, Backspace, Delete, Space, ArrowUp/ArrowDown/ArrowLeft/ArrowRight, Home, End, PageUp, PageDown, Insert, F1-F12 or one char (with modifiers). On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: press_key_schema, args: PressKeyArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, false) }
     recovery_status { order: 40, title: "Recovery status", description: "Read a workflow's checkpoint and recovery receipts without attempting recovery, by workflowId or workflowHandle, or pass sessionId to list that session's recoverable workflows newest-first. Pass exactly one. Requires recovery:read.",
         capabilities: &[types::Capability::RecoveryRead], operation: Some(types::InterfaceOperation::ReadCheckpoint), schema: recovery_status_schema, args: RecoveryStatusArgs,
         phases: VERIFY, scope: Workflow, group: Workflow, hints: (true, false, false, false) }
-    runtime_info { order: 41, title: "Runtime info", description: "Runtime version, sessions, and capabilities. Requires session:read.",
+    runtime_info { order: 41, title: "Runtime info", description: "Version, sessions, caps. Requires session:read.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::RuntimeInfo), schema: runtime_info_schema, args: RuntimeInfoArgs,
         phases: ALWAYS, group: Lifecycle, hints: (true, false, false, false) }
     screenshot { order: 42, title: "Screenshot", description: "Capture viewport, full page or element. Requires browser:mutate. saveAs needs file:download. On failure check the target or destination.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: screenshot_schema, args: ScreenshotArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
-    session_capabilities { order: 43, title: "Inspect session capabilities", description: "Read engine eligibility, grants, policy and connection state. Requires session:read.",
+    session_capabilities { order: 43, title: "Inspect session capabilities", description: "Engine, grants, policy, connection. Requires session:read.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::ReadSession), schema: session_close_schema, args: SessionCloseArgs,
         phases: ALWAYS, group: Lifecycle, hints: (true, false, false, false) }
-    session_close { order: 44, title: "Close session", description: "Close a session and release its resources. Requires session:write. Destructive. On failure, confirm with session_list.",
+    session_close { order: 44, title: "Close session", description: "Close session. Destructive. On failure check session_list. Requires session:write.",
         capabilities: &[types::Capability::SessionWrite], operation: Some(types::InterfaceOperation::DeleteSession), schema: session_close_schema, args: SessionCloseArgs,
         phases: ALWAYS, group: Lifecycle, hints: (false, true, false, false) }
     session_create { order: 45, title: "Create session", description: "Create a profiled browser session. On failure with resourceExhausted close an idle session. Requires session:write.",
         capabilities: &[types::Capability::SessionWrite], operation: Some(types::InterfaceOperation::CreateSession), schema: session_create_schema, args: SessionCreateArgs,
         phases: ACT, group: Lifecycle, hints: (false, false, false, false) }
-    session_list { order: 46, title: "List sessions", description: "List sessions visible to this principal. Requires session:read.",
+    session_list { order: 46, title: "List sessions", description: "List owned sessions. Requires session:read.",
         capabilities: &[types::Capability::SessionRead], operation: Some(types::InterfaceOperation::ReadSession), schema: empty_schema, args: EmptyArgs,
         phases: ALWAYS, group: Lifecycle, hints: (true, false, false, false) }
-    toolset_select { order: 47, title: "Select a toolset phase", description: "Narrow tools/list to one phase (explore, act, intent, verify, full). Requires no capability.",
+    toolset_select { order: 47, title: "Select a toolset phase", description: "Select phase (explore/act/intent/verify/full). Requires no capability.",
         capabilities: &[], operation: None, schema: toolset_select_schema, args: ToolsetSelectArgs,
         phases: ALWAYS, group: Toolset, hints: (true, false, false, false) }
-    type_text { order: 48, title: "Type text", description: "Type by selector/target; clearFirst replaces text. On failure refresh a11y_snapshot. Requires browser:mutate.",
+    type_text { order: 48, title: "Type text", description: "Type (selector/target); clearFirst replaces. On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: type_text_schema, args: TypeTextArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, hints: (false, false, false, false) }
-    upload_files { order: 50, title: "Upload files", description: "Set a file input by selector/target/form_snapshot controlId. On failure: needsReconciliation requires recovery_status; policyDenied requires a configured upload root. Requires browser:mutate and file:upload.",
+    upload_files { order: 50, title: "Upload files", description: "Set file input (selector/target/controlId). On failure: needsReconciliation->recovery_status; policyDenied->upload root. Requires browser:mutate, file:upload.",
         capabilities: &[
             types::Capability::BrowserMutate,
             types::Capability::FileUpload,
@@ -363,7 +363,7 @@ tools! {
     wait_for { order: 51, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 53, title: "Observe retained workflow", description: "Reuse relevant postState first. A goal checks memory then falls back live. includeForms adds form_snapshot. Requires page:read.",
+    workflow_observe { order: 53, title: "Observe retained workflow", description: "Reuse postState first; goal checks memory then live. includeForms adds form_snapshot. Requires page:read.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
     workflow_recover { order: 54, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
@@ -381,7 +381,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_save_schema, args: WorkflowSaveArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, false, false, false) }
-    workflow_start { order: 52, title: "Start retained workflow", description: "Create session, page and workflow; optionally navigate. On failure check profile and grants. Requires session:read/write, page:write.",
+    workflow_start { order: 52, title: "Start retained workflow", description: "Start session, page, workflow (+optional navigate). On failure check profile/grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }
 }
