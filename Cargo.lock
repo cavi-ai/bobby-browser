@@ -2963,6 +2963,7 @@ dependencies = [
  "cookie",
  "futures-util",
  "hex",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",

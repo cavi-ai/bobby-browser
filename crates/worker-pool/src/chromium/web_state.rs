@@ -34,7 +34,17 @@ struct ValidatorCache {
 }
 
 impl ValidatorCache {
-    fn extend(&mut self, validators: BTreeMap<String, String>) {
+    fn apply(&mut self, mut validators: BTreeMap<String, String>) {
+        validators.retain(|key, value| {
+            if !value.is_empty() {
+                return true;
+            }
+            if let Some(previous) = self.entries.remove(key.as_str()) {
+                self.insertion_order.retain(|entry| entry.as_ref() != key);
+                self.bytes -= key.len() + previous.capacity();
+            }
+            false
+        });
         for (key, value) in validators {
             // Arc<str> stores the URL once for both indexes. Values can have
             // spare capacity, which must count toward the retained byte limit.
@@ -446,7 +456,7 @@ fn finish_state_commit(
     next_version: u64,
     validators: BTreeMap<String, String>,
 ) {
-    state.cache_validators.extend(validators);
+    state.cache_validators.apply(validators);
     state.version = next_version;
 }
 
@@ -561,6 +571,52 @@ mod tests {
             .map(|(key, value)| key.len() + value.capacity())
             .sum();
         assert!(bytes <= 1024 * 1024, "retained validator payload: {bytes}");
+    }
+
+    #[test]
+    fn validator_removal_preserves_other_entries_and_accounting() {
+        let mut state = HttpBridgeState::default();
+        let url = "https://example.test/resource";
+        let date_key = network_engine::state::last_modified_validator_key(url);
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        finish_state_commit(
+            &mut state,
+            1,
+            BTreeMap::from([
+                (url.into(), "\"v1\"".into()),
+                ("other".into(), "\"v2\"".into()),
+            ]),
+        );
+        finish_state_commit(
+            &mut state,
+            2,
+            BTreeMap::from([(url.into(), String::new()), (date_key.clone(), date.into())]),
+        );
+        assert_eq!(
+            state.cache_validators.snapshot(),
+            BTreeMap::from([
+                ("other".into(), "\"v2\"".into()),
+                (date_key.clone(), date.into())
+            ])
+        );
+        assert_eq!(
+            state
+                .cache_validators
+                .insertion_order
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            ["other", date_key.as_str()]
+        );
+        assert_eq!(
+            state.cache_validators.bytes,
+            state
+                .cache_validators
+                .entries
+                .iter()
+                .map(|(key, value)| key.len() + value.capacity())
+                .sum::<usize>()
+        );
     }
 
     #[test]
