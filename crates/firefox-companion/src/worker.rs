@@ -221,6 +221,7 @@ impl PointerOriginBounds {
 struct PendingHarRequest {
     context: Option<String>,
     top_context: Option<String>,
+    extension_initiated: bool,
     entry: worker_pool::HarEntry,
 }
 

@@ -510,7 +510,11 @@ async fn plain_click_read_failure_keeps_the_effect_and_invalid_requests_do_not_d
         }),
     )
     .await;
-    assert!(invalid.get("error").is_some(), "{invalid}");
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    assert_eq!(
+        invalid["result"]["structuredContent"]["pointer"], "/includePostState",
+        "{invalid}"
+    );
     assert_eq!(live.probe.click_calls.load(Ordering::SeqCst), 0);
     assert_eq!(live.accessibility_calls(), 0);
 
@@ -676,7 +680,18 @@ async fn navigate_state_uses_the_retained_binding_and_rejects_invalid_requests_b
         json!({"workflowHandle":"wh_unknown","url":"https://live-harness.test/invalid","includePostState":true}),
     ].into_iter().enumerate() {
         let denied = call_tool(&live.server, 82 + index as u64, "navigate", args).await;
-        assert!(denied.get("error").is_some(), "{denied}");
+        if index == 0 {
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+            assert_eq!(
+                denied["result"]["structuredContent"]["pointer"], "/includePostState",
+                "{denied}"
+            );
+        } else {
+            assert_eq!(
+                denied["error"]["data"]["reason"], "unknownWorkflowHandle",
+                "{denied}"
+            );
+        }
     }
     assert_eq!(live.accessibility_calls(), 1);
     assert_eq!(

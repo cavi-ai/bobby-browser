@@ -343,7 +343,7 @@ pub(crate) fn legacy_fill_shape_migration(tool: &str, arguments: &Value) -> Opti
 pub(crate) fn repair_for_protocol_reason(reason: &str) -> Option<Value> {
     let action = match reason {
         "schemaViolation" => {
-            "Fix the value at error.data.pointer; error.data.constraint names the keyword it violated."
+            "Fix the argument named by pointer. The constraint names the schema keyword it violated."
         }
         "malformedArguments" => {
             "Re-read the tool's inputSchema and description; a bound checked outside the schema failed."

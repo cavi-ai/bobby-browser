@@ -76,7 +76,7 @@ pub use obstruction::{
     FIREFOX_POINTER_OBSCURED, FIREFOX_POINTER_OUT_OF_BOUNDS, FRAME_OVERLAY_CLOSE_WAIT,
     FRAME_OVERLAY_PERSISTED, FRAME_OVERLAY_SCRIPT, MODAL_OBSTRUCTION,
 };
-pub use page_health::PageHealthLogs;
+pub use page_health::{is_extension_url, PageHealthLogs};
 pub use pointer_hit::{
     covering_element_function, element_at_point_expression, parse_pointer_hit,
     pointer_hit_function, CoveringElement, PointerHit,

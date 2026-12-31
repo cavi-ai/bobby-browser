@@ -1,14 +1,51 @@
 //! Purpose-driven intents.
-//!
-//! Split out of the single 991-line `dispatch_named_tool` match. Arm
-//! bodies are unchanged: each still returns the final response
-//! directly on a malformed argument, so the early returns keep the
-//! same meaning they had inside one function.
 
 use super::*;
 
 impl Server {
     pub(super) async fn dispatch_intents(
+        &self,
+        id: Value,
+        call: ToolCall,
+        context: types::RequestContext,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+    ) -> Value {
+        match call.name.as_str() {
+            "intent_locate" | "intent_fill" => {
+                self.dispatch_locate_or_fill(id, call, context, handle, defaulted_handle)
+                    .await
+            }
+            "intent_complete_form" => {
+                self.dispatch_complete_form_intent(id, call, context, handle, defaulted_handle)
+                    .await
+            }
+            "intent_submit_and_verify" => {
+                self.dispatch_submit_intent(id, call, context, handle, defaulted_handle)
+                    .await
+            }
+            "intent_wait_for_state" | "intent_follow" | "intent_dismiss_obstruction" => {
+                self.dispatch_page_transition_intents(id, call, context, handle, defaulted_handle)
+                    .await
+            }
+            "intent_enter_code"
+            | "intent_extract"
+            | "intent_solve_challenge"
+            | "intent_detect_challenge" => {
+                self.dispatch_verification_and_extract_intents(
+                    id,
+                    call,
+                    context,
+                    handle,
+                    defaulted_handle,
+                )
+                .await
+            }
+            _ => unreachable!("dispatch_intents received a tool it does not own"),
+        }
+    }
+
+    async fn dispatch_locate_or_fill(
         &self,
         id: Value,
         call: ToolCall,
@@ -103,238 +140,246 @@ impl Server {
                 self.submit_envelope(context, envelope, handle, call.name.as_str())
                     .await
             }
-            "intent_complete_form" => {
-                let input: IntentCompleteFormArgs = match bounded_parse(call.arguments.clone()) {
-                    Ok(input) => input,
-                    Err(()) => return invalid_params_reason(id, "malformedArguments"),
-                };
-                let mut fields: Vec<types::CompleteFormField> =
-                    input.fields.into_iter().map(Into::into).collect();
-                // `intent_fill`'s top-level `hints` shape is only unambiguous
-                // here when there is exactly one field to apply it to, and
-                // that field carries no hints of its own to be overwritten.
-                // Anything else (no single target, or a conflicting field
-                // hint already set) is rejected rather than guessed at.
-                if let Some(hints) = input.hints {
-                    match fields.as_mut_slice() {
-                        [field] if hints_are_empty(&field.hints) => field.hints = hints,
-                        _ => return invalid_params_reason(id, "hintsPerField"),
-                    }
+            _ => unreachable!("locate and fill dispatcher received a different intent"),
+        };
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
+    }
+
+    async fn dispatch_complete_form_intent(
+        &self,
+        id: Value,
+        call: ToolCall,
+        mut context: types::RequestContext,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+    ) -> Value {
+        let inline_images = call.arguments["fileOnly"] != true;
+        let result = {
+            let input: IntentCompleteFormArgs = match bounded_parse(call.arguments.clone()) {
+                Ok(input) => input,
+                Err(()) => return invalid_params_reason(id, "malformedArguments"),
+            };
+            let mut fields: Vec<types::CompleteFormField> =
+                input.fields.into_iter().map(Into::into).collect();
+            // `intent_fill`'s top-level `hints` shape is only unambiguous
+            // here when there is exactly one field to apply it to, and
+            // that field carries no hints of its own to be overwritten.
+            // Anything else (no single target, or a conflicting field
+            // hint already set) is rejected rather than guessed at.
+            if let Some(hints) = input.hints {
+                match fields.as_mut_slice() {
+                    [field] if hints_are_empty(&field.hints) => field.hints = hints,
+                    _ => return invalid_params_reason(id, "hintsPerField"),
                 }
-                let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
-                let field_names = fields
-                    .iter()
-                    .map(|field| field.name.clone())
-                    .collect::<Vec<_>>();
-                // A field addressed by a form-snapshot controlId (as its bare
-                // `name` with no hints, or as its only hint `accessibleName`)
-                // needs the control's real target -- nothing on the page is
-                // accessibly named "control-1". One snapshot serves every
-                // qualifying field in the call; zero when none qualify.
-                let control_id = |field: &types::CompleteFormField| -> Option<String> {
-                    if hints_are_empty(&field.hints) && looks_like_control_id(&field.name) {
-                        return Some(field.name.clone());
-                    }
-                    field
-                        .hints
-                        .accessible_name
-                        .as_deref()
-                        .filter(|name| {
-                            looks_like_control_id(name)
-                                && hints_locator_empty_besides_name(&field.hints)
-                        })
-                        .map(str::to_owned)
-                };
-                if fields.iter().any(|field| control_id(field).is_some()) {
-                    let snapshot = match self
-                        .runtime
-                        .form_snapshot(
-                            context.clone(),
-                            input.session_id.clone(),
-                            input.page_id.clone(),
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            return self
-                                .finish_control_lookup_error(
-                                    id,
-                                    error,
-                                    handle,
-                                    defaulted_handle,
-                                    call.name.as_str(),
-                                )
-                                .await;
-                        }
-                    };
-                    for field in &mut fields {
-                        if let Some(target) = control_id(field)
-                            .and_then(|control| control_target_from_snapshot(&snapshot, &control))
-                        {
-                            apply_control_target(&mut field.hints, target);
-                        }
-                    }
-                }
-                let intent = types::IntentCommand::CompleteForm(types::CompleteFormIntent {
-                    purpose: input.purpose,
-                    fields,
-                });
-                match apply_idempotency_key(&mut context, input.idempotency_key) {
-                    Ok(()) => {}
-                    Err(()) => return invalid_params_reason(id, "invalidIdempotencyKey"),
-                }
-                let session_id = input.session_id.clone();
-                let page_id = input.page_id.clone();
-                let (context, mut envelope) = intent_envelope(
-                    context,
-                    input.session_id,
-                    input.page_id,
-                    input.workflow_id,
-                    intent,
-                );
-                pin_envelope_ids(&mut envelope, input.command_id, input.attempt_id);
-                let observe_context = context.clone();
-                let result = self
-                    .submit_envelope(context, envelope, handle, call.name.as_str())
-                    .await
-                    .map(|outcome| {
-                        self.workflow_recorder
-                            .record(&call.name, &call.arguments, &outcome);
-                        project_complete_form_outcome(outcome, evidence_detail, &field_names)
-                    });
-                let result = self
-                    .attach_success_screenshot(
-                        result,
-                        observe_context.clone(),
-                        session_id.clone(),
-                        page_id.clone(),
-                        handle,
-                        input.screenshot,
-                    )
-                    .await;
-                self.attach_post_state_with_detail(
-                    result,
-                    observe_context,
-                    session_id,
-                    page_id,
-                    handle,
-                    evidence_detail,
-                )
-                .await
             }
-            "intent_submit_and_verify" => {
-                let input: IntentSubmitAndVerifyArgs = match bounded_parse(call.arguments) {
-                    Ok(input) => input,
-                    Err(()) => return invalid_params_reason(id, "malformedArguments"),
-                };
-                let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
-                // Boundary-once guard, per (workflow, control): a completed
-                // Boundary submit for this control means its effect is on
-                // record, and another submit against it would double-apply.
-                // One workflow legitimately holds several Boundary submits
-                // against different controls (a search submit, then a save),
-                // so the ledger never keys on the workflow alone. Submits
-                // whose hints do not name a role + accessibleName have no
-                // key at all: they are neither guarded nor recorded (a
-                // purpose-text key would false-positive on rephrasings, and
-                // keying them on the workflow alone is the search-vs-save
-                // false positive this guard shipped with). The failure that
-                // started the fix-and-resubmit flow does NOT record, so the
-                // legitimate rejected-then-corrected flow stays open.
-                // `reSubmit` is the explicit escape hatch.
-                // The page url joins the key: the same control on another
-                // page (the next form in a run) is a distinct Boundary.
-                let boundary_key = match input
-                    .workflow_id
-                    .clone()
-                    .zip(control_identity(&input.hints.clone().unwrap_or_default()))
+            let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
+            let field_names = fields
+                .iter()
+                .map(|field| field.name.clone())
+                .collect::<Vec<_>>();
+            // A field addressed by a form-snapshot controlId (as its bare
+            // `name` with no hints, or as its only hint `accessibleName`)
+            // needs the control's real target -- nothing on the page is
+            // accessibly named "control-1". One snapshot serves every
+            // qualifying field in the call; zero when none qualify.
+            let control_id = |field: &types::CompleteFormField| -> Option<String> {
+                if hints_are_empty(&field.hints) && looks_like_control_id(&field.name) {
+                    return Some(field.name.clone());
+                }
+                field
+                    .hints
+                    .accessible_name
+                    .as_deref()
+                    .filter(|name| {
+                        looks_like_control_id(name)
+                            && hints_locator_empty_besides_name(&field.hints)
+                    })
+                    .map(str::to_owned)
+            };
+            if fields.iter().any(|field| control_id(field).is_some()) {
+                let snapshot = match self
+                    .runtime
+                    .form_snapshot(
+                        context.clone(),
+                        input.session_id.clone(),
+                        input.page_id.clone(),
+                        None,
+                    )
+                    .await
                 {
-                    Some((workflow_id, control)) => {
-                        let page_url = self
-                            .boundary_page_url(&context, &input.session_id, &input.page_id)
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        return self
+                            .finish_control_lookup_error(
+                                id,
+                                error,
+                                handle,
+                                defaulted_handle,
+                                call.name.as_str(),
+                            )
                             .await;
-                        Some((workflow_id, Some(control), page_url))
                     }
-                    None => None,
                 };
-                if let Some(key) = &boundary_key {
-                    if !input.re_submit.unwrap_or(false) {
-                        if let Some(prior) = self.prior_boundary_execution(key).await {
-                            return self
-                                .boundary_already_executed_response(id, &key.0, &prior)
-                                .await;
-                        }
+                for field in &mut fields {
+                    if let Some(target) = control_id(field)
+                        .and_then(|control| control_target_from_snapshot(&snapshot, &control))
+                    {
+                        apply_control_target(&mut field.hints, target);
                     }
                 }
-                let intent = types::IntentCommand::SubmitAndVerify(types::SubmitAndVerifyIntent {
-                    purpose: input.purpose,
-                    hints: input.hints.unwrap_or_default(),
-                    expected_state: input.expected_state,
+            }
+            let intent = types::IntentCommand::CompleteForm(types::CompleteFormIntent {
+                purpose: input.purpose,
+                fields,
+            });
+            match apply_idempotency_key(&mut context, input.idempotency_key) {
+                Ok(()) => {}
+                Err(()) => return invalid_params_reason(id, "invalidIdempotencyKey"),
+            }
+            let session_id = input.session_id.clone();
+            let page_id = input.page_id.clone();
+            let (context, mut envelope) = intent_envelope(
+                context,
+                input.session_id,
+                input.page_id,
+                input.workflow_id,
+                intent,
+            );
+            pin_envelope_ids(&mut envelope, input.command_id, input.attempt_id);
+            let observe_context = context.clone();
+            let result = self
+                .submit_envelope(context, envelope, handle, call.name.as_str())
+                .await
+                .map(|outcome| {
+                    self.workflow_recorder
+                        .record(&call.name, &call.arguments, &outcome);
+                    project_complete_form_outcome(outcome, evidence_detail, &field_names)
                 });
-                match apply_idempotency_key(&mut context, input.idempotency_key) {
-                    Ok(()) => {}
-                    Err(()) => return invalid_params_reason(id, "invalidIdempotencyKey"),
+            let result = self
+                .attach_success_screenshot(
+                    result,
+                    observe_context.clone(),
+                    session_id.clone(),
+                    page_id.clone(),
+                    handle,
+                    input.screenshot,
+                )
+                .await;
+            self.attach_post_state_with_detail(
+                result,
+                observe_context,
+                session_id,
+                page_id,
+                handle,
+                evidence_detail,
+            )
+            .await
+        };
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
+    }
+
+    async fn dispatch_submit_intent(
+        &self,
+        id: Value,
+        call: ToolCall,
+        mut context: types::RequestContext,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+    ) -> Value {
+        let inline_images = call.arguments["fileOnly"] != true;
+        let result = {
+            let input: IntentSubmitAndVerifyArgs = match bounded_parse(call.arguments) {
+                Ok(input) => input,
+                Err(()) => return invalid_params_reason(id, "malformedArguments"),
+            };
+            let evidence_detail = input.evidence_detail.unwrap_or(EvidenceDetail::Compact);
+            // Key submits by explicit workflow, named control, and page URL.
+            // A submit without a stable key has no duplicate-submit guard.
+            let boundary_key = match input
+                .workflow_id
+                .clone()
+                .zip(control_identity(&input.hints.clone().unwrap_or_default()))
+            {
+                Some((workflow_id, control)) => {
+                    let page_url = self
+                        .boundary_page_url(&context, &input.session_id, &input.page_id)
+                        .await;
+                    Some((workflow_id, Some(control), page_url))
                 }
-                let session_id = input.session_id.clone();
-                let page_id = input.page_id.clone();
-                let (context, mut envelope) = intent_envelope(
-                    context,
-                    input.session_id,
-                    input.page_id,
-                    input.workflow_id,
-                    intent,
-                );
-                pin_envelope_ids(&mut envelope, input.command_id, input.attempt_id);
-                let observe_context = context.clone();
-                let boundary_command_id = envelope.command_id.clone();
-                // Keyed on the caller-supplied workflow id only: an omitted
-                // workflowId resolves to the envelope default, which must
-                // never become a collision point for unrelated ad-hoc
-                // submits. No threaded workflow, no ledger protection (and
-                // no guard) -- documented in the failure taxonomy.
-                let result = if input.auto_checkpoint.unwrap_or(true) {
-                    self.submit_envelope_with_auto_checkpoint(context, envelope, handle)
-                        .await
-                } else {
-                    self.submit_envelope(context, envelope, handle, call.name.as_str())
-                        .await
-                };
-                // Record the completed-or-possibly-landed Boundary submit so
-                // a second one is refused. Semantics by outcome:
-                // - completed: effect landed.
-                // - needsReconciliation: effect may have landed; the caller
-                //   must reconcile, never replay.
-                // - failed + verificationFailed: the click landed but the
-                //   expected state was not proven. Re-running would
-                //   double-apply.
-                // Everything else (resolution failures, actFailed,
-                // retryableFailure, policyDenied) means nothing landed, so
-                // the fix-and-resubmit flow stays open. So does a submit the
-                // page rejected with invalid fields.
-                if let Some(boundary_key) = &boundary_key {
-                    let landed = match &result {
-                        Ok(value) => {
-                            let status = value.get("status").and_then(Value::as_str);
-                            let code = value
-                                .get("error")
-                                .and_then(|error| error.get("code"))
-                                .and_then(Value::as_str);
-                            let rejected = value
-                                .get("evidence")
-                                .and_then(Value::as_array)
-                                .is_some_and(|evidence| {
-                                    evidence.iter().any(|item| {
-                                        item["kind"] == "submitSettlement"
-                                            && item["outcome"] == "validationRejected"
-                                    })
-                                });
-                            !rejected
-                                && (matches!(
-                                    status,
-                                    Some("completed") | Some("needsReconciliation")
-                                ) || (matches!(status, Some("failed"))
+                None => None,
+            };
+            if let Some(key) = &boundary_key {
+                if !input.re_submit.unwrap_or(false) {
+                    if let Some(prior) = self.prior_boundary_execution(key).await {
+                        return self
+                            .boundary_already_executed_response(id, &key.0, &prior)
+                            .await;
+                    }
+                }
+            }
+            let intent = types::IntentCommand::SubmitAndVerify(types::SubmitAndVerifyIntent {
+                purpose: input.purpose,
+                hints: input.hints.unwrap_or_default(),
+                expected_state: input.expected_state,
+            });
+            match apply_idempotency_key(&mut context, input.idempotency_key) {
+                Ok(()) => {}
+                Err(()) => return invalid_params_reason(id, "invalidIdempotencyKey"),
+            }
+            let session_id = input.session_id.clone();
+            let page_id = input.page_id.clone();
+            let (context, mut envelope) = intent_envelope(
+                context,
+                input.session_id,
+                input.page_id,
+                input.workflow_id,
+                intent,
+            );
+            pin_envelope_ids(&mut envelope, input.command_id, input.attempt_id);
+            let observe_context = context.clone();
+            let boundary_command_id = envelope.command_id.clone();
+            let result = if input.auto_checkpoint.unwrap_or(true) {
+                self.submit_envelope_with_auto_checkpoint(context, envelope, handle)
+                    .await
+            } else {
+                self.submit_envelope(context, envelope, handle, call.name.as_str())
+                    .await
+            };
+            // Record completed and possibly landed submits. A form validation
+            // rejection leaves the corrected submit available.
+            if let Some(boundary_key) = &boundary_key {
+                let landed = match &result {
+                    Ok(value) => {
+                        let status = value.get("status").and_then(Value::as_str);
+                        let code = value
+                            .get("error")
+                            .and_then(|error| error.get("code"))
+                            .and_then(Value::as_str);
+                        let rejected = value.get("evidence").and_then(Value::as_array).is_some_and(
+                            |evidence| {
+                                evidence.iter().any(|item| {
+                                    item["kind"] == "submitSettlement"
+                                        && item["outcome"] == "validationRejected"
+                                })
+                            },
+                        );
+                        !rejected
+                            && (matches!(status, Some("completed") | Some("needsReconciliation"))
+                                || (matches!(status, Some("failed"))
                                     && matches!(
                                         code,
                                         Some(
@@ -344,36 +389,56 @@ impl Server {
                                                 | "confirmedOutsideExpectedState"
                                         )
                                     )))
-                        }
-                        Err(_) => false,
-                    };
-                    if landed {
-                        self.record_boundary_execution(boundary_key, &boundary_command_id)
-                            .await;
                     }
+                    Err(_) => false,
+                };
+                if landed {
+                    self.record_boundary_execution(boundary_key, &boundary_command_id)
+                        .await;
                 }
-                let result =
-                    result.map(|outcome| project_verified_action_outcome(outcome, evidence_detail));
-                let result = self
-                    .attach_success_screenshot(
-                        result,
-                        observe_context.clone(),
-                        session_id.clone(),
-                        page_id.clone(),
-                        handle,
-                        input.screenshot,
-                    )
-                    .await;
-                self.attach_post_state_with_detail(
-                    result,
-                    observe_context,
-                    session_id,
-                    page_id,
-                    handle,
-                    evidence_detail,
-                )
-                .await
             }
+            let result =
+                result.map(|outcome| project_verified_action_outcome(outcome, evidence_detail));
+            let result = self
+                .attach_success_screenshot(
+                    result,
+                    observe_context.clone(),
+                    session_id.clone(),
+                    page_id.clone(),
+                    handle,
+                    input.screenshot,
+                )
+                .await;
+            self.attach_post_state_with_detail(
+                result,
+                observe_context,
+                session_id,
+                page_id,
+                handle,
+                evidence_detail,
+            )
+            .await
+        };
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
+    }
+
+    async fn dispatch_page_transition_intents(
+        &self,
+        id: Value,
+        call: ToolCall,
+        mut context: types::RequestContext,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+    ) -> Value {
+        let inline_images = call.arguments["fileOnly"] != true;
+        let result = match call.name.as_str() {
             "intent_wait_for_state" => {
                 let input: IntentWaitForStateArgs = match bounded_parse(call.arguments) {
                     Ok(input) => input,
@@ -493,6 +558,28 @@ impl Server {
                 self.submit_envelope(context, envelope, handle, call.name.as_str())
                     .await
             }
+            _ => unreachable!("page transition dispatcher received a different intent"),
+        };
+        self.finish_tool_with_images(
+            id,
+            result,
+            defaulted_handle,
+            call.name.as_str(),
+            inline_images,
+        )
+        .await
+    }
+
+    async fn dispatch_verification_and_extract_intents(
+        &self,
+        id: Value,
+        call: ToolCall,
+        mut context: types::RequestContext,
+        handle: Option<&str>,
+        defaulted_handle: Option<&str>,
+    ) -> Value {
+        let inline_images = call.arguments["fileOnly"] != true;
+        let result = match call.name.as_str() {
             "intent_enter_code" => {
                 let input: IntentEnterCodeArgs = match bounded_parse(call.arguments) {
                     Ok(input) => input,

@@ -11,7 +11,7 @@ use types::{
     InterfaceError, InterfaceErrorCode, InterfaceOperation, RequestContext, WireTimestamp,
 };
 
-use super::workflow_outcome::{Run, Stop};
+use super::workflow_outcome::{schema_rejection, Run, Stop};
 use super::*;
 use crate::schema::{MAX_WORKFLOW_LINKS, MAX_WORKFLOW_PAGES};
 use crate::tool_args::{BuiltinInputs, NamedWorkflow, WorkflowRunArgs, WorkflowSaveArgs};
@@ -244,6 +244,12 @@ impl Server {
                     .and_then(Value::as_str)
                     .unwrap_or("workflow run failed"),
             ));
+        }
+        if let Some((_, message)) = schema_rejection(&response) {
+            if let Some(permit) = permit {
+                self.http_workflow_requests.abandon(permit).await;
+            }
+            return Err(request_error(InterfaceErrorCode::InvalidRequest, message));
         }
         let result = response
             .pointer("/result/structuredContent")

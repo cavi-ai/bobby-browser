@@ -428,7 +428,7 @@ async fn control_action_accepts_a_two_field_snapshot_target() {
         .await
         .unwrap();
     assert_eq!(
-        rejected["error"]["data"]["reason"],
+        rejected["result"]["structuredContent"]["reason"],
         json!("schemaViolation"),
         "target without accessibleName must be rejected: {rejected}"
     );
@@ -666,7 +666,7 @@ async fn unavailable_or_malformed_tool_calls_fail_without_dispatch() {
         ))
         .await
         .unwrap();
-    assert_eq!(malformed["error"]["code"], -32602);
+    assert_eq!(malformed["result"]["isError"], true, "{malformed}");
 }
 
 #[tokio::test]
@@ -989,7 +989,7 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
     let rejected = server.handle_message(request(51, "tools/call", json!({
         "name":"command_execute","arguments":{"envelope":envelope_value,"idempotencyKey":"nested-extra"}
     }))).await.unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(runtime.submit_dispatch_count(), 0);
 
     let long_attribute = "a".repeat(129);
@@ -1023,7 +1023,11 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
         ))
         .await
         .unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert_eq!(
+        rejected["result"]["structuredContent"]["pointer"], "/envelope/command",
+        "{rejected}"
+    );
     assert_eq!(runtime.submit_dispatch_count(), 0);
 
     let checkpoint = WorkflowCheckpoint {
@@ -1056,16 +1060,15 @@ async fn command_schema_validates_the_full_union_but_advertises_an_opaque_comman
         ))
         .await
         .unwrap();
-    // The violation payload is pinned, not just the top-level `-32602`: this
-    // fixture's `RuntimeService::default()` has no journal, so an in-bounds
-    // `evidenceRefs` also fails, just with a different error shape.
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    // Pin the violation payload because the fixture has no journal and
+    // therefore also fails for in-bounds evidenceRefs.
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(
-        rejected["error"]["data"]["pointer"], "/evidenceRefs",
+        rejected["result"]["structuredContent"]["pointer"], "/evidenceRefs",
         "{rejected}"
     );
     assert_eq!(
-        rejected["error"]["data"]["constraint"], "maxItems",
+        rejected["result"]["structuredContent"]["constraint"], "maxItems",
         "{rejected}"
     );
     assert_eq!(runtime.checkpoint_dispatch_count(), 0);
@@ -1917,7 +1920,7 @@ async fn command_execute_schema_rejects_locate_purpose_over_256() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(runtime.submit_dispatch_count(), 0);
 }
 
@@ -2023,7 +2026,7 @@ async fn command_execute_schema_rejects_follow_missing_expected_destination() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(runtime.submit_dispatch_count(), 0);
 }
 
@@ -2119,7 +2122,7 @@ async fn command_execute_schema_rejects_dismiss_obstruction_missing_purpose() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(runtime.submit_dispatch_count(), 0);
 }
 
@@ -2245,7 +2248,7 @@ async fn command_execute_schema_rejects_extract_with_empty_fields() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(runtime.submit_dispatch_count(), 0);
 }
 
@@ -2662,7 +2665,7 @@ async fn flat_browser_tools_validate_arguments_and_submit_envelopes() {
         })))
         .await
         .unwrap();
-    assert_eq!(missing_url["error"]["code"], -32602, "{missing_url}");
+    assert_eq!(missing_url["result"]["isError"], true, "{missing_url}");
 
     let unknown_field = server
         .handle_message(request(81, "tools/call", json!({
@@ -2671,7 +2674,7 @@ async fn flat_browser_tools_validate_arguments_and_submit_envelopes() {
         })))
         .await
         .unwrap();
-    assert_eq!(unknown_field["error"]["code"], -32602, "{unknown_field}");
+    assert_eq!(unknown_field["result"]["isError"], true, "{unknown_field}");
 
     let modified_click = server
         .handle_message(request(
@@ -3215,7 +3218,7 @@ async fn intent_tools_build_their_own_envelope_and_thread_the_workflow() {
         ))
         .await
         .unwrap();
-    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    assert_eq!(unknown["result"]["isError"], true, "{unknown}");
 
     // `intent_wait_for_state` carries no purpose of its own.
     let waited = live.server
@@ -3886,10 +3889,11 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         ))
         .await
         .unwrap();
-    assert_eq!(missing["error"]["code"], -32602, "{missing}");
-    assert_eq!(missing["error"]["data"]["reason"], json!("schemaViolation"));
-    assert_eq!(missing["error"]["data"]["pointer"], json!("/profile"));
-    assert_eq!(missing["error"]["data"]["constraint"], json!("required"));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    let data = &missing["result"]["structuredContent"];
+    assert_eq!(data["reason"], json!("schemaViolation"));
+    assert_eq!(data["pointer"], json!("/profile"));
+    assert_eq!(data["constraint"], json!("required"));
 
     let unknown = server
         .handle_message(request(
@@ -3900,12 +3904,12 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         .await
         .unwrap();
     assert_eq!(
-        unknown["error"]["data"]["pointer"],
+        unknown["result"]["structuredContent"]["pointer"],
         json!("/bearer"),
         "{unknown}"
     );
     assert_eq!(
-        unknown["error"]["data"]["constraint"],
+        unknown["result"]["structuredContent"]["constraint"],
         json!("additionalProperties")
     );
 
@@ -3918,11 +3922,14 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         .await
         .unwrap();
     assert_eq!(
-        too_long["error"]["data"]["pointer"],
+        too_long["result"]["structuredContent"]["pointer"],
         json!("/profile"),
         "{too_long}"
     );
-    assert_eq!(too_long["error"]["data"]["constraint"], json!("maxLength"));
+    assert_eq!(
+        too_long["result"]["structuredContent"]["constraint"],
+        json!("maxLength")
+    );
 
     // The pointer walks into arrays and nested objects, not just top-level keys.
     let server = fixture_server(vec![Capability::BrowserMutate, Capability::IntentExecute]).await;
@@ -3946,11 +3953,14 @@ async fn rejected_arguments_name_the_offending_field_and_constraint() {
         .await
         .unwrap();
     assert_eq!(
-        nested["error"]["data"]["pointer"],
+        nested["result"]["structuredContent"]["pointer"],
         json!("/fields/1/name"),
         "{nested}"
     );
-    assert_eq!(nested["error"]["data"]["constraint"], json!("required"));
+    assert_eq!(
+        nested["result"]["structuredContent"]["constraint"],
+        json!("required")
+    );
 
     // A body that clears the schema but fails to deserialize is reported as its
     // own reason rather than a field-level violation.
@@ -4007,11 +4017,11 @@ async fn legacy_fill_value_shape_gets_a_migration_repair_hint() {
         .await
         .unwrap();
     assert_eq!(
-        rejected["error"]["data"]["reason"],
+        rejected["result"]["structuredContent"]["reason"],
         json!("schemaViolation"),
         "{rejected}"
     );
-    let action = rejected["error"]["data"]["repair"]["action"]
+    let action = rejected["result"]["structuredContent"]["repair"]["action"]
         .as_str()
         .expect("repair action");
     assert!(action.contains("setText"), "{action}");
@@ -4035,7 +4045,7 @@ async fn legacy_fill_value_shape_gets_a_migration_repair_hint() {
         ))
         .await
         .unwrap();
-    let plain_action = plain["error"]["data"]["repair"]["action"]
+    let plain_action = plain["result"]["structuredContent"]["repair"]["action"]
         .as_str()
         .expect("repair action");
     assert!(!plain_action.contains("0.11.0"), "{plain_action}");
@@ -4075,7 +4085,7 @@ async fn a_text_target_without_a_matcher_kind_names_the_matcher_kinds() {
             ))
             .await
             .unwrap();
-        let data = &rejected["error"]["data"];
+        let data = &rejected["result"]["structuredContent"];
         assert_eq!(data["reason"], json!("schemaViolation"), "{rejected}");
         assert_eq!(data["pointer"], json!(pointer), "{rejected}");
         assert_eq!(
@@ -6164,6 +6174,10 @@ async fn full_toolset_wait_for_and_recovery_status_eval_fixture_schemas() {
             response["error"]["code"], -32602,
             "wait_for call synthesized from advertised schema must not fail with -32602: {response}"
         );
+        assert_ne!(
+            response["result"]["structuredContent"]["reason"], "schemaViolation",
+            "{response}"
+        );
     }
 
     let wait_for_state = find_schema("intent_wait_for_state");
@@ -6180,7 +6194,7 @@ async fn full_toolset_wait_for_and_recovery_status_eval_fixture_schemas() {
     let recovery_validator =
         jsonschema::validator_for(&recovery_status).expect("recovery_status schema must compile");
     assert!(recovery_validator.is_valid(&json!({"sessionId": fixture_session})));
-    assert!(recovery_validator.is_valid(&json!({})));
+    assert!(!recovery_validator.is_valid(&json!({})));
     assert!(!recovery_validator.is_valid(&json!({
         "sessionId": fixture_session,
         "workflowId": "10000000-0000-4000-8000-000000000002"

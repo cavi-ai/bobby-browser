@@ -6221,6 +6221,82 @@ async fn page_health_records_log_errors_and_error_responses_under_the_top_contex
 }
 
 #[tokio::test]
+async fn page_health_keeps_page_failures_and_omits_extension_initiated_failures() {
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let worker = worker(bidi.clone(), FakeObserver::new(observation())).await;
+    let page_id = PageId::new();
+    worker_pool::tabs_or_default(worker.tabs())
+        .open_page(page_id.clone())
+        .await
+        .unwrap();
+
+    for (id, script, http_error) in [
+        ("extension-http", "moz-extension://example/content.js", true),
+        (
+            "extension-fetch",
+            "moz-extension://example/content.js",
+            false,
+        ),
+        ("page-http", "https://app.test/app.js", true),
+        ("page-fetch", "https://app.test/app.js", false),
+    ] {
+        let request = json!({"request": id, "url": format!("https://app.test/{id}")});
+        bidi.emit(
+            "network.beforeRequestSent",
+            json!({
+                "context": "context-1",
+                "request": request,
+                "initiator": {"stackTrace": {"callFrames": [{
+                    "url": script, "lineNumber": 0, "columnNumber": 0, "functionName": "load"
+                }]}}
+            }),
+        );
+        if http_error {
+            bidi.emit(
+                "network.responseCompleted",
+                json!({"context": "context-1", "request": request,
+                       "response": {"status": 503, "statusText": "Unavailable"}}),
+            );
+        } else {
+            bidi.emit(
+                "network.fetchError",
+                json!({"context": "context-1", "request": request, "errorText": "NS_ERROR_FAILURE"}),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let events = worker_pool::events_or_default(worker.events());
+    let mut failures = Vec::new();
+    for _ in 0..200 {
+        failures.extend(events.take_page_health(&page_id).await);
+        if failures
+            .iter()
+            .any(|entry| entry.source.as_deref() == Some("https://app.test/page-fetch"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        failures
+            .into_iter()
+            .map(|entry| (entry.kind, entry.source))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                types::PageHealthKind::HttpError,
+                Some("https://app.test/page-http".into())
+            ),
+            (
+                types::PageHealthKind::RequestFailed,
+                Some("https://app.test/page-fetch".into())
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn handle_dialog_waits_for_and_accepts_a_user_prompt() {
     let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
     let worker = Arc::new(worker(bidi.clone(), FakeObserver::new(observation())).await);

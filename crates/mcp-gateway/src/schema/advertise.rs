@@ -70,10 +70,12 @@ fn build_advertised_tool_schema(name: &str) -> Value {
         if name == "upload_files" {
             absent["controlId"] = json!(false);
         }
-        schema["not"] = json!({"properties":absent});
+        schema["if"] = json!({"properties":absent});
+        schema["then"] = json!(false);
     }
     if name == "intent_follow" {
-        schema["not"] = crate::argument_contracts::invalid_follow_combinations();
+        schema["if"] = crate::argument_contracts::invalid_follow_combinations();
+        schema["then"] = json!(false);
     }
     let seed = json!({"properties": schema["properties"], "required": schema["required"]});
     let defs = reachable_definitions_from(&seed, patched);
@@ -122,7 +124,8 @@ fn build_advertised_tool_schema(name: &str) -> Value {
             "condition".to_owned(),
             json!({"properties": {"durationMs": false}}),
         );
-        schema["not"] = json!({"properties": {"condition": false, "durationMs": false}});
+        schema["if"] = json!({"properties": {"condition": false}});
+        schema["then"] = json!({"required": ["durationMs"]});
     }
     if name == "recovery_status" {
         let dependent_schemas = schema["dependentSchemas"]
@@ -250,20 +253,18 @@ pub(crate) fn requires_session_uuid(name: &str) -> bool {
     )
 }
 
-/// Names the live eval-fixture session on the session-id tools so a
-/// schema-built read-only call inspects that session instead of a nil UUID.
-pub(crate) fn bind_eval_fixture_session_id(schema: &mut Value, session: &types::SessionId) {
+/// Supplies a discoverable argument for a resource created by the fixture.
+pub(crate) fn bind_eval_fixture_argument(schema: &mut Value, name: &str, value: &str) {
     let Some(property) = schema
         .get_mut("properties")
         .and_then(Value::as_object_mut)
-        .and_then(|properties| properties.get_mut("sessionId"))
+        .and_then(|properties| properties.get_mut(name))
         .and_then(Value::as_object_mut)
     else {
         return;
     };
-    let id = session.0.to_string();
-    property.insert("default".to_owned(), json!(id.clone()));
-    property.insert("examples".to_owned(), json!([id]));
+    property.insert("default".to_owned(), json!(value));
+    property.insert("examples".to_owned(), json!([value]));
 }
 
 /// Compaction collapses UUID ids to a bare string, which the session-id

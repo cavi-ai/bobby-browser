@@ -338,7 +338,11 @@ async fn narrowing_the_advertised_schema_did_not_narrow_validation() {
         ))
         .await
         .expect("a response");
-    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        response["result"]["structuredContent"]["reason"], "schemaViolation",
+        "{response}"
+    );
 }
 
 #[tokio::test]
@@ -935,6 +939,29 @@ async fn session_list_round_trips_through_its_output_schema() {
         "session_list wraps its array under `sessions`"
     );
     assert_validates(&session_list["outputSchema"], &value, "session_list");
+}
+
+#[tokio::test]
+async fn schema_rejection_matches_advertised_output_schemas() {
+    let server = fixture_server(all_capabilities()).await;
+    let response = server
+        .handle_message(request(
+            2,
+            "tools/call",
+            json!({"name":"session_list","arguments":{"unexpected":true}}),
+        ))
+        .await
+        .expect("tools/call responds");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let rejection = &response["result"]["structuredContent"];
+    assert_eq!(rejection["reason"], "schemaViolation", "{response}");
+    for tool in list_tools(all_capabilities()).await {
+        assert_validates(
+            &tool["outputSchema"],
+            rejection,
+            tool["name"].as_str().unwrap(),
+        );
+    }
 }
 
 #[tokio::test]

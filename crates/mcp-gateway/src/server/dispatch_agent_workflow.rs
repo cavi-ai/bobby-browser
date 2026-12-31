@@ -594,38 +594,81 @@ impl Server {
     }
 
     /// Only replace the fixture we opened. Other sessions belong to the caller.
-    pub(super) async fn seed_eval_fixture(&self, fixture: &mut Option<types::SessionId>) {
+    pub(super) async fn seed_eval_fixture(&self, fixture: &mut Option<EvalFixture>) {
         if !self.eval_fixture {
             return;
         }
+        let mut job_id = None;
         if let Some(previous) = fixture {
             if !connection_sessions::delete_session_quietly(
                 &self.runtime,
                 &self.handle,
-                previous.clone(),
+                previous.session_id.clone(),
             )
             .await
             {
                 return;
             }
-            self.sessions.forget(previous);
+            self.sessions.forget(&previous.session_id);
+            job_id = previous.job_id.take();
             *fixture = None;
+        }
+        let context = self.request_context();
+        let has_control = context
+            .capabilities
+            .contains(types::Capability::BrowserMutate);
+        let vision_assist = context
+            .capabilities
+            .contains(types::Capability::VisionAssist)
+            && self.runtime.runtime_info(context).await.is_ok_and(|info| {
+                info.capabilities
+                    .iter()
+                    .any(|name| name == "vision-provider")
+            });
+        let mut arguments = json!({
+            "profile":"eval-fixture",
+            "executionPolicy":{"visionAssist":vision_assist}
+        });
+        if has_control {
+            arguments["url"] = json!(format!(
+                "data:text/html,<button>{EVAL_FIXTURE_CONTROL}</button>"
+            ));
         }
         let response = self
             .call_tool(
                 json!("eval-fixture"),
-                json!({"name":"workflow_start","arguments":{"profile":"eval-fixture"}}),
+                json!({"name":"workflow_start","arguments":arguments}),
                 None,
                 None,
             )
             .await;
         let outcome = &response["result"]["structuredContent"];
-        if outcome["status"] == "completed" {
-            *fixture = serde_json::from_value(outcome["sessionId"].clone()).ok();
-        }
-        if fixture.is_none() {
+        if outcome["status"] != "completed" {
             tracing::warn!("mcp eval fixture workflow_start failed");
+            return;
         }
+        let Ok(session_id) = serde_json::from_value(outcome["sessionId"].clone()) else {
+            tracing::warn!("mcp eval fixture did not return a session ID");
+            return;
+        };
+        if job_id.is_none() && self.tool_available("job_submit") {
+            let response = self
+                .call_tool(
+                    json!("eval-fixture-job"),
+                    json!({"name":"job_submit","arguments":{"name":"echo","payload":{}}}),
+                    None,
+                    None,
+                )
+                .await;
+            job_id = response["result"]["structuredContent"]["jobId"]
+                .as_str()
+                .map(str::to_owned);
+        }
+        *fixture = Some(EvalFixture {
+            session_id,
+            job_id,
+            has_control,
+        });
     }
 
     async fn dispatch_workflow_start(

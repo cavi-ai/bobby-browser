@@ -258,7 +258,9 @@ Choose the starting set with `[mcp] startup_toolset` or `BOBBY_MCP_TOOLSET`. Ses
 
 A command whose outcome is not `completed` returns `isError: true`; check it before continuing. Failures carry a repair hint, `error.repair` for command failures and `error.data.repair` for protocol rejections, as `{action, doc}`. Every error message ends with the repair text.
 
-An invalid call returns `-32602` with `data.reason`:
+An input schema violation returns `isError: true`. Read `structuredContent.reason`,
+`pointer`, `constraint`, and `repair`. For JSON-RPC `-32602` rejections,
+read `error.data.reason` and `error.data.repair`.
 
 | `reason` | Meaning |
 |---|---|

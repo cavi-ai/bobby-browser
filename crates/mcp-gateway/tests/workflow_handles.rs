@@ -541,14 +541,18 @@ async fn workflow_observe_bounds_reject_before_handle_lookup_or_runtime_effects(
         ),
     ] {
         let response = observe(&live.server, id, arguments).await;
-        assert_eq!(response["error"]["code"], -32602, "{response}");
-        assert!(
-            matches!(
-                response["error"]["data"]["reason"].as_str(),
-                Some("schemaViolation") | Some("malformedArguments")
-            ),
-            "bounds reject before any runtime effect: {response}"
-        );
+        if response["result"]["isError"] == true {
+            assert_eq!(
+                response["result"]["structuredContent"]["reason"], "schemaViolation",
+                "{response}"
+            );
+        } else {
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                response["error"]["data"]["reason"], "malformedArguments",
+                "{response}"
+            );
+        }
         assert_eq!(
             live.accessibility_calls(),
             1,
@@ -783,7 +787,7 @@ async fn workflow_start_without_url_returns_a_completed_retained_binding() {
     .await;
 
     let omitted = start(&live.server, 9, json!({})).await;
-    assert_eq!(omitted["error"]["code"], -32602, "{omitted}");
+    assert_eq!(omitted["result"]["isError"], true, "{omitted}");
     let response = start(&live.server, 10, json!({"profile":"explicit"})).await;
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["isError"], false, "{response}");
@@ -1234,20 +1238,12 @@ async fn scope_less_intent_complete_form_with_two_live_handles_is_rejected_namin
         }),
     )
     .await;
-    assert_eq!(response["error"]["code"], -32602, "{response}");
-    assert_eq!(
-        response["error"]["data"]["reason"], "schemaViolation",
-        "{response}"
-    );
-    assert_eq!(
-        response["error"]["data"]["pointer"], "/sessionId",
-        "{response}"
-    );
-    assert_eq!(
-        response["error"]["data"]["constraint"], "required",
-        "{response}"
-    );
-    let message = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(data["reason"], "schemaViolation", "{response}");
+    assert_eq!(data["pointer"], "/sessionId", "{response}");
+    assert_eq!(data["constraint"], "required", "{response}");
+    let message = message_of(&response);
     assert!(message.contains("2 live workflow handles"), "{message}");
     assert!(message.contains("workflow_start"), "{message}");
 }
@@ -3229,8 +3225,8 @@ async fn locatorless_actions_are_rejected_before_journaling() {
             args["paths"] = json!(["/uploads/example.txt"]);
         }
         let response = call_tool(&live.server, 721, name, args).await;
-        assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
-        let message = response["error"]["message"].as_str().unwrap();
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+        let message = message_of(&response);
         assert!(
             message.contains("selector") && message.contains("target"),
             "{message}"
@@ -3266,23 +3262,21 @@ fn follow_with(key: &str, wait: Value) -> Value {
 }
 
 fn message_of(response: &Value) -> String {
-    response["error"]["message"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no error.message: {response}"))
+    response["result"]["content"]
+        .as_array()
+        .and_then(|content| content.last())
+        .and_then(|item| item["text"].as_str())
+        .or_else(|| response["error"]["message"].as_str())
+        .unwrap_or_else(|| panic!("no error text: {response}"))
         .to_owned()
 }
 
 fn assert_union_rejection(response: &Value, pointer: &str) {
-    assert_eq!(response["error"]["code"], -32602, "{response}");
-    assert_eq!(
-        response["error"]["data"]["reason"], "schemaViolation",
-        "{response}"
-    );
-    assert_eq!(response["error"]["data"]["pointer"], pointer, "{response}");
-    assert_eq!(
-        response["error"]["data"]["constraint"], "oneOf",
-        "{response}"
-    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(data["reason"], "schemaViolation", "{response}");
+    assert_eq!(data["pointer"], pointer, "{response}");
+    assert_eq!(data["constraint"], "oneOf", "{response}");
 }
 
 const WAIT_KINDS: &str = "element, text, value, url, document, networkQuiet";
@@ -3305,7 +3299,7 @@ async fn intent_follow_unknown_wait_kind_url_contains_names_allowed_kinds() {
         "{message}"
     );
     assert_eq!(
-        response["error"]["data"]["repair"]["allowedKinds"],
+        response["result"]["structuredContent"]["repair"]["allowedKinds"],
         json!([
             "element",
             "text",
@@ -3429,7 +3423,7 @@ async fn valid_wait_condition_passes_schema_validation() {
     )
     .await;
     assert_ne!(
-        response["error"]["data"]["reason"], "schemaViolation",
+        response["result"]["structuredContent"]["reason"], "schemaViolation",
         "{response}"
     );
 }

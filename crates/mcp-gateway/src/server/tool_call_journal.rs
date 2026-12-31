@@ -80,6 +80,10 @@ impl ToolCallProbe {
                 ("rejected".to_owned(), Some(reason))
             }
             None => {
+                if wire_outcome["reason"] == "schemaViolation" {
+                    constraint = word(&wire_outcome["constraint"]);
+                    pointer = self.schema_pointer.into_inner();
+                }
                 let status = word(&wire_outcome["status"]).unwrap_or_else(|| {
                     if result["isError"] == true {
                         "failed".to_owned()
