@@ -166,7 +166,10 @@ async fn validation_journals_only_schema_owned_keys() {
     let live = live().await;
     let secret = "typed-secret-key";
     let top_level = call(&live, 2, "session_list", json!({secret: true})).await;
-    assert_eq!(top_level["error"]["data"]["pointer"], "/typed-secret-key");
+    assert_eq!(
+        top_level["result"]["structuredContent"]["pointer"],
+        "/typed-secret-key"
+    );
     let started = call(&live, 3, "workflow_start", json!({"profile":"keys"})).await;
     let handle = &started["result"]["structuredContent"]["workflowHandle"];
     let map = call(
@@ -181,7 +184,7 @@ async fn validation_journals_only_schema_owned_keys() {
     )
     .await;
     assert_eq!(
-        map["error"]["data"]["pointer"],
+        map["result"]["structuredContent"]["pointer"],
         "/target/attributes/typed-secret-key"
     );
     let recorded = live.journal.tool_calls().await;

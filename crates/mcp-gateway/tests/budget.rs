@@ -338,7 +338,11 @@ async fn narrowing_the_advertised_schema_did_not_narrow_validation() {
         ))
         .await
         .expect("a response");
-    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        response["result"]["structuredContent"]["reason"], "schemaViolation",
+        "{response}"
+    );
 }
 
 #[tokio::test]

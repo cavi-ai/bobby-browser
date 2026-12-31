@@ -61,6 +61,16 @@ impl Run {
     /// failed outcome with the refusal's message.
     pub(super) fn outcome(mut response: Value) -> Value {
         if let Some(result) = response.pointer_mut("/result/structuredContent") {
+            if result["reason"] == "schemaViolation" && result["status"] == "rejected" {
+                return json!({
+                    "status":"failed",
+                    "error":{
+                        "code":"invalidRequest",
+                        "message":format!("Invalid argument at {}: {}", result["pointer"], result["constraint"]),
+                        "data":result.take()
+                    }
+                });
+            }
             return result.take();
         }
         let refusal = &response["error"];

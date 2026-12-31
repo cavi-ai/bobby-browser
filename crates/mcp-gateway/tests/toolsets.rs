@@ -347,9 +347,10 @@ async fn an_unknown_phase_name_is_rejected() {
         }))
         .await
         .expect("tools/call answers");
-    assert!(
-        response.get("error").is_some(),
-        "an unknown phase name was accepted: {response}"
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        response["result"]["structuredContent"]["pointer"], "/toolset",
+        "{response}"
     );
 }
 

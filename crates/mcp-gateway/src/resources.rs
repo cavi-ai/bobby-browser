@@ -1020,21 +1020,14 @@ tools most likely to produce it.
 
 ## Protocol-layer rejections
 
-Not every failed call produces an `ErrorCode`. A call the MCP layer refuses
-before it builds a command answers with JSON-RPC `-32602`. Hosts commonly
-render only `error.message`, so it is never the bare string "Invalid
-params": it is `Invalid params (<reason>): <repair action>`; a reason with
-no repair of its own gets the general `-32602` one. The same
-reason and repair also stay under `error.data.reason` / `error.data.repair`
-for a client that already reads `data`
-(`crates/mcp-gateway/src/server/mod.rs`). These are protocol-layer rejections,
-not per-command codes: they never appear inside a tool result, they carry no
-`commandId`, and nothing ran, so the repair is always "fix the request and
-resubmit" -- never reconciliation.
+Fix the request and resubmit when MCP refuses a call before building a command.
+For input schema violations, read the repair in the tool result's
+`structuredContent`. For JSON-RPC `-32602`, read `error.data.reason` and
+`error.data.repair`.
 
 - `schemaViolation` -- the arguments failed the tool's declared input schema.
-  Unlike the other three this one is specific: `error.data.pointer` is a JSON
-  pointer to the offending value and `error.data.constraint` names the keyword
+  `structuredContent.pointer` is a JSON pointer to the offending value, and
+  `structuredContent.constraint` names the keyword
   it violated (`maxLength`, `required`, `oneOf`, ...). Repair: fix that one
   value.
 - `malformedArguments` -- the arguments passed the schema but the server could
@@ -1297,7 +1290,7 @@ optional in the envelope schema but required by the runtime, and omitting it
 fails with `invalidRequest` ("pageId is required for page commands",
 `crates/page-runtime/src/executor.rs`) before anything runs. The envelope
 schema is validated in full before dispatch even though it advertises narrow
--- a malformed `input` fails with `-32602` (`schemaViolation`) and never
+-- a malformed `input` returns a `schemaViolation` tool error and never
 reaches the runtime.
 
 `deadline` must be in the future and no more than 300,000 ms out, or the call

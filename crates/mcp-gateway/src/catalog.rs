@@ -324,7 +324,7 @@ tools! {
     pdf { order: 39, title: "Print to PDF", description: "Print a page to a PDF artifact with optional layout and scale. Requires browser:mutate. Produces a PDF artifact with its size and checksum. On failure with invalidRequest, scale is out of range -- pass a value between 0.1 and 2.0.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: pdf_schema, args: PdfArgs,
         phases: VERIFY, scope: SessionPageWorkflow, group: PageOps, hints: (false, false, false, false) }
-    press_key { order: 49, title: "Press key", description: "Press Tab, Enter, Escape, Backspace, Delete, Space, ArrowUp/ArrowDown/ArrowLeft/ArrowRight, Home, End, PageUp, PageDown, Insert, F1-F12 or one char (with modifiers). On failure refresh a11y_snapshot. Requires browser:mutate.",
+    press_key { order: 49, title: "Press key", description: "Tab, Enter, Escape, Backspace, Delete, Space, arrows, Home, End, PageUp, PageDown, Insert, F1-F12 or a character, with modifiers. On failure refresh a11y_snapshot. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: press_key_schema, args: PressKeyArgs,
         phases: EXPLORE | ACT, scope: SessionPageWorkflow, group: Primitives, page_derived: true, hints: (false, false, false, false) }
     recovery_status { order: 40, title: "Recovery status", description: "Read a workflow's checkpoint and recovery receipts without attempting recovery, by workflowId or workflowHandle, or pass sessionId to list that session's recoverable workflows newest-first. Pass exactly one. Requires recovery:read.",
@@ -363,7 +363,7 @@ tools! {
     wait_for { order: 51, title: "Wait for condition", description: "Wait for a page condition with a bounded timeout. Requires browser:mutate.",
         capabilities: &[types::Capability::BrowserMutate], operation: Some(types::InterfaceOperation::SubmitCommand), schema: wait_for_schema, args: WaitForArgs,
         phases: ACT | INTENT, scope: SessionPageWorkflow, group: Primitives, hints: (true, false, false, false) }
-    workflow_observe { order: 53, title: "Observe retained workflow", description: "Reuse postState first; goal checks memory then live. includeForms adds form_snapshot. Requires page:read.",
+    workflow_observe { order: 53, title: "Observe retained workflow", description: "Reuse postState. goal checks memory then live. includeForms adds form_snapshot. Requires page:read.",
         capabilities: WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_OBSERVE_OPERATION), schema: workflow_observe_schema, args: WorkflowObserveArgs,
         phases: ALWAYS, scope: SessionPageWorkflow, group: AgentWorkflow, page_derived: true, hints: (true, false, false, false) }
     workflow_recover { order: 54, title: "Recover workflow", description: "Recover from the last verified checkpoint. Requires recovery:write. Returns resume, restart, or reconciliation evidence. On failure with notFound, verify session ownership with session_list.",
@@ -381,7 +381,7 @@ tools! {
             types::Capability::IntentExecute,
         ], operation: Some(types::InterfaceOperation::SubmitCommand), schema: workflow_save_schema, args: WorkflowSaveArgs,
         phases: INTENT, scope: SessionPageWorkflow, group: AgentWorkflow, hints: (false, false, false, false) }
-    workflow_start { order: 52, title: "Start retained workflow", description: "Start session, page, workflow (+optional navigate). On failure check profile/grants. Requires session:read/write, page:write.",
+    workflow_start { order: 52, title: "Start retained workflow", description: "Open session, page and workflow. On failure check profile/grants. Requires session:read/write, page:write.",
         capabilities: WORKFLOW_START_REQUIRED_CAPABILITIES, operation: Some(WORKFLOW_START_OPERATION), schema: workflow_start_schema, args: WorkflowStartArgs,
         phases: ALWAYS, group: AgentWorkflow, page_derived: true, hints: (false, false, false, true) }
 }

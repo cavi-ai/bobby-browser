@@ -100,6 +100,14 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                         har_limit_reported = false;
                         let context = event.params.get("context").and_then(Value::as_str);
                         let top_context = context.map(|context| top_context(&frame_tops, context));
+                        let extension_initiated = event
+                            .params
+                            .pointer("/initiator/stackTrace/callFrames/0/url")
+                            .and_then(Value::as_str)
+                            .filter(|url| !url.is_empty())
+                            .map(worker_pool::is_extension_url)
+                            .or_else(|| pending.get(&id).map(|request| request.extension_initiated))
+                            .unwrap_or_default();
                         let started_unix_ms = event_unix_ms(&event.params);
                         let url = har_recorder_task.request_url_for(
                             top_context.as_deref(),
@@ -111,6 +119,7 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                             PendingHarRequest {
                                 context: context.map(str::to_owned),
                                 top_context,
+                                extension_initiated,
                                 entry: worker_pool::HarEntry {
                                     url,
                                     method,
@@ -147,6 +156,7 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                         .lock()
                         .await
                         .observe_event(&event.method, &event.params);
+                    let request = take_pending_request(&har_pending_task, &event.params).await;
                     let status = event
                         .params
                         .pointer("/response/status")
@@ -161,52 +171,48 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                             .pointer("/response/statusText")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        health_task.record(
+                        health_task.record_with_extension_initiator(
                             &top_context(&frame_tops, context),
                             types::PageHealthKind::HttpError,
                             &format!("HTTP {status} {status_text}"),
                             event.params.pointer("/request/url").and_then(Value::as_str),
+                            request
+                                .as_ref()
+                                .is_some_and(|request| request.extension_initiated),
                         );
                     }
-                    let id = event
-                        .params
-                        .pointer("/request/request")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if let Some(id) = id {
-                        if let Some(PendingHarRequest {
-                            top_context,
-                            mut entry,
-                            ..
-                        }) = har_pending_task.write().await.remove(&id)
+                    if let Some(PendingHarRequest {
+                        top_context,
+                        mut entry,
+                        ..
+                    }) = request
+                    {
+                        entry.status = event
+                            .params
+                            .pointer("/response/status")
+                            .and_then(Value::as_u64)
+                            .map(|status| status as u16);
+                        if har_recorder_task
+                            .exports_request_for(top_context.as_deref(), entry.started_unix_ms)
                         {
-                            entry.status = event
+                            entry.status_text = event
                                 .params
-                                .pointer("/response/status")
-                                .and_then(Value::as_u64)
-                                .map(|status| status as u16);
-                            if har_recorder_task
-                                .exports_request_for(top_context.as_deref(), entry.started_unix_ms)
-                            {
-                                entry.status_text = event
-                                    .params
-                                    .pointer("/response/statusText")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                                entry.mime_type = event
-                                    .params
-                                    .pointer("/response/mimeType")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                            }
-                            entry.transfer_bytes = event
+                                .pointer("/response/statusText")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            entry.mime_type = event
                                 .params
-                                .pointer("/response/content/size")
-                                .and_then(Value::as_u64);
-                            entry.elapsed_ms =
-                                elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
-                            har_recorder_task.record_for(top_context, entry).await;
+                                .pointer("/response/mimeType")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
                         }
+                        entry.transfer_bytes = event
+                            .params
+                            .pointer("/response/content/size")
+                            .and_then(Value::as_u64);
+                        entry.elapsed_ms =
+                            elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
+                        har_recorder_task.record_for(top_context, entry).await;
                     }
                 }
                 Ok(event) if event.method == "network.fetchError" => {
@@ -214,6 +220,7 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                         .lock()
                         .await
                         .observe_event(&event.method, &event.params);
+                    let request = take_pending_request(&har_pending_task, &event.params).await;
                     let error_text = event
                         .params
                         .get("errorText")
@@ -223,38 +230,34 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                         error_text != "NS_BINDING_ABORTED",
                         event.params.get("context").and_then(Value::as_str),
                     ) {
-                        health_task.record(
+                        health_task.record_with_extension_initiator(
                             &top_context(&frame_tops, context),
                             types::PageHealthKind::RequestFailed,
                             error_text,
                             event.params.pointer("/request/url").and_then(Value::as_str),
+                            request
+                                .as_ref()
+                                .is_some_and(|request| request.extension_initiated),
                         );
                     }
-                    let id = event
-                        .params
-                        .pointer("/request/request")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if let Some(id) = id {
-                        if let Some(PendingHarRequest {
-                            top_context,
-                            mut entry,
-                            ..
-                        }) = har_pending_task.write().await.remove(&id)
+                    if let Some(PendingHarRequest {
+                        top_context,
+                        mut entry,
+                        ..
+                    }) = request
+                    {
+                        if har_recorder_task
+                            .exports_request_for(top_context.as_deref(), entry.started_unix_ms)
                         {
-                            if har_recorder_task
-                                .exports_request_for(top_context.as_deref(), entry.started_unix_ms)
-                            {
-                                entry.error_text = event
-                                    .params
-                                    .get("errorText")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                            }
-                            entry.elapsed_ms =
-                                elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
-                            har_recorder_task.record_for(top_context, entry).await;
+                            entry.error_text = event
+                                .params
+                                .get("errorText")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
                         }
+                        entry.elapsed_ms =
+                            elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
+                        har_recorder_task.record_for(top_context, entry).await;
                     }
                 }
                 Ok(event) if event.method == "browsingContext.userPromptOpened" => {
@@ -337,6 +340,14 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
             }
         }
     })
+}
+
+async fn take_pending_request(
+    pending: &RwLock<PendingHarRequests>,
+    params: &Value,
+) -> Option<PendingHarRequest> {
+    let id = params.pointer("/request/request")?.as_str()?;
+    pending.write().await.remove(id)
 }
 
 pub(super) fn session_subscribe_params() -> Value {

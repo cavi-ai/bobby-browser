@@ -251,6 +251,17 @@ impl Server {
             .ok_or_else(|| {
                 request_error(InterfaceErrorCode::Internal, "workflow returned no result")
             })?;
+        if result["reason"] == "schemaViolation" && result["status"] == "rejected" {
+            if let Some(permit) = permit {
+                self.http_workflow_requests.abandon(permit).await;
+            }
+            let pointer = result["pointer"].as_str().unwrap_or("/");
+            let constraint = result["constraint"].as_str().unwrap_or("schemaViolation");
+            return Err(request_error(
+                InterfaceErrorCode::InvalidRequest,
+                &format!("Invalid argument at {pointer}: {constraint}"),
+            ));
+        }
         if let Some(permit) = permit {
             self.http_workflow_requests
                 .finish(

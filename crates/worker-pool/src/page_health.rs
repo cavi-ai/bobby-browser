@@ -135,7 +135,7 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
         self.record_with_extension_initiator(key, kind, message, source, false);
     }
 
-    pub(crate) fn record_with_extension_initiator(
+    pub fn record_with_extension_initiator(
         &self,
         key: &K,
         kind: PageHealthKind,
@@ -222,7 +222,7 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 }
 
-pub(crate) fn is_extension_url(url: &str) -> bool {
+pub fn is_extension_url(url: &str) -> bool {
     let trimmed = url.trim_start();
     EXTENSION_SCHEMES.iter().any(|scheme| {
         trimmed.len() >= scheme.len()

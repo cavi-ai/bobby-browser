@@ -21,7 +21,8 @@ calls. Rules that govern every call:
 1. **Always read `structuredContent` before the next mutating call.** A
    `status` that is not `completed` is a failure even when prose looks
    optimistic (`isError: true` marks it too). Read `error.repair` on a failed
-   outcome and `error.data.repair` on an RPC error. Each repair contains
+   command, `structuredContent.repair` on a schema rejection, and
+   `error.data.repair` on an RPC error. Each repair contains
    `action` and a `doc` link into `bobby://failure-taxonomy`.
 2. **Pull references on demand, not upfront.** All match the build:
    `bobby://intents` (the ten intent tools and what each verifies),

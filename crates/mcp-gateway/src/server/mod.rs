@@ -36,7 +36,7 @@ use crate::protocol::{
 use crate::resources::{static_resource_body, static_resources};
 use crate::schema::{
     advertised_tool_output_schema, advertised_tool_schema_for_capabilities,
-    apply_runtime_tool_limits, bind_eval_fixture_session_id, requires_session_uuid,
+    apply_runtime_tool_limits, bind_eval_fixture_argument, requires_session_uuid,
     validate_tool_arguments, MAX_RECOVERABLE_WORKFLOWS,
 };
 use crate::tool_args::*;
@@ -105,7 +105,15 @@ const COMPACT_TOOL_TEXT_EXTENSION: &str = "cavi-ai.xyz/compactToolText";
 enum Lifecycle {
     AwaitingInitialize,
     AwaitingInitializedNotification,
-    Ready { fixture: Option<types::SessionId> },
+    Ready { fixture: Option<EvalFixture> },
+}
+
+const EVAL_FIXTURE_CONTROL: &str = "Check readiness";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EvalFixture {
+    session_id: types::SessionId,
+    job_id: Option<String>,
 }
 
 fn workflow_call_class(name: &str) -> observability::WorkflowCallClass {
@@ -980,9 +988,23 @@ impl Server {
                 None,
             )
             .capabilities;
-        let fixture_session = match &*self.lifecycle.lock().await {
+        let fixture = match &*self.lifecycle.lock().await {
             Lifecycle::Ready { fixture } => fixture.clone(),
             _ => None,
+        };
+        let fixture = match fixture {
+            Some(fixture) => self
+                .runtime
+                .list_sessions(context.clone())
+                .await
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session.id == fixture.session_id)
+                        .then_some(fixture)
+                }),
+            None => None,
         };
         let mut tools = Vec::new();
         let mut descriptors = crate::catalog::DESCRIPTORS.iter().collect::<Vec<_>>();
@@ -1008,18 +1030,54 @@ impl Server {
                     self.resources.max_download_bytes(),
                     self.resources.downloads_root(),
                 );
-                if let Some(session) = fixture_session
-                    .as_ref()
-                    .filter(|_| requires_session_uuid(name))
-                {
-                    // Other connections can close the fixture without updating this lifecycle.
-                    let session_exists = self
-                        .runtime
-                        .list_sessions(context.clone())
-                        .await
-                        .is_ok_and(|sessions| sessions.iter().any(|state| &state.id == session));
-                    if session_exists {
-                        bind_eval_fixture_session_id(&mut input_schema, session);
+                if let Some(fixture) = &fixture {
+                    if requires_session_uuid(name) {
+                        bind_eval_fixture_argument(
+                            &mut input_schema,
+                            "sessionId",
+                            &fixture.session_id.0.to_string(),
+                        );
+                    }
+                    match name {
+                        "recovery_status" => {
+                            input_schema["if"] = json!({
+                                "properties": {"workflowId": false, "workflowHandle": false}
+                            });
+                            input_schema["then"] = json!({"required": ["sessionId"]});
+                            input_schema["examples"] = json!([{"sessionId": fixture.session_id}]);
+                        }
+                        "wait_for" => {
+                            if let Some(example) = input_schema
+                                .pointer_mut("/examples/0")
+                                .and_then(Value::as_object_mut)
+                            {
+                                example.remove("workflowHandle");
+                            }
+                        }
+                        "intent_locate" => {
+                            bind_eval_fixture_argument(
+                                &mut input_schema,
+                                "purpose",
+                                EVAL_FIXTURE_CONTROL,
+                            );
+                            input_schema["properties"]["hints"]["default"] =
+                                json!({"role": "button", "accessibleName": EVAL_FIXTURE_CONTROL});
+                            input_schema["required"]
+                                .as_array_mut()
+                                .expect("tool schemas have required arrays")
+                                .push(json!("hints"));
+                        }
+                        "intent_detect_challenge" => bind_eval_fixture_argument(
+                            &mut input_schema,
+                            "purpose",
+                            "Check whether a verification challenge blocks this page",
+                        ),
+                        "job_status" => {
+                            if let Some(job_id) = &fixture.job_id {
+                                bind_eval_fixture_argument(&mut input_schema, "jobId", job_id);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 tools.push(json!({
@@ -2533,11 +2591,24 @@ fn invalid_params(
         }
         data
     });
-    let mut response = error(id, INVALID_PARAMS, "Invalid params", data);
-    if let Some(message) = message {
-        response["error"]["message"] = json!(message);
-    }
-    response
+    let (mut data, message) = match (data, message) {
+        (Some(data), Some(message)) => (data, message),
+        _ => {
+            let repair = crate::repair::repair_for_rpc_code(INVALID_PARAMS);
+            let action = repair["action"].as_str().unwrap_or_default();
+            let message = format!("Invalid params; repair: {action}");
+            (json!({"repair":repair}), message)
+        }
+    };
+    data["status"] = json!("rejected");
+    success(
+        id,
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": message}],
+            "structuredContent": data,
+        }),
+    )
 }
 
 /// The targeted repair prefix for a call to a `WORKFLOW_SCOPE_TOOLS` tool
@@ -3664,22 +3735,21 @@ mod tests {
             Some(crate::schema::SchemaViolation::at("/target", "required")),
             0,
         );
+        assert_eq!(response["result"]["isError"], true);
         assert_eq!(
-            response["error"]["message"],
+            response["result"]["content"][0]["text"],
             json!(
-                "Invalid params (schemaViolation at /target: required): Fix the value at error.data.pointer; error.data.constraint names the keyword it violated."
+                "Invalid params (schemaViolation at /target: required): Fix the argument named by pointer. The constraint names the schema keyword it violated."
             )
         );
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(data["reason"], json!("schemaViolation"));
+        assert_eq!(data["pointer"], json!("/target"));
+        assert_eq!(data["constraint"], json!("required"));
         assert_eq!(
-            response["error"]["data"]["reason"],
-            json!("schemaViolation")
-        );
-        assert_eq!(response["error"]["data"]["pointer"], json!("/target"));
-        assert_eq!(response["error"]["data"]["constraint"], json!("required"));
-        assert_eq!(
-            response["error"]["data"]["repair"]["action"],
+            data["repair"]["action"],
             json!(
-                "Fix the value at error.data.pointer; error.data.constraint names the keyword it violated."
+                "Fix the argument named by pointer. The constraint names the schema keyword it violated."
             )
         );
     }
@@ -3697,7 +3767,7 @@ mod tests {
                     Some(crate::schema::SchemaViolation::at("/", "required")),
                     0,
                 );
-                let example = &response["error"]["data"]["repair"]["example"];
+                let example = &response["result"]["structuredContent"]["repair"]["example"];
                 !example.is_object()
                     || crate::schema::validate_document(
                         &crate::schema::advertised_tool_schema(tool),
@@ -3721,12 +3791,14 @@ mod tests {
             )),
             0,
         );
-        let message = response["error"]["message"].as_str().expect("message");
+        let message = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("message");
         assert!(
             message.contains("re-read the tool's inputSchema $defs and include each variant's `kind` discriminator"),
             "{message}"
         );
-        assert!(response["error"]["data"]["repair"]["allowedKinds"].is_null());
+        assert!(response["result"]["structuredContent"]["repair"]["allowedKinds"].is_null());
     }
 
     /// `click` is `WORKFLOW_SCOPE_TOOLS`-allowlisted and the violation is
@@ -3742,7 +3814,7 @@ mod tests {
             Some(crate::schema::SchemaViolation::at("/sessionId", "required")),
             0,
         );
-        let action = response["error"]["data"]["repair"]["action"]
+        let action = response["result"]["structuredContent"]["repair"]["action"]
             .as_str()
             .expect("repair action");
         assert!(!action.contains("workflow_start"), "{action}");
@@ -3762,9 +3834,9 @@ mod tests {
             2,
         );
         assert_eq!(
-            response["error"]["message"],
+            response["result"]["content"][0]["text"],
             json!(
-                "Invalid params (schemaViolation at /sessionId: required): This call names no workflowHandle and no sessionId/pageId; pass the workflowHandle from workflow_start (2 live workflow handles on this connection). Fix the value at error.data.pointer; error.data.constraint names the keyword it violated."
+                "Invalid params (schemaViolation at /sessionId: required): This call names no workflowHandle and no sessionId/pageId; pass the workflowHandle from workflow_start (2 live workflow handles on this connection). Fix the argument named by pointer. The constraint names the schema keyword it violated."
             )
         );
     }
@@ -3776,14 +3848,14 @@ mod tests {
         let general = crate::repair::repair_for_rpc_code(INVALID_PARAMS);
         let response = invalid_params(json!(4), "click", &json!({}), None, 0);
         assert_eq!(
-            response["error"]["message"],
+            response["result"]["content"][0]["text"],
             json!(format!(
                 "Invalid params; repair: {}",
                 general["action"].as_str().unwrap()
             ))
         );
-        assert!(response["error"]["data"]["reason"].is_null());
-        assert_eq!(response["error"]["data"]["repair"], general);
+        assert!(response["result"]["structuredContent"]["reason"].is_null());
+        assert_eq!(response["result"]["structuredContent"]["repair"], general);
     }
 
     /// A choice-keyword rejection names the variant-list fix in the
@@ -3802,14 +3874,14 @@ mod tests {
             )),
             0,
         );
-        let message = response["error"]["message"]
+        let message = response["result"]["content"][0]["text"]
             .as_str()
             .expect("message is a string");
         assert!(
             message.contains("oneOf") && message.contains("kind"),
             "message must name the variant-list fix: {message}"
         );
-        let action = response["error"]["data"]["repair"]["action"]
+        let action = response["result"]["structuredContent"]["repair"]["action"]
             .as_str()
             .expect("repair action");
         assert!(action.contains("kind"), "{action}");
@@ -3822,9 +3894,9 @@ mod tests {
             0,
         );
         assert_eq!(
-            plain["error"]["data"]["repair"]["action"],
+            plain["result"]["structuredContent"]["repair"]["action"],
             json!(
-                "Fix the value at error.data.pointer; error.data.constraint names the keyword it violated."
+                "Fix the argument named by pointer. The constraint names the schema keyword it violated."
             ),
             "non-choice constraints keep the generic action"
         );
