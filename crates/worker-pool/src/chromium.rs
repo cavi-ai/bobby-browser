@@ -2412,24 +2412,40 @@ impl ChromiumWorker {
             let mut urls = crate::page_health::PendingRequestUrls::<RequestId>::default();
             while let Some(event) = events.next().await {
                 let event = event.as_any();
-                let (kind, message, source) =
+                let (kind, message, source, initiator) =
                     if let Some(event) = event.downcast_ref::<EventRequestWillBeSent>() {
-                        urls.insert(event.request_id.clone(), event.request.url.clone());
+                        urls.insert(
+                            event.request_id.clone(),
+                            event.request.url.clone(),
+                            chromium_initiator_url(&event.initiator),
+                        );
                         continue;
                     } else if let Some(event) = event.downcast_ref::<EventLoadingFinished>() {
                         urls.remove(&event.request_id);
                         continue;
                     } else if let Some(event) = event.downcast_ref::<EventLoadingFailed>() {
-                        let url = urls.remove(&event.request_id);
+                        let pending = urls.remove(&event.request_id);
                         if event.canceled == Some(true) {
                             continue;
                         }
-                        (PageHealthKind::RequestFailed, event.error_text.clone(), url)
+                        let (url, initiator) = match pending {
+                            Some(pending) => (Some(pending.url), pending.initiator),
+                            None => (None, None),
+                        };
+                        (
+                            PageHealthKind::RequestFailed,
+                            event.error_text.clone(),
+                            url,
+                            initiator,
+                        )
                     } else if let Some(event) = event.downcast_ref::<EventResponseReceived>() {
                         // A response can still fail while its body is loading.
                         if event.response.status < 400 {
                             continue;
                         }
+                        let initiator = urls
+                            .get(&event.request_id)
+                            .and_then(|pending| pending.initiator.clone());
                         let message = format!(
                             "HTTP {} {}",
                             event.response.status, event.response.status_text
@@ -2438,6 +2454,7 @@ impl ChromiumWorker {
                             PageHealthKind::HttpError,
                             message,
                             Some(event.response.url.clone()),
+                            initiator,
                         )
                     } else if let Some(event) = event.downcast_ref::<EventConsoleApiCalled>() {
                         if !matches!(
@@ -2466,7 +2483,7 @@ impl ChromiumWorker {
                             .as_ref()
                             .and_then(|trace| trace.call_frames.first())
                             .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1));
-                        (PageHealthKind::ConsoleError, message, source)
+                        (PageHealthKind::ConsoleError, message, source, None)
                     } else if let Some(event) = event.downcast_ref::<EventExceptionThrown>() {
                         let details = &event.exception_details;
                         let message = details
@@ -2479,12 +2496,18 @@ impl ChromiumWorker {
                             .url
                             .as_ref()
                             .map(|url| format!("{url}:{}", details.line_number + 1));
-                        (PageHealthKind::Exception, message, source)
+                        (PageHealthKind::Exception, message, source, None)
                     } else {
                         continue;
                     };
                 let Some(logs) = logs.upgrade() else { break };
-                logs.record(&key, kind, &message, source.as_deref());
+                logs.record_with_initiator(
+                    &key,
+                    kind,
+                    &message,
+                    source.as_deref(),
+                    initiator.as_deref(),
+                );
             }
         });
         self.page_health.watch(page_id.clone(), task.abort_handle());
@@ -6162,6 +6185,17 @@ fn compact_ax_tree_from(
     (roots_built, truncated)
 }
 
+fn chromium_initiator_url(
+    initiator: &chromiumoxide::cdp::browser_protocol::network::Initiator,
+) -> Option<String> {
+    initiator
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::bound_observed;
@@ -7871,5 +7905,42 @@ mod tests {
             !close_worker.profile_dir.exists(),
             "close() must reclaim disposable profile directory"
         );
+    }
+
+    #[test]
+    fn chromium_initiator_url_uses_direct_url_and_ignores_stack_frame() {
+        use chromiumoxide::cdp::browser_protocol::network::Initiator;
+
+        let direct: Initiator = serde_json::from_value(serde_json::json!({
+            "type": "parser",
+            "url": "chrome-extension://abcdef/content.js"
+        }))
+        .unwrap();
+        assert_eq!(
+            super::chromium_initiator_url(&direct).as_deref(),
+            Some("chrome-extension://abcdef/content.js")
+        );
+
+        let from_stack: Initiator = serde_json::from_value(serde_json::json!({
+            "type": "script",
+            "url": "   ",
+            "stack": {
+                "callFrames": [{
+                    "functionName": "probe",
+                    "scriptId": "1",
+                    "url": "chrome-extension://abcdef/bg.js",
+                    "lineNumber": 0,
+                    "columnNumber": 0
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(super::chromium_initiator_url(&from_stack), None);
+
+        let empty: Initiator = serde_json::from_value(serde_json::json!({
+            "type": "other"
+        }))
+        .unwrap();
+        assert_eq!(super::chromium_initiator_url(&empty), None);
     }
 }

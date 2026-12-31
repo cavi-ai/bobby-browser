@@ -916,7 +916,16 @@ impl PointerOriginBounds {
 struct PendingHarRequest {
     context: Option<String>,
     top_context: Option<String>,
+    initiator: Option<String>,
     entry: worker_pool::HarEntry,
+}
+
+fn bidi_initiator_url(params: &Value) -> Option<&str> {
+    params
+        .pointer("/initiator/url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
 }
 
 type PendingHarRequests = HashMap<String, PendingHarRequest>;
@@ -1738,6 +1747,7 @@ impl FirefoxCompanionWorker {
                                     context: context.map(str::to_owned),
                                     top_context: context
                                         .map(|context| top_context(&frame_tops, context)),
+                                    initiator: bidi_initiator_url(&event.params).map(str::to_owned),
                                     entry: worker_pool::HarEntry {
                                         url,
                                         method,
@@ -1783,16 +1793,31 @@ impl FirefoxCompanionWorker {
                             status >= 400,
                             event.params.get("context").and_then(Value::as_str),
                         ) {
+                            let pending_initiator = match event
+                                .params
+                                .pointer("/request/request")
+                                .and_then(Value::as_str)
+                            {
+                                Some(id) => har_pending_task
+                                    .read()
+                                    .await
+                                    .get(id)
+                                    .and_then(|request| request.initiator.clone()),
+                                None => None,
+                            };
+                            let initiator =
+                                bidi_initiator_url(&event.params).or(pending_initiator.as_deref());
                             let status_text = event
                                 .params
                                 .pointer("/response/statusText")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            health_task.record(
+                            health_task.record_with_initiator(
                                 &top_context(&frame_tops, context),
                                 types::PageHealthKind::HttpError,
                                 &format!("HTTP {status} {status_text}"),
                                 event.params.pointer("/request/url").and_then(Value::as_str),
+                                initiator,
                             );
                         }
                         let id = event
@@ -1845,11 +1870,26 @@ impl FirefoxCompanionWorker {
                             error_text != "NS_BINDING_ABORTED",
                             event.params.get("context").and_then(Value::as_str),
                         ) {
-                            health_task.record(
+                            let pending_initiator = match event
+                                .params
+                                .pointer("/request/request")
+                                .and_then(Value::as_str)
+                            {
+                                Some(id) => har_pending_task
+                                    .read()
+                                    .await
+                                    .get(id)
+                                    .and_then(|request| request.initiator.clone()),
+                                None => None,
+                            };
+                            let initiator =
+                                bidi_initiator_url(&event.params).or(pending_initiator.as_deref());
+                            health_task.record_with_initiator(
                                 &top_context(&frame_tops, context),
                                 types::PageHealthKind::RequestFailed,
                                 error_text,
                                 event.params.pointer("/request/url").and_then(Value::as_str),
+                                initiator,
                             );
                         }
                         let id = event
@@ -7752,5 +7792,36 @@ mod enter_key_tests {
                 .all(|action| action["value"] != "\n" && action["value"] != "\r"),
             "a raw line break reached the BiDi key actions: {keys:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod bidi_initiator_tests {
+    use super::bidi_initiator_url;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_direct_initiator_url_and_ignores_stack_frame() {
+        assert_eq!(
+            bidi_initiator_url(&json!({
+                "initiator": { "url": "moz-extension://abc/content.js" }
+            })),
+            Some("moz-extension://abc/content.js")
+        );
+        assert_eq!(
+            bidi_initiator_url(&json!({
+                "initiator": {
+                    "url": "   ",
+                    "stackTrace": {
+                        "callFrames": [
+                            { "url": "moz-extension://abc/bg.js" }
+                        ]
+                    }
+                }
+            })),
+            None
+        );
+        assert_eq!(bidi_initiator_url(&json!({ "initiator": {} })), None);
+        assert_eq!(bidi_initiator_url(&json!({})), None);
     }
 }
