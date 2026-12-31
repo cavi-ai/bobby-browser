@@ -35,11 +35,11 @@ pub(super) fn spawn_bidi_event_loop(resources: BidiEventLoopResources) -> JoinHa
                     if let Some(context) = event.params.get("context").and_then(Value::as_str) {
                         network_quiet_task.lock().await.drop_context(context);
                         health_task.remove(&context.to_owned());
-                        har_recorder_task.remove_export_for(context);
                         frame_tops.remove(context);
                         let removals =
                             mark_destroyed_context(&cleanup_pages, &cleanup_registry, context)
                                 .await;
+                        har_recorder_task.remove_export_for(context);
                         // Releasing a page is a companion round trip; this loop keeps
                         // reading events meanwhile so none are dropped.
                         if !removals.is_empty() {

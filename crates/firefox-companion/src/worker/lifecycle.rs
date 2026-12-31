@@ -25,6 +25,7 @@ pub(super) struct PageOpenResources {
     pub(super) observer: Arc<dyn ExtensionObserver>,
     pub(super) pages: Arc<RwLock<HashMap<PageId, PageContext>>>,
     pub(super) page_cleanups: Weak<RwLock<HashMap<PageId, OpenPageCleanup>>>,
+    pub(super) har_recorder: Arc<worker_pool::HarRecorder>,
     pub(super) cleanup_timeout: Duration,
 }
 
@@ -167,6 +168,9 @@ impl OpenPageCleanup {
         if self.execution.stage.load(Ordering::Acquire) & CLEANUP_MAPPING_DONE == 0 {
             let context = self.details().context;
             remove_page_mapping(&self.resources.pages, &self.page_id, context.as_deref()).await;
+            if let Some(context) = context {
+                self.resources.har_recorder.remove_export_for(&context);
+            }
             self.execution
                 .stage
                 .fetch_or(CLEANUP_MAPPING_DONE, Ordering::AcqRel);

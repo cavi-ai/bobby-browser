@@ -516,11 +516,40 @@ mod cleanup_state_tests {
                 observer: Arc::new(UnusedObserver),
                 pages: Arc::new(RwLock::new(HashMap::new())),
                 page_cleanups: Arc::downgrade(&registry),
+                har_recorder: Arc::new(worker_pool::HarRecorder::default()),
                 cleanup_timeout: Duration::from_millis(10),
             },
             PageId::new(),
             Arc::new(AtomicBool::new(false)),
         )
+    }
+
+    #[tokio::test]
+    async fn network_log_capture_stops_when_cleanup_removes_a_missing_page() {
+        let cleanup = test_cleanup();
+        let context = "missing-context";
+        cleanup.context_created(context.into()).await;
+        cleanup.resources.pages.write().await.insert(
+            cleanup.page_id.clone(),
+            PageContext::Ready {
+                context: context.into(),
+                title: "Page".into(),
+            },
+        );
+        let recorder = &cleanup.resources.har_recorder;
+        let (since, _) = recorder.start_export_for(context);
+        assert!(recorder.exports_request_for(Some(context), since));
+        let cleanups = Arc::new(RwLock::new(HashMap::from([(
+            cleanup.page_id.clone(),
+            cleanup.clone(),
+        )])));
+
+        let removals = mark_all_contexts(&cleanup.resources.pages, &cleanups).await;
+        let failure = Arc::new(TaskMutex::new(None));
+        release_removed_pages(&failure, removals).await;
+
+        assert!(cleanup.resources.pages.read().await.is_empty());
+        assert!(!recorder.exports_request_for(Some(context), since));
     }
 
     #[tokio::test]

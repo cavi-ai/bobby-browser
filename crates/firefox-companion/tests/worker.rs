@@ -6826,6 +6826,64 @@ async fn wait_for_network_activity_count(
 }
 
 #[tokio::test]
+async fn network_log_failed_writes_preserve_recording_state_and_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let artifact_root = root.path().join("artifacts");
+    let artifacts = ArtifactStore::new(artifact_root.clone(), 1024 * 1024, 4096);
+    let session = SessionId::new();
+    let bidi = FakeBidi::new(vec![Ok(json!({"context": "context-1"}))]);
+    let url = "https://example.test/recorded?filter=recent";
+    bidi.set_tree(json!({"contexts": [{"context": "context-1", "url": url}]}))
+        .await;
+    let worker = worker(bidi.clone(), FakeObserver::new(observation()))
+        .await
+        .with_runtime_storage(
+            session.clone(),
+            artifacts.clone(),
+            root.path().join("downloads"),
+        );
+    let page = PageId::new();
+    worker.open_page(page.clone()).await.unwrap();
+    let events = worker_pool::events_or_default(worker.events());
+    let command = types::NetworkLogCommand { clear: true };
+
+    std::fs::write(&artifact_root, b"blocked").unwrap();
+    let error = events.network_log(&page, &command).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BrowserCommandFailed);
+    std::fs::remove_file(&artifact_root).unwrap();
+
+    let first = events.network_log(&page, &command).await.unwrap();
+    assert!(has_recording_started(&first));
+    assert_eq!(read_har_json(&artifacts, &session, &first).await.0, 0);
+
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({"context": "context-1", "request": {"request": "recorded", "url": url}}),
+    );
+    bidi.emit(
+        "network.responseCompleted",
+        json!({"context": "context-1", "request": {"request": "recorded"}, "response": {"status": 200}}),
+    );
+    wait_for_network_activity_count(&worker, &page, 1).await;
+
+    let saved_artifacts = root.path().join("saved-artifacts");
+    std::fs::rename(&artifact_root, &saved_artifacts).unwrap();
+    std::fs::write(&artifact_root, b"blocked").unwrap();
+    let error = events.network_log(&page, &command).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BrowserCommandFailed);
+    std::fs::remove_file(&artifact_root).unwrap();
+    std::fs::rename(&saved_artifacts, &artifact_root).unwrap();
+
+    let retry = events.network_log(&page, &command).await.unwrap();
+    let (count, doc) = read_har_json(&artifacts, &session, &retry).await;
+    assert!(!has_recording_started(&retry));
+    assert_eq!(count, 1);
+    assert_eq!(doc["log"]["entries"][0]["request"]["url"], url);
+    let cleared = events.network_log(&page, &command).await.unwrap();
+    assert_eq!(read_har_json(&artifacts, &session, &cleared).await.0, 0);
+}
+
+#[tokio::test]
 async fn network_log_isolates_pages_defers_export_and_reports_timing_and_url() {
     let root = tempfile::tempdir().unwrap();
     let artifacts = ArtifactStore::new(root.path().join("artifacts"), 1024 * 1024, 4096);

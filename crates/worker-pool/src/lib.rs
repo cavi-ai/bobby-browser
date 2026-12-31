@@ -64,7 +64,7 @@ pub use form_snapshot::{
     target_specs_equivalent, validate_control_action, PASSWORD_MANAGER_FILL_POLL,
     PASSWORD_MANAGER_FILL_WAIT,
 };
-pub use har::{har_document, HarEntry, HarRecorder};
+pub use har::{har_document, HarEntry, HarRecorder, HarSnapshot};
 pub use network_quiet::{
     bounded_request_id, counted_in_flight, map_bidi_network_type, pending_page_loads,
     warn_tracking_lost, NetworkQuietFilters, NetworkQuietState, TrackingLoss, MAX_TRACKED_REQUESTS,

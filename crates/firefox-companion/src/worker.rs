@@ -237,6 +237,7 @@ pub struct FirefoxCompanionWorker {
     pending_prompts: Arc<RwLock<HashMap<String, PendingPrompt>>>,
     har_recorder: Arc<worker_pool::HarRecorder>,
     har_pending: Arc<RwLock<PendingHarRequests>>,
+    har_export: AsyncMutex<()>,
     page_health: Arc<worker_pool::PageHealthLogs<String>>,
     network_quiet: Arc<AsyncMutex<FirefoxNetworkQuiet>>,
     redacted_fields: TaskMutex<BTreeSet<String>>,
@@ -595,6 +596,7 @@ impl FirefoxCompanionWorker {
             pending_prompts,
             har_recorder,
             har_pending,
+            har_export: AsyncMutex::new(()),
             page_health,
             network_quiet,
             redacted_fields: TaskMutex::new(BTreeSet::new()),
@@ -801,6 +803,7 @@ impl FirefoxCompanionWorker {
             observer: Arc::clone(&self.observer),
             pages: Arc::clone(&self.pages),
             page_cleanups: Arc::downgrade(&self.page_cleanups),
+            har_recorder: Arc::clone(&self.har_recorder),
             cleanup_timeout: self.observer.operation_timeout(),
         };
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2108,6 +2111,7 @@ return JSON.stringify({{verdict:hit===frame?'ok':'obscured',x,y,width:window.inn
                 observer: Arc::clone(&self.observer),
                 pages: Arc::clone(&self.pages),
                 page_cleanups: Arc::downgrade(&self.page_cleanups),
+                har_recorder: Arc::clone(&self.har_recorder),
                 cleanup_timeout: self.observer.operation_timeout(),
             },
             page_id.clone(),
