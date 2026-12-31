@@ -40,7 +40,7 @@ fn build_advertised_tool_schema(name: &str) -> Value {
         .remove("$schema");
     let mut patched = definitions();
     let patched = patched.as_object_mut().expect("definitions is an object");
-    apply_advertised_input_patches(patched);
+    apply_advertised_input_patches(patched, name);
     if name == "command_execute" {
         if let Some(command_envelope) = patched.get_mut("CommandEnvelope") {
             command_envelope["properties"]["command"] = json!({
@@ -171,30 +171,8 @@ fn build_advertised_tool_schema(name: &str) -> Value {
             }
         }
     }
-    strip_advertised_additional_properties(&mut schema);
     describe_parameters(name, &mut schema);
     schema
-}
-
-/// Drops advertise-only `additionalProperties: false` boilerplate (dispatch
-/// validation still enforces closed objects via `tool_schema`).
-fn strip_advertised_additional_properties(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            if fields.get("additionalProperties") == Some(&json!(false)) {
-                fields.remove("additionalProperties");
-            }
-            for (key, child) in fields.iter_mut() {
-                if !INSTANCE_KEYWORDS.contains(&key.as_str()) {
-                    strip_advertised_additional_properties(child);
-                }
-            }
-        }
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(strip_advertised_additional_properties),
-        _ => {}
-    }
 }
 
 /// Drops advertise-only length/item/numeric bounds on generic input properties
@@ -219,7 +197,6 @@ fn strip_redundant_advertised_bounds(schema: &mut Value) {
         "text",
         "value",
         "maxNodes",
-        "maxControls",
         "key",
         "name",
         "description",
@@ -335,7 +312,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("runtime_info", "engine") => "Engine.",
         ("download_url", "url") => "URL.",
         ("download_url", "maxBytes") => "Max bytes.",
-        ("download_url", "saveAs") => "Absolute save path.",
+        ("download_url", "saveAs") => "Absolute path to save the file to.",
         ("screenshot", "saveAs") => "Same rules as download_url saveAs.",
         ("workflow_start", "profile") => "Name",
         ("workflow_start", "callerKey") => "Key",
@@ -368,9 +345,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("cookie_delete" | "cookie_get", "urls") => "Filter URLs.",
         ("recovery_status", "limit") => "Max workflows.",
         ("events_read", "limit") => "Max events.",
-        (_, "sessionId") => "ID",
-        (_, "pageId") => "ID",
-        (_, "workflowId") => "ID",
+        (_, "sessionId" | "pageId" | "workflowId") => "ID",
         (_, "workflowHandle") => "Handle",
         (_, "commandId") => "Cmd",
         (_, "attemptId") => "Att",
@@ -393,7 +368,7 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         (_, "expectedDestination") => "Dest",
         (_, "expectedState") => "State",
         (_, "maxNodes") => "Cap",
-        (_, "maxControls") => "Cap",
+        (_, "maxControls") => "Control limit.",
         (_, "includeForms") => "Forms",
         (_, "goal") => "Goal",
         (_, "profile") => "Profile",
@@ -696,11 +671,10 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
         .expect("tool schemas have required arrays");
     required.retain(|field| field != "sessionId" && field != "pageId");
 
-    schema["dependentSchemas"] = json!({"workflowHandle":{"properties":{
-        "sessionId":false,"pageId":false,"workflowId":false
-    }}});
     match scope {
         WorkflowScope::SessionPage => {
+            schema["dependentSchemas"] =
+                json!({"workflowHandle":{"properties":{"sessionId":false}}});
             schema["dependentRequired"] = json!({
                 "sessionId":["pageId"],
                 "pageId":["sessionId"]
@@ -710,14 +684,21 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
             }
         }
         WorkflowScope::SessionPageWorkflow => {
+            schema["dependentSchemas"] =
+                json!({"workflowHandle":{"properties":{"sessionId":false}}});
+            // Each ID requires the next, so providing any ID requires all three.
             schema["dependentRequired"] = json!({
-                "sessionId":["pageId","workflowId"],
-                "pageId":["sessionId","workflowId"],
-                "workflowId":["sessionId","pageId"]
+                "sessionId":["pageId"],
+                "pageId":["workflowId"],
+                "workflowId":["sessionId"]
             });
         }
         // The tool's own dispatch requires exactly one of its explicit ids.
-        WorkflowScope::Workflow => {}
+        WorkflowScope::Workflow => {
+            schema["dependentSchemas"] = json!({"workflowHandle":{"properties":{
+                "sessionId":false,"pageId":false,"workflowId":false
+            }}});
+        }
     }
 }
 
@@ -733,11 +714,12 @@ pub(super) fn workflow_handle() -> Value {
 
 /// Compact, self-contained locator and action guidance. The wait wrapper keeps
 /// its required fields; variant descriptions name the fields needed per kind.
-fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
+fn apply_advertised_input_patches(patched: &mut Map<String, Value>, tool: &str) {
     patched.insert(
         "IntentHints".to_owned(),
         json!({
             "type":"object",
+            "additionalProperties":false,
             "properties":{
                 "role":{"type":["string","null"]},
                 "accessibleName":{"type":["string","null"]},
@@ -750,7 +732,16 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
             }
         }),
     );
-    patched.insert("WaitCondition".to_owned(), advertised_wait_condition());
+    let wait_condition = match tool {
+        "wait_for" | "intent_wait_for_state" => advertised_wait_condition(),
+        "intent_follow" => json!({"type":"object","required":["kind"],
+            "description":"Condition as in wait_for."}),
+        _ => {
+            let fields = wait_condition_fields(false).join(";");
+            json!({"type":"object","required":["kind"],"description":format!("wait_for: {fields}")})
+        }
+    };
+    patched.insert("WaitCondition".to_owned(), wait_condition);
     patched.insert(
         "TargetSpec".to_owned(),
         json!({
@@ -800,28 +791,37 @@ fn apply_advertised_input_patches(patched: &mut Map<String, Value>) {
 /// Describe the canonical variants and enum values without repeating their
 /// validation schemas. Dispatch enforces the full grammar.
 pub(super) fn advertised_wait_condition() -> Value {
-    let variants = wait_conditions();
-    let mut requirements = Vec::new();
-    for variant in &variants {
-        let properties = &variant["properties"];
-        let kind = properties["kind"]["const"].as_str().unwrap();
-        let required: Vec<String> = variant["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|key| *key != "kind")
-            .map(|key| {
-                if let Some(values) = properties[key]["enum"].as_array() {
-                    let values: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
-                    format!("{key}={}", values.join("|"))
-                } else {
-                    key.to_owned()
-                }
-            })
-            .collect();
-        requirements.push(format!("{kind}:{}", required.join(",")));
-    }
+    let fields = wait_condition_fields(true).join("; ");
     json!({"type":"object","required":["kind"],
-        "description":format!("{};matcher={{kind:exact|contains|regex,value}}", requirements.join("; "))})
+        "description":format!("{fields};matcher={{kind:exact|contains|regex,value}}")})
+}
+
+fn wait_condition_fields(include_enum_values: bool) -> Vec<String> {
+    let variants = wait_conditions();
+    variants
+        .iter()
+        .map(|variant| {
+            let properties = &variant["properties"];
+            let kind = properties["kind"]["const"].as_str().unwrap();
+            let required: Vec<String> = variant["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|key| *key != "kind")
+                .map(|key| {
+                    if let Some(values) = properties[key]["enum"]
+                        .as_array()
+                        .filter(|_| include_enum_values)
+                    {
+                        let values: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                        format!("{key}={}", values.join("|"))
+                    } else {
+                        key.to_owned()
+                    }
+                })
+                .collect();
+            format!("{kind}:{}", required.join(","))
+        })
+        .collect()
 }

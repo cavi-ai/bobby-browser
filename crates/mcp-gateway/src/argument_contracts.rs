@@ -22,7 +22,7 @@ const FOLLOW_EXCLUSION_ORDER: [&str; 2] = [EXPECTED_STATE, EXPECTED_DESTINATION]
 #[cfg_attr(not(test), allow(dead_code))]
 pub const FOLLOW_EXACTLY_ONE_RULE: &str = "exactly one of `expectedState` or `expectedDestination` (both spellings are accepted; both or neither is rejected)";
 
-pub const FOLLOW_WAIT_DESCRIPTION: &str = "One wait. Example: {\"condition\":{\"kind\":\"networkQuiet\",\"idleMs\":200,\"maxInFlight\":0},\"timeoutMs\":10000}";
+pub const FOLLOW_WAIT_DESCRIPTION: &str = "Example: {\"condition\":{\"kind\":\"networkQuiet\",\"idleMs\":200,\"maxInFlight\":0},\"timeoutMs\":10000}";
 
 /// Wire `follow` input required fields. Matches `FollowIntent` after one
 /// spelling has been chosen.

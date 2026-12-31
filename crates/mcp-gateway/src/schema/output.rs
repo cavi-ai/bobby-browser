@@ -353,26 +353,17 @@ fn advertised_output_shape(name: &str) -> Value {
             "properties":{
                 "status":{"type":"string"},
                 "source":{"type":"string"},
-                "workflowHandle":{"type":"string"},
+                "workflowHandle":workflow_handle(),
                 "sessionId":{"type":"string"},
                 "pageId":{"type":"string"},
                 "workflowId":{"type":"string"},
                 "retainedAnswer":{"type":["object","null"]},
                 "observationOutcome":{"type":["object","null"]},
-                "formSnapshot":{
-                    "type":["object","null"],
-                    "properties":{
-                        "schemaVersion":{"const":1},
-                        "pageId":{"type":"string"},
-                        "forms":{"type":"array","items":{"type":"object"}},
-                        "unownedControls":{"type":"array"},
-                        "truncated":{"type":"boolean"},
-                        "evidence":{"type":"array"}
-                    }
-                },
+                "formSnapshot":nullable(advertised_form_snapshot()),
                 "pageDerived":{"const":true}
             },
-            "required":["status","sessionId","pageId","workflowId"]
+            "required":["status","source","workflowHandle","sessionId","pageId","workflowId",
+                        "retainedAnswer","observationOutcome","formSnapshot","pageDerived"]
         }),
         "runtime_info" => json!({
             "type":"object",
@@ -406,12 +397,8 @@ fn advertised_output_shape(name: &str) -> Value {
     }
 }
 
-/// Advertise-only workflow-start result. The three branches stay closed at
-/// the top level with the same required fields and failure reasons as
-/// [`workflow_start_output_schema`]; `session` and `navigationOutcome` are
-/// opaque here, as `session_create`'s result and every command outcome are,
-/// and the page and failure fields are shared through local definitions so
-/// the public catalog does not duplicate them per branch.
+/// Compact workflow-start result with common fields declared once and
+/// branch-specific constraints on the top-level result.
 fn advertised_workflow_start_output_schema() -> Value {
     json!({
         "type":"object",
@@ -433,11 +420,28 @@ fn advertised_workflow_start_output_schema() -> Value {
             "cleanupErrorCode":{"type":["string","null"]},
             "pageDerived":{"const":true}
         },
-        "required":["status","sessionId","workflowId"],
+        "required":["status","workflowHandle","sessionId","workflowId","pageId","page",
+                    "session","navigationOutcome"],
         "additionalProperties":false,
+        "if":{"required":["reason"],"properties":{"reason":{"const":"pageOpenFailed"}}},
+        "then":{"properties":{"pageId":{"type":"null"},"page":{"type":"null"}}},
+        "else":{"properties":{"pageId":{"type":"string"},"page":{"type":"object"}}},
         "oneOf":[
-            {"properties":{"status":{"const":"completed"},"workflowHandle":{"type":"string"}},"required":["workflowHandle"]},
-            {"properties":{"status":{"const":"failed"},"workflowHandle":{"type":"null"}},"required":["reason","workflowHandle"]}
+            {"properties":{
+                "status":{"const":"completed"},
+                "workflowHandle":workflow_handle(),
+                "session":{"type":"object"},
+                "reason":false,"detail":false,"pageClosed":false,"sessionDeleted":false,
+                "cleanupErrorCode":false
+            }},
+            {
+                "properties":{
+                    "status":{"const":"failed"},
+                    "workflowHandle":{"type":"null"},
+                    "postState":false,"postStateStatus":false,"pageDerived":false
+                },
+                "required":["reason","detail","pageClosed","sessionDeleted","cleanupErrorCode"]
+            }
         ]
     })
 }
