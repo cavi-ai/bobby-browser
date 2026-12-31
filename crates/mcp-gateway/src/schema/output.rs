@@ -348,50 +348,39 @@ fn advertised_output_shape(name: &str) -> Value {
         // directly, and observe carries the same FormSnapshot collapse
         // form_snapshot uses.
         "workflow_start" => advertised_workflow_start_output_schema(),
-        "workflow_observe" => {
-            let mut schema = tool_output_schema(name);
-            let mut seed = schema.clone();
-            seed.as_object_mut()
-                .expect("output schemas are objects")
-                .remove("$defs");
-            let mut patched = definitions();
-            let patched = patched.as_object_mut().expect("definitions is an object");
-            patched.insert("FormSnapshot".to_owned(), advertised_form_snapshot());
-            let defs = reachable_definitions_from(&seed, patched);
-            if defs.as_object().is_some_and(|defs| !defs.is_empty()) {
-                schema["$defs"] = defs;
-            }
-            // `pageDerived` is not named here (a new required property costs
-            // real bytes the explore catalog does not have -- ~20 bytes of
-            // headroom at diet time); opening closure instead of collapsing
-            // the whole shape keeps `workflow_contract_schemas_bound_inputs_and_define_object_outputs`'s
-            // pinned FormSnapshot expansion intact while still letting the
-            // real result (which does carry `pageDerived`, see
-            // `tool_output_schema`) validate. `false`->`true` costs one
-            // fewer byte, not one more.
-            schema["additionalProperties"] = json!(true);
-            // The command-outcome envelope is opaque here for the same reason
-            // it is on every command tool (see the fallback arm below).
-            schema["properties"]["observationOutcome"] = json!({"type":["object","null"]});
-            schema
-        }
-        "runtime_info" => {
-            // Small flat object: advertising it beats the opaque collapse,
-            // so a caller sees credential expiry, the vision budget, and
-            // the metrics snapshot before calling anything.
-            let mut schema = tool_output_schema(name);
-            schema
-                .as_object_mut()
-                .expect("output schemas are objects")
-                .remove("$defs");
-            // `lostSessions` stays in `tool_output_schema` only: naming it here
-            // would exceed the explore-catalog size ceiling.
-            if let Some(properties) = schema["properties"].as_object_mut() {
-                properties.remove("lostSessions");
-            }
-            schema["additionalProperties"] = json!(true);
-            schema
-        }
+        "workflow_observe" => json!({
+            "type":"object",
+            "properties":{
+                "status":{"type":"string"},
+                "source":{"type":"string"},
+                "workflowHandle":workflow_handle(),
+                "sessionId":{"type":"string"},
+                "pageId":{"type":"string"},
+                "workflowId":{"type":"string"},
+                "retainedAnswer":{"type":["object","null"]},
+                "observationOutcome":{"type":["object","null"]},
+                "formSnapshot":nullable(advertised_form_snapshot()),
+                "pageDerived":{"const":true}
+            },
+            "required":["status","source","workflowHandle","sessionId","pageId","workflowId",
+                        "retainedAnswer","observationOutcome","formSnapshot","pageDerived"]
+        }),
+        "runtime_info" => json!({
+            "type":"object",
+            "properties":{
+                "version":{"type":"string"},
+                "engineScope":{"enum":["chromium","firefox","webKit"]},
+                "capabilities":{"type":"array","items":{"type":"string"}},
+                "active_sessions":{"type":"integer"},
+                "queued_jobs":{"type":"integer"},
+                "uptime_ms":{"type":"integer"},
+                "credentialExpiresAt":{"type":"string","format":"date-time"},
+                "visionProposeBudgetMs":{"type":"integer"},
+                "operationalMetrics":{"type":"object"},
+                "providerHealth":{"type":"array","items":{"type":"object"}}
+            },
+            "required":["version","capabilities","active_sessions","queued_jobs","uptime_ms","credentialExpiresAt"]
+        }),
         _ => {
             // Command-outcome envelopes are identical across primitives and
             // intents. Advertising the full shape on every tool duplicates
@@ -408,119 +397,53 @@ fn advertised_output_shape(name: &str) -> Value {
     }
 }
 
-/// Advertise-only workflow-start result. The three branches stay closed at
-/// the top level with the same required fields and failure reasons as
-/// [`workflow_start_output_schema`]; `session` and `navigationOutcome` are
-/// opaque here, as `session_create`'s result and every command outcome are,
-/// and the page and failure fields are shared through local definitions so
-/// the public catalog does not duplicate them per branch.
+/// Compact workflow-start result with common fields declared once and
+/// branch-specific constraints on the top-level result.
 fn advertised_workflow_start_output_schema() -> Value {
-    let id_def = definitions()["Id"].clone();
-    let mut page_def = page_state();
-    rewrite_local_id_refs(&mut page_def);
-    let mut handle = workflow_handle();
-    handle
-        .as_object_mut()
-        .expect("workflow handle schema is an object")
-        .remove("description");
-
-    let success = object(
-        json!({
-            "status":{"const":"completed"},
-            "workflowHandle":handle,
-            "sessionId":{"$ref":"#/$defs/I"},
-            "pageId":{"$ref":"#/$defs/I"},
-            "workflowId":{"$ref":"#/$defs/I"},
-            "session":{"type":"object"},
-            "page":{"$ref":"#/$defs/P"},
+    json!({
+        "type":"object",
+        "properties":{
+            "status":{"enum":["completed","failed"]},
+            "workflowHandle":{"type":["string","null"]},
+            "sessionId":{"type":"string"},
+            "pageId":{"type":["string","null"]},
+            "workflowId":{"type":"string"},
+            "session":{"type":["object","null"]},
+            "page":{"type":["object","null"]},
             "navigationOutcome":{"type":["object","null"]},
             "postState":{"type":"object"},
             "postStateStatus":{"type":"object"},
-            "pageDerived":{"const":true}
-        }),
-        &[
-            "status",
-            "workflowHandle",
-            "sessionId",
-            "pageId",
-            "workflowId",
-            "session",
-            "page",
-            "navigationOutcome",
-        ],
-    );
-    // Deliberately open only as a shared applicator. Each concrete failure
-    // branch below closes the union with `unevaluatedProperties:false` after
-    // adding its page/reason fields.
-    let failure_base = json!({
-        "type":"object",
-        "properties":{
-            "status":{"const":"failed"},
-            "workflowHandle":{"type":"null"},
-            "sessionId":{"$ref":"#/$defs/I"},
-            "workflowId":{"$ref":"#/$defs/I"},
-            "session":{"type":["object","null"]},
-            "navigationOutcome":{"type":["object","null"]},
-            "reason":{"type":"string"},
-            "detail":{"type":["string","null"],"minLength":1,"maxLength":512},
+            "reason":{"enum":["pageOpenFailed","navigationFailed","workflowGenerationChanged","workflowSupervisorLost"]},
+            "detail":{"type":["string","null"]},
             "pageClosed":{"type":"boolean"},
             "sessionDeleted":{"type":"boolean"},
-            "cleanupErrorCode":{"type":["string","null"],"minLength":1,"maxLength":128}
+            "cleanupErrorCode":{"type":["string","null"]},
+            "pageDerived":{"const":true}
         },
-        "required":["status","workflowHandle","sessionId","workflowId","session","navigationOutcome","reason","detail","pageClosed","sessionDeleted","cleanupErrorCode"]
-    });
-    let page_open_failed = json!({
-        "$ref":"#/$defs/F",
-        "properties":{
-            "pageId":{"type":"null"},
-            "page":{"type":"null"},
-            "reason":{"const":"pageOpenFailed"}
-        },
-        "required":["pageId","page","reason"],
-        "unevaluatedProperties":false
-    });
-    let later_failure = json!({
-        "$ref":"#/$defs/F",
-        "properties":{
-            "pageId":{"$ref":"#/$defs/I"},
-            "page":{"$ref":"#/$defs/P"},
-            "reason":{"enum":["navigationFailed","workflowGenerationChanged","workflowSupervisorLost"]}
-        },
-        "required":["pageId","page","reason"],
-        "unevaluatedProperties":false
-    });
-    json!({
-        "$schema":"https://json-schema.org/draft/2020-12/schema",
-        "type":"object",
+        "required":["status","workflowHandle","sessionId","workflowId","pageId","page",
+                    "session","navigationOutcome"],
+        "additionalProperties":false,
+        "if":{"required":["reason"],"properties":{"reason":{"const":"pageOpenFailed"}}},
+        "then":{"properties":{"pageId":{"type":"null"},"page":{"type":"null"}}},
+        "else":{"properties":{"pageId":{"type":"string"},"page":{"type":"object"}}},
         "oneOf":[
-            {"$ref":"#/$defs/C"},
-            {"$ref":"#/$defs/O"},
-            {"$ref":"#/$defs/L"}
-        ],
-        "$defs":{
-            "I":id_def,
-            "P":page_def,
-            "F":failure_base,
-            "C":success,
-            "O":page_open_failed,
-            "L":later_failure
-        }
+            {"properties":{
+                "status":{"const":"completed"},
+                "workflowHandle":workflow_handle(),
+                "session":{"type":"object"},
+                "reason":false,"detail":false,"pageClosed":false,"sessionDeleted":false,
+                "cleanupErrorCode":false
+            }},
+            {
+                "properties":{
+                    "status":{"const":"failed"},
+                    "workflowHandle":{"type":"null"},
+                    "postState":false,"postStateStatus":false,"pageDerived":false
+                },
+                "required":["reason","detail","pageClosed","sessionDeleted","cleanupErrorCode"]
+            }
+        ]
     })
-}
-
-fn rewrite_local_id_refs(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            if fields.get("$ref").and_then(Value::as_str) == Some("#/$defs/Id") {
-                fields.insert("$ref".into(), json!("#/$defs/I"));
-            }
-            for value in fields.values_mut() {
-                rewrite_local_id_refs(value);
-            }
-        }
-        Value::Array(values) => values.iter_mut().for_each(rewrite_local_id_refs),
-        _ => {}
-    }
 }
 
 fn workflow_start_output_schema() -> Value {
@@ -678,37 +601,17 @@ fn merge_values(mut left: Value, right: Value) -> Value {
 
 /// Advertise-only FormSnapshot: keep top-level keys, collapse nested controls.
 fn advertised_form_snapshot() -> Value {
-    let mut schema = object(
-        json!({
-            "schemaVersion":{"type":"integer","const":1},
-            "pageId":id(),
-            "forms":array(json!({"type":"object"}), 64),
-            "unownedControls":array(json!({"type":"object"}), 512),
+    json!({
+        "type":"object",
+        "properties":{
+            "schemaVersion":{"const":1},
+            "pageId":{"type":"string"},
+            "forms":{"type":"array","items":{"type":"object"}},
+            "unownedControls":{"type":"array"},
             "truncated":{"type":"boolean"},
-            // Optional: only present when the closed-page rule replayed this
-            // call on the opener after the handle's popup closed. Generic
-            // rather than an `Evidence` `$ref`, like `checkpoint_record`'s
-            // own evidence field -- that union pulls the accessibility and
-            // form-control subsystems into `form_snapshot`'s (and, through
-            // the patched `FormSnapshot` def, `workflow_observe`'s) already
-            // fat output schema, which blew the `tools/list` connect budget.
-            "evidence":array(
-                json!({"type":"object","required":["kind"],"properties":{"kind":{"type":"string"}}}),
-                MAX_EVIDENCE_ITEMS
-            )
-        }),
-        &[
-            "schemaVersion",
-            "pageId",
-            "forms",
-            "unownedControls",
-            "truncated",
-        ],
-    );
-    // The full call schema constrains pageDerived. The catalog's compact
-    // projection permits this additive field without inflating every tool.
-    schema["additionalProperties"] = json!(true);
-    schema
+            "evidence":{"type":"array"}
+        }
+    })
 }
 
 /// A top-level schema whose entire value equals one named definition. JSON Schema

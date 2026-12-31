@@ -761,6 +761,16 @@ async fn workflow_observe_actual_result_variants_match_the_advertised_output_sch
     assert_output_validates(schema, &retained, "retained workflow_observe");
     assert_output_validates(schema, &forms, "forms workflow_observe");
     assert_output_validates(schema, &failure, "failed workflow_observe");
+
+    let validator = jsonschema::validator_for(schema).expect("workflow_observe schema compiles");
+    for field in ["pageDerived", "workflowHandle"] {
+        let mut missing = live_result["result"]["structuredContent"].clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            !validator.is_valid(&missing),
+            "advertised schema accepted an observation without {field}: {missing}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2171,17 +2181,23 @@ async fn advertised_workflow_start_output_rejects_missing_extra_and_invalid_reas
         json!({"profile":"invalid-schema-success"}),
     )
     .await;
-    let mut missing = success["result"]["structuredContent"].clone();
-    missing
-        .as_object_mut()
-        .expect("success result is an object")
-        .remove("workflowHandle");
-    assert!(
-        validator.validate(&missing).is_err(),
-        "advertised schema accepted a success result missing workflowHandle: {missing}"
-    );
+    let success = &success["result"]["structuredContent"];
+    for field in [
+        "workflowHandle",
+        "pageId",
+        "page",
+        "session",
+        "navigationOutcome",
+    ] {
+        let mut missing = success.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            !validator.is_valid(&missing),
+            "advertised schema accepted a success result without {field}: {missing}"
+        );
+    }
 
-    let mut extra = success["result"]["structuredContent"].clone();
+    let mut extra = success.clone();
     extra
         .as_object_mut()
         .expect("success result is an object")
@@ -2200,11 +2216,28 @@ async fn advertised_workflow_start_output_rejects_missing_extra_and_invalid_reas
         }),
     )
     .await;
-    let mut invalid_reason = failure["result"]["structuredContent"].clone();
+    let failure = &failure["result"]["structuredContent"];
+    let mut invalid_reason = failure.clone();
     invalid_reason["reason"] = json!("arbitraryFailure");
     assert!(
         validator.validate(&invalid_reason).is_err(),
         "advertised schema accepted a reason outside the closed enum: {invalid_reason}"
+    );
+
+    for field in ["pageClosed", "sessionDeleted", "cleanupErrorCode"] {
+        let mut missing = failure.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            !validator.is_valid(&missing),
+            "advertised schema accepted a failure result without {field}: {missing}"
+        );
+    }
+
+    let mut wrong_reason = failure.clone();
+    wrong_reason["reason"] = json!("pageOpenFailed");
+    assert!(
+        !validator.is_valid(&wrong_reason),
+        "advertised schema accepted a page-open failure with an open page: {wrong_reason}"
     );
 }
 

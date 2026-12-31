@@ -2072,7 +2072,7 @@ mod tests {
         WORKFLOW_OBSERVE_OPERATION, WORKFLOW_OBSERVE_REQUIRED_CAPABILITIES,
         WORKFLOW_START_OPERATION, WORKFLOW_START_REQUIRED_CAPABILITIES,
     };
-    use crate::workflow_handles::WORKFLOW_SCOPE_TOOLS;
+    use crate::workflow_handles::{WorkflowScope, WORKFLOW_SCOPE_TOOLS};
 
     #[test]
     fn advertised_session_id_tools_require_a_uuid() {
@@ -3164,13 +3164,7 @@ mod tests {
 
         let observed = crate::toolset::EVERY_TOOL
             .iter()
-            .filter(|name| {
-                let schema = advertised_tool_schema(name);
-                schema["dependentSchemas"]["workflowHandle"]["properties"]["sessionId"]
-                    == Value::Bool(false)
-                    && schema["dependentSchemas"]["workflowHandle"]["properties"]["pageId"]
-                        == Value::Bool(false)
-            })
+            .filter(|name| advertised_tool_schema(name)["properties"]["workflowHandle"].is_object())
             .copied()
             .collect::<BTreeSet<_>>();
         assert_eq!(
@@ -3178,6 +3172,34 @@ mod tests {
             expected,
             "workflowHandle advertising must exactly match the normalization table"
         );
+
+        let id = "10000000-0000-4000-8000-000000000001";
+        let handle = "wf_0123456789abcdef0123456789abcdef";
+        for &(name, scope) in WORKFLOW_SCOPE_TOOLS {
+            let schema = advertised_tool_schema(name);
+            let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
+            let mut arguments = tool_example_arguments(name).expect("scoped arguments");
+            arguments["workflowHandle"] = json!(handle);
+            assert!(validator.is_valid(&arguments), "{name} accepts a handle");
+
+            let explicit_ids: &[&str] = match scope {
+                WorkflowScope::SessionPage => &["sessionId", "pageId"],
+                WorkflowScope::SessionPageWorkflow => &["sessionId", "pageId", "workflowId"],
+                WorkflowScope::Workflow => &["workflowId"],
+            };
+            for field in explicit_ids {
+                arguments[field] = json!(id);
+            }
+            assert!(
+                !validator.is_valid(&arguments),
+                "{name} rejects mixed scope"
+            );
+            arguments.as_object_mut().unwrap().remove("workflowHandle");
+            assert!(
+                validator.is_valid(&arguments),
+                "{name} accepts explicit IDs"
+            );
+        }
     }
 
     #[test]
