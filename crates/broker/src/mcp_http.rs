@@ -224,39 +224,44 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         }
     };
 
+    let started_at = tokio::time::Instant::now();
+    let lifetime = std::time::Duration::try_from(handle.expires_at() - types::WireTimestamp::now())
+        .unwrap_or_default();
     let stream = futures_util::stream::unfold(
         McpStream {
             handle,
             notifications,
             _permit: permit,
         },
-        |mut stream| async move {
-            // Must be re-checked every poll, not just at connect: the stream
-            // carries event data and cannot outlive the credential that
-            // opened it. Capability rotation is re-evaluated per poll too:
-            // a stream whose principal loses SubscribeEvents keeps its
-            // channel (clients require it before they will POST) but stops
-            // receiving event data until the grant returns.
-            if !stream.handle.is_valid_at(types::WireTimestamp::now()) {
+        move |mut stream| async move {
+            let is_valid = || {
+                started_at.elapsed() < lifetime
+                    && stream.handle.is_valid_at(types::WireTimestamp::now())
+            };
+            if !is_valid() {
                 return None;
             }
-            stream
-                .notifications
-                .set_events_open(authorized_for_events(&stream.handle));
-            match tokio::time::timeout(MCP_STREAM_KEEPALIVE, stream.notifications.recv()).await {
-                Ok(Some(frame)) => {
-                    let event = axum::response::sse::Event::default()
-                        .json_data(&frame)
-                        .unwrap_or_else(|_| axum::response::sse::Event::default().comment(""));
-                    Some((Ok::<_, std::convert::Infallible>(event), stream))
-                }
+
+            let wait = MCP_STREAM_KEEPALIVE.min(lifetime.saturating_sub(started_at.elapsed()));
+            let received = tokio::select! {
+                biased;
+                () = stream.handle.wait_until_revoked() => return None,
+                result = tokio::time::timeout(wait, stream.notifications.recv()) => result,
+            };
+            let event = match received {
+                Ok(Some(frame)) => axum::response::sse::Event::default()
+                    .json_data(&frame)
+                    .unwrap_or_else(|_| axum::response::sse::Event::default().comment("")),
                 // The owning `Server` is gone: the client must reconnect.
-                Ok(None) => None,
-                Err(_) => Some((
-                    Ok(axum::response::sse::Event::default().comment("keep-alive")),
-                    stream,
-                )),
+                Ok(None) => return None,
+                Err(_) => axum::response::sse::Event::default().comment("keep-alive"),
+            };
+            // The subscription uses the opening bearer's grants. Check its
+            // validity again immediately before yielding the frame.
+            if !is_valid() {
+                return None;
             }
+            Some((Ok::<_, std::convert::Infallible>(event), stream))
         },
     );
     axum::response::sse::Sse::new(stream).into_response()

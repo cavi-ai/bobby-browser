@@ -524,6 +524,67 @@ async fn the_mcp_get_stream_pushes_the_principals_runtime_events() {
     assert_eq!(frame["params"]["payload"]["commandId"], "c-1", "{frame}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_mcp_get_stream_closes_during_pending_receive_on_revocation() {
+    use futures_util::{poll, StreamExt};
+    use types::Capability;
+
+    let (app, bearers, _authority) = app_with_events(
+        interface_core::EventStore::new(64),
+        &[
+            (PRINCIPAL_A, &[Capability::SessionRead]),
+            (PRINCIPAL_B, &[Capability::AuthorityAdmin]),
+        ],
+    )
+    .await;
+    let mut stream = open_mcp_stream(&app, &bearers[0]).await;
+    let mut next = std::pin::pin!(stream.next());
+    assert!(poll!(next.as_mut()).is_pending());
+
+    let request = context_headers(
+        Request::delete(format!("/v1/principals/{PRINCIPAL_A}")),
+        &bearers[1],
+    )
+    .body(Body::empty())
+    .unwrap();
+    // Keep the router's notification sender alive through the closure check.
+    let revoked = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("revocation wakes a pending receive before keepalive");
+    assert!(
+        frame.is_none(),
+        "revocation must close the stream: {frame:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_mcp_get_stream_closes_during_pending_receive_on_expiry() {
+    use futures_util::{poll, StreamExt};
+
+    let (app, _, authority) = app_with_events(interface_core::EventStore::new(64), &[]).await;
+    let bearer = authority
+        .issue(
+            types::PrincipalId::from_uuid(PRINCIPAL_A),
+            [types::Capability::SessionRead],
+            types::WireTimestamp::now() + jiff::SignedDuration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let mut stream = open_mcp_stream(&app, &bearer).await;
+    let mut next = std::pin::pin!(stream.next());
+    assert!(poll!(next.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("expiry wakes a pending receive before keepalive");
+    assert!(frame.is_none(), "expiry must close the stream: {frame:?}");
+}
+
 /// A stream starts at the store's tail, so another principal's traffic wrapping
 /// retention before it opens does not gap it.
 #[tokio::test]
