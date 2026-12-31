@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use types::{PageHealthEntry, PageHealthKind};
 
 const MAX_ENTRIES: usize = 64;
+pub(crate) const MAX_PENDING_REQUESTS: usize = 512;
 const MAX_MESSAGE_CHARS: usize = 300;
 const MAX_SOURCE_CHARS: usize = 2048;
 /// Pages probe for installed extensions by fetching their resources; those
@@ -14,6 +15,74 @@ const EXTENSION_SCHEMES: [&str; 3] = [
     "moz-extension:",
     "safari-web-extension:",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingRequest {
+    pub(crate) url: String,
+    pub(crate) extension_initiated: bool,
+}
+
+/// Bounded FIFO map of in-flight request IDs to URLs and extension attribution.
+/// Evicts the oldest inserted entry once `cap` is reached.
+pub(crate) struct PendingRequestUrls<K> {
+    cap: usize,
+    order: VecDeque<K>,
+    entries: HashMap<K, PendingRequest>,
+}
+
+impl<K: Eq + Hash + Clone> PendingRequestUrls<K> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: K, url: String, extension_initiated: Option<bool>) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.url = url;
+            existing.extension_initiated =
+                extension_initiated.unwrap_or(existing.extension_initiated);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            PendingRequest {
+                url,
+                extension_initiated: extension_initiated.unwrap_or_default(),
+            },
+        );
+    }
+
+    pub(crate) fn get(&self, key: &K) -> Option<&PendingRequest> {
+        self.entries.get(key)
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<PendingRequest> {
+        let value = self.entries.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+        }
+        Some(value)
+    }
+}
+
+impl<K: Eq + Hash + Clone> Default for PendingRequestUrls<K> {
+    fn default() -> Self {
+        Self::new(MAX_PENDING_REQUESTS)
+    }
+}
 
 /// Bounded per-page record of console errors, uncaught exceptions and failed
 /// requests. Repeats of one problem raise its count instead of adding entries.
@@ -63,14 +132,22 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 
     pub fn record(&self, key: &K, kind: PageHealthKind, message: &str, source: Option<&str>) {
+        self.record_with_extension_initiator(key, kind, message, source, false);
+    }
+
+    pub(crate) fn record_with_extension_initiator(
+        &self,
+        key: &K,
+        kind: PageHealthKind,
+        message: &str,
+        source: Option<&str>,
+        extension_initiated: bool,
+    ) {
         if matches!(
             kind,
             PageHealthKind::RequestFailed | PageHealthKind::HttpError
-        ) && source.is_some_and(|source| {
-            EXTENSION_SCHEMES
-                .iter()
-                .any(|scheme| source.trim_start().starts_with(scheme))
-        }) {
+        ) && (extension_initiated || source.is_some_and(is_extension_url))
+        {
             return;
         }
         let message = clip(message.trim(), MAX_MESSAGE_CHARS);
@@ -145,6 +222,15 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 }
 
+pub(crate) fn is_extension_url(url: &str) -> bool {
+    let trimmed = url.trim_start();
+    EXTENSION_SCHEMES.iter().any(|scheme| {
+        trimmed.len() >= scheme.len()
+            && trimmed.is_char_boundary(scheme.len())
+            && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme)
+    })
+}
+
 fn clip(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => format!("{}…", &text[..end]),
@@ -198,5 +284,135 @@ mod tests {
         logs.record(&0, PageHealthKind::ConsoleError, &"x".repeat(400), None);
         let long = logs.take_new(&0).pop().unwrap();
         assert_eq!(long.message.chars().count(), MAX_MESSAGE_CHARS + 1);
+    }
+
+    #[test]
+    fn pending_request_urls_are_capped_and_evict_oldest_first() {
+        let mut urls = PendingRequestUrls::<usize>::default();
+        for id in 0..MAX_PENDING_REQUESTS + 5 {
+            urls.insert(id, format!("https://example.test/{id}"), None);
+        }
+        assert_eq!(urls.entries.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(urls.order.len(), MAX_PENDING_REQUESTS);
+        for evicted in 0..5 {
+            assert_eq!(urls.remove(&evicted), None);
+        }
+        assert_eq!(
+            urls.remove(&5).map(|entry| entry.url),
+            Some("https://example.test/5".to_owned())
+        );
+        assert_eq!(
+            urls.remove(&(MAX_PENDING_REQUESTS + 4))
+                .map(|entry| entry.url),
+            Some(format!("https://example.test/{}", MAX_PENDING_REQUESTS + 4))
+        );
+        assert_eq!(urls.entries.len(), urls.order.len());
+    }
+
+    #[test]
+    fn pending_request_urls_update_in_place_and_keep_order_in_sync() {
+        let mut urls = PendingRequestUrls::new(3);
+        urls.insert("a", "https://example.test/1".to_owned(), Some(true));
+        urls.insert("b", "https://example.test/2".to_owned(), None);
+        urls.insert("a", "https://example.test/1b".to_owned(), None);
+        assert_eq!(
+            urls.get(&"a")
+                .map(|entry| (entry.url.as_str(), entry.extension_initiated)),
+            Some(("https://example.test/1b", true))
+        );
+        urls.insert("a", "https://example.test/1c".to_owned(), Some(false));
+        assert!(!urls.get(&"a").unwrap().extension_initiated);
+        urls.insert("c", "https://example.test/3".to_owned(), None);
+        urls.insert("d", "https://example.test/4".to_owned(), None);
+        assert_eq!(urls.entries.len(), 3);
+        assert_eq!(urls.order.len(), 3);
+        assert_eq!(urls.remove(&"a"), None);
+        assert_eq!(
+            urls.remove(&"b").map(|entry| entry.url),
+            Some("https://example.test/2".to_owned())
+        );
+        assert_eq!(
+            urls.remove(&"c").map(|entry| entry.url),
+            Some("https://example.test/3".to_owned())
+        );
+        assert_eq!(
+            urls.remove(&"d").map(|entry| entry.url),
+            Some("https://example.test/4".to_owned())
+        );
+        assert_eq!(urls.order.len(), 0);
+    }
+
+    #[test]
+    fn extension_initiated_https_failures_are_dropped_and_page_failures_kept() {
+        let logs = PageHealthLogs::<u8>::default();
+        for (kind, initiator) in [
+            (
+                PageHealthKind::RequestFailed,
+                "chrome-extension://abcdef/content.js",
+            ),
+            (
+                PageHealthKind::HttpError,
+                "moz-extension://123456/content.js",
+            ),
+            (
+                PageHealthKind::RequestFailed,
+                "  safari-web-extension://789/inject.js",
+            ),
+            (
+                PageHealthKind::HttpError,
+                "CHROME-EXTENSION://uppercase/content.js",
+            ),
+        ] {
+            logs.record_with_extension_initiator(
+                &1,
+                kind,
+                "HTTP 403 Forbidden",
+                Some("https://example.test/api"),
+                is_extension_url(initiator),
+            );
+        }
+        assert!(logs.read(&1, false).0.is_empty());
+
+        logs.record_with_extension_initiator(
+            &1,
+            PageHealthKind::RequestFailed,
+            "net::ERR_FAILED",
+            Some("https://example.test/api"),
+            is_extension_url("https://example.test/app.js"),
+        );
+        logs.record(
+            &1,
+            PageHealthKind::HttpError,
+            "HTTP 500 Internal Server Error",
+            Some("https://example.test/data"),
+        );
+        // Existing URL-scheme filter still drops extension URLs without initiator.
+        logs.record(
+            &1,
+            PageHealthKind::RequestFailed,
+            "net::ERR_BLOCKED_BY_CLIENT",
+            Some("chrome-extension://abcdef/probe.js"),
+        );
+        // Console/exception entries from extension initiators are not filtered by network rule.
+        logs.record_with_extension_initiator(
+            &1,
+            PageHealthKind::ConsoleError,
+            "extension log",
+            Some("https://example.test/page"),
+            true,
+        );
+        let (entries, _) = logs.read(&1, false);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, PageHealthKind::RequestFailed);
+        assert_eq!(
+            entries[0].source.as_deref(),
+            Some("https://example.test/api")
+        );
+        assert_eq!(entries[1].kind, PageHealthKind::HttpError);
+        assert_eq!(
+            entries[1].source.as_deref(),
+            Some("https://example.test/data")
+        );
+        assert_eq!(entries[2].kind, PageHealthKind::ConsoleError);
     }
 }

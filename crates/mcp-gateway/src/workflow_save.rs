@@ -1,6 +1,7 @@
 //! `workflow_save`: the completed actions and waits a session ran on this
 //! connection, written as a workflow file that `workflow_run` replays.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -408,20 +409,41 @@ fn hide_secrets(
     });
 }
 
-/// Whether an absolute URL holds a password in its authority or discloses a
+/// Whether an absolute URL holds userinfo in its authority or discloses a
 /// secret in its path, query or fragment.
 fn credential_url(text: &str) -> bool {
-    let Some((scheme, rest)) = text.split_once("://") else {
+    // The browser removes these characters before parsing the scheme and authority.
+    let trimmed = text.trim_matches(|c| c <= '\u{20}');
+    let normalized = if trimmed.contains(['\t', '\r', '\n']) {
+        Cow::Owned(trimmed.replace(['\t', '\r', '\n'], ""))
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let Some((scheme, rest)) = normalized.split_once("://") else {
         return false;
     };
     if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let has_userinfo = if scheme.eq_ignore_ascii_case("file") {
+        false
+    } else {
+        let special = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp"
+        );
+        let authority = if special {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())]
+        } else {
+            &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())]
+        };
+        authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| !userinfo.is_empty())
+    };
     let contains_secret = worker_pool::secret_material::contains_secret_material;
-    authority
-        .rsplit_once('@')
-        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    has_userinfo
         || contains_secret(text)
         || (text.contains('%')
             && contains_secret(&percent_encoding::percent_decode_str(text).decode_utf8_lossy()))
@@ -757,6 +779,69 @@ mod tests {
                     {"id":"navigate4","tool":"navigate","args":{"url":{"$input":"url3"}}}]})
         );
         crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_url_with_username_only_authority_is_saved_as_an_input_with_no_default() {
+        let recorder = Recorder::default();
+        let ok = json!({"status":"completed","sessionId":"s1"});
+        recorder.record(
+            "workflow_start",
+            &json!({"url":"https://my-api-token@127.0.0.1:4100/join"}),
+            &ok,
+        );
+
+        let saved = build("join", None, &Map::new(), &recorded(&recorder)).unwrap();
+        let text = saved.definition.to_string();
+        assert!(!text.contains("my-api-token"), "{text}");
+        assert_eq!(
+            saved.definition,
+            json!({"name":"join",
+                "inputs":{
+                    "url":{"type":"string","description":URL_SECRET}},
+                "steps":[
+                    {"id":"navigate1","tool":"navigate","args":{"url":{"$input":"url"}}}]})
+        );
+        assert!(saved.definition["inputs"]["url"].get("default").is_none());
+        crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
+
+        assert!(credential_url("http:///demo-user@127.0.0.1/join"));
+        assert!(credential_url("http://\t/demo-user@127.0.0.1/join"));
+        assert!(credential_url("sftp://alice:demo\\word@example.test/inbox"));
+        assert!(!credential_url("http://127.0.0.1\\@alice"));
+        assert!(!credential_url("file:///team@local/report.html"));
+    }
+
+    #[test]
+    fn browser_normalized_url_userinfo_never_becomes_a_saved_default() {
+        for url in [
+            " https://demo-user@127.0.0.1:4100/join",
+            "ht\ttps://demo-user@127.0.0.1:4100/join",
+            "https:/\n/demo-user@127.0.0.1:4100/join",
+        ] {
+            let recorder = Recorder::default();
+            recorder.record(
+                "workflow_start",
+                &json!({"url": url}),
+                &json!({"status":"completed","sessionId":"s1"}),
+            );
+            let named = json!({"destination": url});
+            let saved = build(
+                "join",
+                None,
+                named.as_object().unwrap(),
+                &recorded(&recorder),
+            )
+            .unwrap();
+            assert_eq!(
+                saved.definition["inputs"]["destination"],
+                json!({"type":"string","description":URL_SECRET})
+            );
+            assert_eq!(
+                saved.definition["steps"][0]["args"]["url"],
+                json!({"$input":"destination"})
+            );
+        }
     }
 
     #[test]

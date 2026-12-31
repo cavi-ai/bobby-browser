@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     body::Bytes,
@@ -14,7 +17,7 @@ use tokio::sync::RwLock;
 use types::{CorrelationId, PrincipalId};
 
 use crate::{
-    auth::{acquire_principal_permit, ProtocolError},
+    auth::{acquire_principal_permit, acquire_principal_stream_permit, ProtocolError},
     AppState,
 };
 
@@ -43,17 +46,13 @@ impl McpServers {
     ) -> Arc<Server> {
         let principal = handle.principal_id().clone();
         if let Some((cached_handle, server)) = self.entries.read().await.get(&principal) {
-            if cached_handle.capabilities() == handle.capabilities()
-                && cached_handle.is_valid_at(types::WireTimestamp::now())
-            {
+            if Self::can_reuse(cached_handle, &handle) {
                 return server.clone();
             }
         }
         let mut entries = self.entries.write().await;
         if let Some((cached_handle, server)) = entries.get(&principal) {
-            if cached_handle.capabilities() == handle.capabilities()
-                && cached_handle.is_valid_at(types::WireTimestamp::now())
-            {
+            if Self::can_reuse(cached_handle, &handle) {
                 return server.clone();
             }
         }
@@ -70,6 +69,23 @@ impl McpServers {
             replaced.notify_tools_list_changed();
         }
         server
+    }
+
+    async fn retire_if_stale(&self, handle: &CapabilityHandle) {
+        let mut entries = self.entries.write().await;
+        let Entry::Occupied(entry) = entries.entry(handle.principal_id().clone()) else {
+            return;
+        };
+        let (cached_handle, _) = entry.get();
+        if !Self::can_reuse(cached_handle, handle) {
+            let (_, retired) = entry.remove();
+            retired.notify_tools_list_changed();
+        }
+    }
+
+    fn can_reuse(cached: &CapabilityHandle, authenticated: &CapabilityHandle) -> bool {
+        cached.capabilities() == authenticated.capabilities()
+            && cached.is_valid_at(types::WireTimestamp::now())
     }
 }
 
@@ -157,6 +173,7 @@ const MCP_STREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs
 struct McpStream {
     handle: CapabilityHandle,
     notifications: mcp_gateway::NotificationStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// `GET /v1/mcp`: the streamable-HTTP SSE channel, one JSON-RPC frame per SSE
@@ -176,6 +193,18 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         Err(error) => return ProtocolError::from(error).into_response(),
     };
     drop(bearer);
+
+    let permit =
+        match acquire_principal_stream_permit(&state, handle.principal_id(), CorrelationId::new())
+            .await
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                // A stale stream may hold the permit the rotated client needs.
+                state.mcp_servers.retire_if_stale(&handle).await;
+                return error.into_response();
+            }
+        };
 
     let notifications = {
         let server = state
@@ -199,6 +228,7 @@ pub(crate) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         McpStream {
             handle,
             notifications,
+            _permit: permit,
         },
         |mut stream| async move {
             // Must be re-checked every poll, not just at connect: the stream

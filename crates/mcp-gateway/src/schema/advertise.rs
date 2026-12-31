@@ -663,7 +663,7 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
         .expect("tool schemas have object properties");
     properties.insert("workflowHandle".to_owned(), workflow_handle());
     if name != "page_activate" {
-        properties["workflowHandle"]["description"] = json!("Or IDs");
+        properties["workflowHandle"]["description"] = json!("Replaces IDs");
     }
 
     let required = schema["required"]

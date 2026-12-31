@@ -1,17 +1,11 @@
-use std::{
-    fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use types::{
     Capability, CapabilitySet, CorrelationId, ErrorLayer, IdempotencyKey, InterfaceError,
     InterfaceErrorCode, PrincipalId, RequestContext,
@@ -23,7 +17,7 @@ struct AuthorityRecord {
     principal_id: PrincipalId,
     capabilities: CapabilitySet,
     expires_at: types::WireTimestamp,
-    revoked: Arc<AtomicBool>,
+    revoked: Arc<watch::Sender<bool>>,
 }
 
 /// In-memory bearer-token registry for development and tests.
@@ -95,7 +89,7 @@ impl AuthorityStore {
             return Err(authentication_error());
         }
         let mut records = self.records.write().await;
-        records.retain(|record| record.expires_at > now && !record.revoked.load(Ordering::Acquire));
+        records.retain(|record| record.expires_at > now && !*record.revoked.borrow());
         if records.len() >= self.capacity {
             return Err(resource_exhausted_error());
         }
@@ -104,7 +98,7 @@ impl AuthorityStore {
             principal_id,
             capabilities: CapabilitySet::new(capabilities),
             expires_at,
-            revoked: Arc::new(AtomicBool::new(false)),
+            revoked: Arc::new(watch::channel(false).0),
         };
         let handle = capability_handle(&record);
         records.push(record);
@@ -141,8 +135,7 @@ impl Authority for AuthorityStore {
         let Some(record) = matched else {
             return Err(authentication_error());
         };
-        if !input_within_bound || record.revoked.load(Ordering::Acquire) || record.expires_at <= now
-        {
+        if !input_within_bound || *record.revoked.borrow() || record.expires_at <= now {
             return Err(authentication_error());
         }
         Ok(capability_handle(record))
@@ -151,7 +144,7 @@ impl Authority for AuthorityStore {
     async fn revoke(&self, principal: &PrincipalId) -> Result<(), InterfaceError> {
         for record in self.records.write().await.iter_mut() {
             if record.principal_id == *principal {
-                record.revoked.store(true, Ordering::Release);
+                record.revoked.send_replace(true);
             }
         }
         Ok(())
@@ -230,7 +223,7 @@ pub struct CapabilityHandle {
     principal_id: PrincipalId,
     capabilities: CapabilitySet,
     expires_at: types::WireTimestamp,
-    revoked: Arc<AtomicBool>,
+    revoked: Arc<watch::Sender<bool>>,
 }
 
 impl CapabilityHandle {
@@ -269,6 +262,11 @@ impl CapabilityHandle {
         !self.is_invalid_at(now)
     }
 
+    pub async fn wait_until_revoked(&self) {
+        let mut revoked = self.revoked.subscribe();
+        let _ = revoked.wait_for(|revoked| *revoked).await;
+    }
+
     /// When this handle stops authorizing, so a caller can say so before it
     /// happens.
     ///
@@ -282,7 +280,7 @@ impl CapabilityHandle {
     }
 
     pub(crate) fn is_invalid_at(&self, now: types::WireTimestamp) -> bool {
-        self.expires_at <= now || self.revoked.load(Ordering::Acquire)
+        self.expires_at <= now || *self.revoked.borrow()
     }
 }
 
