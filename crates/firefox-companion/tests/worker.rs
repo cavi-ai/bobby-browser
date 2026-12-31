@@ -851,7 +851,12 @@ async fn firefox_focus_emulation_fails_without_changing_the_page() {
     .unwrap_err();
     assert_eq!(focus.code, ErrorCode::BrowserCommandFailed);
     assert!(!focus.retryable);
-    assert_eq!(focus.message, "Firefox does not support focus emulation");
+    let expected =
+        worker_pool::EngineFeatureSupport::for_engine(companion_protocol::BrowserEngine::Firefox)
+            .incompatibility(worker_pool::EngineFeature::FocusEmulation)
+            .expect("Firefox FocusEmulation incompatibility")
+            .reason;
+    assert_eq!(focus.message, expected);
     assert_eq!(bidi.calls().await.len(), before);
 }
 

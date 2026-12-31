@@ -9,7 +9,9 @@ mod extension_windows;
 mod page_behavior;
 mod worker_failure;
 pub use engine::*;
-pub use engine_features::{EngineFeature, EngineFeatureSupport, WorkerFeatureObservation};
+pub use engine_features::{
+    EngineFeature, EngineFeatureIncompatibility, EngineFeatureSupport, WorkerFeatureObservation,
+};
 pub use page_behavior::PageBehavior;
 mod fingerprint_host;
 mod form_snapshot;

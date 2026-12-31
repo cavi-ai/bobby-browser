@@ -142,6 +142,86 @@ fn generated_options_expose_engine_limits() {
 }
 
 #[test]
+fn unsupported_engine_options_record_explicit_incompatibilities() {
+    let table = render_support_matrix_markdown();
+    let mut lines = table.lines();
+    let header = lines
+        .find(|line| line.starts_with("| Operation or option |"))
+        .expect("engine-options header row");
+    let columns: Vec<&str> = header
+        .split('|')
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    let expected_engines: Vec<String> = worker_pool::EngineFeatureSupport::IMPLEMENTATIONS
+        .iter()
+        .map(|support| format!("`{}`", support.engine_name()))
+        .collect();
+    assert_eq!(
+        &columns[1..],
+        expected_engines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+    );
+
+    let rows: Vec<&str> = lines
+        .skip(1)
+        .take_while(|line| line.starts_with('|'))
+        .collect();
+    for feature in worker_pool::EngineFeature::ALL {
+        let label = format!("`{}`", feature.name());
+        let row = rows
+            .iter()
+            .find(|line| line.starts_with(&format!("| {label} |")))
+            .unwrap_or_else(|| panic!("missing engine-options row for {label}"));
+        let cells: Vec<&str> = row
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        assert_eq!(
+            cells.len(),
+            1 + worker_pool::EngineFeatureSupport::IMPLEMENTATIONS.len()
+        );
+        for (idx, support) in worker_pool::EngineFeatureSupport::IMPLEMENTATIONS
+            .iter()
+            .enumerate()
+        {
+            match cells[1 + idx] {
+                "yes" => assert!(
+                    support.features.contains(feature),
+                    "{} reports yes for {} without declaring it supported",
+                    support.engine_name(),
+                    feature.name()
+                ),
+                "no" => {
+                    let incompatibility = support.incompatibility(*feature).unwrap_or_else(|| {
+                        panic!(
+                            "{} reports no for {} without an explicit EngineFeatureIncompatibility",
+                            support.engine_name(),
+                            feature.name()
+                        )
+                    });
+                    assert!(
+                        !incompatibility.reason.trim().is_empty(),
+                        "{} incompatibility for {} has an empty reason",
+                        support.engine_name(),
+                        feature.name()
+                    );
+                }
+                other => panic!(
+                    "unexpected support cell `{other}` for {} / {}",
+                    support.engine_name(),
+                    feature.name()
+                ),
+            }
+        }
+    }
+}
+
+#[test]
 fn generated_preset_matrix_matches_the_preset_table() {
     let documentation = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
