@@ -2109,6 +2109,87 @@ mod tests {
     }
 
     #[test]
+    fn advertised_wait_for_requires_condition_with_timeout_or_duration_exclusively() {
+        let wait_for = advertised_tool_schema("wait_for");
+        assert_eq!(
+            wait_for["properties"]["timeoutMs"]["examples"],
+            json!([1000])
+        );
+        assert_eq!(wait_for["properties"]["timeoutMs"]["minimum"], json!(1));
+        assert!(validate_document(
+            &wait_for,
+            &json!({
+                "condition": {"kind": "document", "ready": "interactive"},
+                "timeoutMs": 1000
+            })
+        )
+        .is_ok());
+        assert!(validate_document(&wait_for, &json!({"durationMs": 100})).is_ok());
+        for rejected in [
+            json!({}),
+            json!({"condition": {"kind": "document", "ready": "interactive"}}),
+            json!({"durationMs": 100, "timeoutMs": 1000}),
+            json!({
+                "condition": {"kind": "document", "ready": "interactive"},
+                "timeoutMs": 1000,
+                "durationMs": 100
+            }),
+        ] {
+            assert!(
+                validate_document(&wait_for, &rejected).is_err(),
+                "wait_for advertised schema should reject {rejected}"
+            );
+        }
+
+        let wait_for_state = advertised_tool_schema("intent_wait_for_state");
+        assert_eq!(
+            wait_for_state["properties"]["timeoutMs"]["examples"],
+            json!([1000])
+        );
+        assert_eq!(
+            wait_for_state["properties"]["timeoutMs"]["minimum"],
+            json!(1)
+        );
+    }
+
+    #[test]
+    fn advertised_recovery_status_requires_one_scope_id_and_uuid_session_format() {
+        let schema = advertised_tool_schema("recovery_status");
+        assert_eq!(schema["properties"]["sessionId"]["format"], json!("uuid"));
+        assert!(validate_document(
+            &schema,
+            &json!({"sessionId": "10000000-0000-4000-8000-000000000001"})
+        )
+        .is_ok());
+        assert!(validate_document(
+            &schema,
+            &json!({"workflowId": "10000000-0000-4000-8000-000000000002"})
+        )
+        .is_ok());
+        assert!(validate_document(
+            &schema,
+            &json!({"workflowHandle": "wf_0123456789abcdef0123456789abcdef"})
+        )
+        .is_ok());
+        assert!(validate_document(&schema, &json!({})).is_ok());
+        for rejected in [
+            json!({
+                "sessionId": "10000000-0000-4000-8000-000000000001",
+                "workflowId": "10000000-0000-4000-8000-000000000002"
+            }),
+            json!({
+                "workflowHandle": "wf_0123456789abcdef0123456789abcdef",
+                "sessionId": "10000000-0000-4000-8000-000000000001"
+            }),
+        ] {
+            assert!(
+                validate_document(&schema, &rejected).is_err(),
+                "recovery_status advertised schema should reject {rejected}"
+            );
+        }
+    }
+
+    #[test]
     fn job_submit_accepts_every_json_payload_type() {
         for payload in [
             json!({"ok": true}),

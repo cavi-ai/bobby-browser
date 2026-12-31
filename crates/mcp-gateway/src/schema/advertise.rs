@@ -93,6 +93,39 @@ fn build_advertised_tool_schema(name: &str) -> Value {
     if matches!(name, "wait_for" | "intent_wait_for_state") {
         schema["properties"]["condition"]["examples"] =
             json!([{"kind":"document","ready":"interactive"}]);
+        schema["properties"]["timeoutMs"]["examples"] = json!([1000]);
+    }
+    if name == "wait_for" {
+        let dependent_required = schema["dependentRequired"]
+            .as_object_mut()
+            .expect("wait_for has dependentRequired");
+        dependent_required.insert("condition".to_owned(), json!(["timeoutMs"]));
+        dependent_required.insert("timeoutMs".to_owned(), json!(["condition"]));
+        let dependent_schemas = schema["dependentSchemas"]
+            .as_object_mut()
+            .expect("wait_for has dependentSchemas");
+        dependent_schemas.insert(
+            "durationMs".to_owned(),
+            json!({"properties": {"condition": false, "timeoutMs": false}}),
+        );
+        dependent_schemas.insert(
+            "condition".to_owned(),
+            json!({"properties": {"durationMs": false}}),
+        );
+        schema["not"] = json!({"properties": {"condition": false, "durationMs": false}});
+    }
+    if name == "recovery_status" {
+        let dependent_schemas = schema["dependentSchemas"]
+            .as_object_mut()
+            .expect("recovery_status has dependentSchemas");
+        dependent_schemas.insert(
+            "sessionId".to_owned(),
+            json!({"properties": {"workflowId": false, "workflowHandle": false}}),
+        );
+        dependent_schemas.insert(
+            "workflowId".to_owned(),
+            json!({"properties": {"sessionId": false, "workflowHandle": false}}),
+        );
     }
     if requires_session_uuid(name) {
         restore_advertised_session_id(&mut schema);
@@ -101,9 +134,12 @@ fn build_advertised_tool_schema(name: &str) -> Value {
     schema
 }
 
-/// Read-only tools that take a bare session id and no workflow handle.
+/// Read-only tools that take a session UUID.
 pub(crate) fn requires_session_uuid(name: &str) -> bool {
-    matches!(name, "session_capabilities" | "page_list")
+    matches!(
+        name,
+        "session_capabilities" | "page_list" | "recovery_status"
+    )
 }
 
 /// Names the live eval-fixture session on the session-id tools so a
