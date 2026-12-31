@@ -364,9 +364,15 @@ impl worker_pool::PageConfigurationEngine for FirefoxCompanionWorker {
         _page_id: &PageId,
         _command: &types::SetFocusEmulationCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
+        let message = worker_pool::EngineFeatureSupport::for_engine(
+            companion_protocol::BrowserEngine::Firefox,
+        )
+        .incompatibility(worker_pool::EngineFeature::FocusEmulation)
+        .map(|item| item.reason)
+        .unwrap_or("Firefox does not support focus emulation");
         Err(driver_error(
             ErrorCode::BrowserCommandFailed,
-            "Firefox does not support focus emulation",
+            message,
             false,
         ))
     }

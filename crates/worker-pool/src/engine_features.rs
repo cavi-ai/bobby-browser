@@ -42,6 +42,12 @@ impl EngineFeature {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineFeatureIncompatibility {
+    pub feature: EngineFeature,
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineFeatureSupport {
     pub engine: BrowserEngine,
@@ -70,6 +76,25 @@ impl EngineFeatureSupport {
             BrowserEngine::WebKit => &[],
         };
         Self { engine, features }
+    }
+
+    pub const fn incompatibilities(&self) -> &'static [EngineFeatureIncompatibility] {
+        match self.engine {
+            BrowserEngine::Chromium | BrowserEngine::WebKit => &[],
+            BrowserEngine::Firefox => &[EngineFeatureIncompatibility {
+                feature: EngineFeature::FocusEmulation,
+                reason: "Firefox does not support focus emulation: WebDriver BiDi has no per-context focus emulation command",
+            }],
+        }
+    }
+
+    pub fn incompatibility(
+        &self,
+        feature: EngineFeature,
+    ) -> Option<&'static EngineFeatureIncompatibility> {
+        self.incompatibilities()
+            .iter()
+            .find(|item| item.feature == feature)
     }
 
     pub const fn engine_name(&self) -> &'static str {

@@ -39,3 +39,41 @@ fn chromium_factory_reports_support_without_launching_a_browser() {
         vec![EngineFeatureSupport::for_engine(BrowserEngine::Chromium)]
     );
 }
+
+#[test]
+fn every_implemented_engine_partitions_features_and_incompatibilities() {
+    for support in EngineFeatureSupport::IMPLEMENTATIONS {
+        for item in support.incompatibilities() {
+            assert!(
+                !item.reason.trim().is_empty(),
+                "{} incompatibility for {:?} must carry a non-empty reason",
+                support.engine_name(),
+                item.feature
+            );
+        }
+        for feature in EngineFeature::ALL {
+            let supported = support.features.contains(feature);
+            let incompatible = support.incompatibility(*feature);
+            assert_ne!(
+                supported,
+                incompatible.is_some(),
+                "{} feature {:?} must be exclusively supported or incompatible (supported={supported}, incompatible={incompatible:?})",
+                support.engine_name(),
+                feature
+            );
+        }
+    }
+
+    let chromium = EngineFeatureSupport::for_engine(BrowserEngine::Chromium);
+    assert!(chromium.incompatibilities().is_empty());
+
+    let firefox = EngineFeatureSupport::for_engine(BrowserEngine::Firefox);
+    let focus_incompatibility = firefox
+        .incompatibility(EngineFeature::FocusEmulation)
+        .expect("Firefox must record FocusEmulation incompatibility");
+    assert!(
+        focus_incompatibility.reason.contains("WebDriver BiDi"),
+        "unexpected reason: {}",
+        focus_incompatibility.reason
+    );
+}

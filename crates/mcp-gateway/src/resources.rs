@@ -1392,7 +1392,8 @@ serialized command; anything else fails `verificationFailed`.
 
 ## Engine support
 
-`setFocusEmulation` is implemented by the Chromium worker only. Firefox
+`setFocusEmulation` is implemented by the Chromium worker only; Firefox
+WebDriver BiDi has no per-context focus emulation command, so Firefox
 refuses it with `browserCommandFailed` and does not change the page.
 `setEmulatedMedia` is implemented on Chromium and Firefox. Firefox accepts
 `screen` media and the `prefers-color-scheme` feature through
