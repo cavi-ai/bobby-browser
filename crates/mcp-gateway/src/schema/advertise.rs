@@ -237,6 +237,9 @@ fn parameter_description(tool: &str, property: &str) -> Option<&'static str> {
         ("cookie_delete" | "cookie_get", "urls") => "URLs whose cookies apply.",
         ("recovery_status", "limit") => "Most workflows to list.",
         ("events_read", "limit") => "Most events to return.",
+        (_, "sessionId") => "Session.",
+        (_, "pageId") => "Page.",
+        (_, "workflowId") => "Workflow.",
         (_, "workflowHandle") => "From workflow_start.",
         (_, "commandId") => "Pinned command.",
         (_, "attemptId") => "Pinned attempt.",
@@ -554,7 +557,7 @@ fn apply_workflow_scope_advertisement(name: &str, schema: &mut Value) {
         .expect("tool schemas have object properties");
     properties.insert("workflowHandle".to_owned(), workflow_handle());
     if name != "page_activate" {
-        properties["workflowHandle"]["description"] = json!("Omit sessionId/pageId/workflowId.");
+        properties["workflowHandle"]["description"] = json!("Replaces scope IDs.");
     }
 
     let required = schema["required"]
