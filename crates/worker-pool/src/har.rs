@@ -36,6 +36,7 @@ pub struct HarRecorder {
     entries: RwLock<VecDeque<(Option<String>, HarEntry)>>,
     pub(crate) pending: RwLock<HashMap<String, (HarEntry, f64)>>,
     export_started_at: OnceLock<f64>,
+    context_exports: std::sync::Mutex<HashMap<String, f64>>,
     capacity: usize,
 }
 
@@ -51,6 +52,7 @@ impl HarRecorder {
             entries: RwLock::new(VecDeque::with_capacity(capacity)),
             pending: RwLock::default(),
             export_started_at: OnceLock::new(),
+            context_exports: std::sync::Mutex::new(HashMap::new()),
             capacity,
         }
     }
@@ -85,11 +87,7 @@ impl HarRecorder {
         let mut started = false;
         let since = self.export_started_at.get_or_init(|| {
             started = true;
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64()
-                * 1000.0
+            now_unix_ms()
         });
         (*since, started)
     }
@@ -100,11 +98,72 @@ impl HarRecorder {
             .is_some_and(|since| started_unix_ms >= *since)
     }
 
+    pub fn start_export_for(&self, context: &str) -> (f64, bool) {
+        let mut exports = self
+            .context_exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&since) = exports.get(context) {
+            return (since, false);
+        }
+        let since = now_unix_ms();
+        exports.insert(context.to_owned(), since);
+        (since, true)
+    }
+
+    pub fn remove_export_for(&self, context: &str) {
+        self.context_exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(context);
+    }
+
+    pub fn exports_request_for(&self, context: Option<&str>, started_unix_ms: f64) -> bool {
+        let Some(context) = context else {
+            return false;
+        };
+        self.context_exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(context)
+            .is_some_and(|since| started_unix_ms >= *since)
+    }
+
+    pub fn request_url_for(
+        &self,
+        context: Option<&str>,
+        raw: &str,
+        started_unix_ms: f64,
+    ) -> String {
+        if self.exports_request_for(context, started_unix_ms) {
+            raw.to_owned()
+        } else {
+            diagnostic_url(raw).unwrap_or_default()
+        }
+    }
+
     pub(crate) async fn take_since(&self, clear: bool, since: f64) -> Vec<HarEntry> {
+        self.take_since_filtered(clear, since, None).await
+    }
+
+    pub async fn take_since_for(&self, clear: bool, since: f64, context: &str) -> Vec<HarEntry> {
+        self.take_since_filtered(clear, since, Some(context)).await
+    }
+
+    async fn take_since_filtered(
+        &self,
+        clear: bool,
+        since: f64,
+        context: Option<&str>,
+    ) -> Vec<HarEntry> {
+        let matches = |entry_context: &Option<String>, entry: &HarEntry| {
+            entry.started_unix_ms >= since
+                && context.is_none_or(|target| entry_context.as_deref() == Some(target))
+        };
         let mut captured = Vec::new();
         if clear {
-            self.entries.write().await.retain(|(_, entry)| {
-                if entry.started_unix_ms >= since {
+            self.entries.write().await.retain(|(entry_context, entry)| {
+                if matches(entry_context, entry) {
                     captured.push(entry.clone());
                     false
                 } else {
@@ -117,7 +176,7 @@ impl HarRecorder {
                     .read()
                     .await
                     .iter()
-                    .filter(|(_, entry)| entry.started_unix_ms >= since)
+                    .filter(|(entry_context, entry)| matches(entry_context, entry))
                     .map(|(_, entry)| entry.clone()),
             );
         }
@@ -167,6 +226,14 @@ impl HarRecorder {
             .collect();
         types::Evidence::NetworkActivity { requests }
     }
+}
+
+fn now_unix_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0
 }
 
 pub(crate) fn diagnostic_url(raw: &str) -> Option<String> {
@@ -233,7 +300,129 @@ pub fn har_document(entries: &[HarEntry], page_url: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{har_document, HarEntry};
+    use super::{har_document, HarEntry, HarRecorder};
+
+    fn entry(url: &str, started_unix_ms: f64) -> HarEntry {
+        HarEntry {
+            url: url.into(),
+            method: "GET".into(),
+            status: Some(200),
+            status_text: Some("OK".into()),
+            redirect_url: None,
+            started_unix_ms,
+            elapsed_ms: Some(12.0),
+            transfer_bytes: Some(3),
+            mime_type: Some("text/plain".into()),
+            error_text: None,
+        }
+    }
+
+    #[test]
+    fn request_url_for_scopes_export_per_context_and_cleans_up() {
+        let recorder = HarRecorder::default();
+        assert_eq!(
+            recorder.request_url_for(
+                Some("ctx-a"),
+                "https://user:pass@example.test/api?token=1#frag",
+                10.0
+            ),
+            "https://example.test/api"
+        );
+        assert_eq!(
+            recorder.request_url_for(Some("ctx-a"), "data:text/plain,secret", 10.0),
+            ""
+        );
+
+        let (since_a, started_a) = recorder.start_export_for("ctx-a");
+        assert!(started_a);
+        assert!(!recorder.start_export_for("ctx-a").1);
+        assert_eq!(
+            recorder.request_url_for(
+                Some("ctx-a"),
+                "https://example.test/api?token=1",
+                since_a - 1.0
+            ),
+            "https://example.test/api"
+        );
+        assert_eq!(
+            recorder.request_url_for(Some("ctx-a"), "https://example.test/api?token=2", since_a),
+            "https://example.test/api?token=2"
+        );
+        // Exporting ctx-a must NOT enable raw capture for ctx-b or None.
+        assert_eq!(
+            recorder.request_url_for(
+                Some("ctx-b"),
+                "https://example.test/api?token=3",
+                since_a + 10.0
+            ),
+            "https://example.test/api"
+        );
+        assert_eq!(
+            recorder.request_url_for(None, "https://example.test/api?token=4", since_a + 10.0),
+            "https://example.test/api"
+        );
+
+        let (since_b, started_b) = recorder.start_export_for("ctx-b");
+        assert!(started_b);
+        assert_eq!(
+            recorder.request_url_for(Some("ctx-b"), "https://example.test/api?token=5", since_b),
+            "https://example.test/api?token=5"
+        );
+
+        recorder.remove_export_for("ctx-a");
+        assert!(!recorder.exports_request_for(Some("ctx-a"), since_a + 100.0));
+        assert!(recorder.exports_request_for(Some("ctx-b"), since_b + 100.0));
+    }
+
+    #[tokio::test]
+    async fn take_since_for_isolates_and_clears_only_target_context() {
+        let recorder = HarRecorder::default();
+        recorder
+            .record_for(
+                Some("ctx-a".into()),
+                entry("https://a.test/pre?secret=1", 90.0),
+            )
+            .await;
+        recorder
+            .record_for(Some("ctx-a".into()), entry("https://a.test/post", 100.0))
+            .await;
+        recorder
+            .record_for(Some("ctx-b".into()), entry("https://b.test/post", 110.0))
+            .await;
+        recorder
+            .record_for(None, entry("https://none.test/post", 120.0))
+            .await;
+
+        let peeked = recorder.take_since_for(false, 100.0, "ctx-a").await;
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(peeked[0].url, "https://a.test/post");
+
+        let cleared = recorder.take_since_for(true, 100.0, "ctx-a").await;
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].url, "https://a.test/post");
+        assert!(recorder
+            .take_since_for(false, 100.0, "ctx-a")
+            .await
+            .is_empty());
+
+        // ctx-b, None-context, and pre-export ctx-a remain intact.
+        let b_entries = recorder.take_since_for(false, 100.0, "ctx-b").await;
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].url, "https://b.test/post");
+        assert_eq!(recorder.take(false).await.len(), 3);
+
+        // activity() still sees the retained pre-export ctx-a entry.
+        let activity = recorder
+            .activity(Some(&["ctx-a".to_owned()]), std::iter::empty(), 0.0)
+            .await;
+        match activity {
+            types::Evidence::NetworkActivity { requests } => {
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].url.as_deref(), Some("https://a.test/pre"));
+            }
+            other => panic!("unexpected evidence: {other:?}"),
+        }
+    }
 
     #[test]
     fn har_preserves_optional_metadata_and_status_fallbacks() {

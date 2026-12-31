@@ -1669,6 +1669,7 @@ impl FirefoxCompanionWorker {
                         if let Some(context) = event.params.get("context").and_then(Value::as_str) {
                             network_quiet_task.lock().await.drop_context(context);
                             health_task.remove(&context.to_owned());
+                            har_recorder_task.remove_export_for(context);
                             frame_tops.remove(context);
                             let removals =
                                 mark_destroyed_context(&cleanup_pages, &cleanup_registry, context)
@@ -1732,19 +1733,26 @@ impl FirefoxCompanionWorker {
                             }
                             har_limit_reported = false;
                             let context = event.params.get("context").and_then(Value::as_str);
+                            let top_context =
+                                context.map(|context| top_context(&frame_tops, context));
+                            let started_unix_ms = event_unix_ms(&event.params);
+                            let url = har_recorder_task.request_url_for(
+                                top_context.as_deref(),
+                                &url,
+                                started_unix_ms,
+                            );
                             pending.insert(
                                 id,
                                 PendingHarRequest {
                                     context: context.map(str::to_owned),
-                                    top_context: context
-                                        .map(|context| top_context(&frame_tops, context)),
+                                    top_context,
                                     entry: worker_pool::HarEntry {
                                         url,
                                         method,
                                         status: None,
                                         status_text: None,
                                         redirect_url: None,
-                                        started_unix_ms: now_unix_seconds() * 1000.0,
+                                        started_unix_ms,
                                         elapsed_ms: None,
                                         transfer_bytes: None,
                                         mime_type: None,
@@ -1812,21 +1820,27 @@ impl FirefoxCompanionWorker {
                                     .pointer("/response/status")
                                     .and_then(Value::as_u64)
                                     .map(|status| status as u16);
-                                entry.status_text = event
-                                    .params
-                                    .pointer("/response/statusText")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                                entry.mime_type = event
-                                    .params
-                                    .pointer("/response/mimeType")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
+                                if har_recorder_task.exports_request_for(
+                                    top_context.as_deref(),
+                                    entry.started_unix_ms,
+                                ) {
+                                    entry.status_text = event
+                                        .params
+                                        .pointer("/response/statusText")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    entry.mime_type = event
+                                        .params
+                                        .pointer("/response/mimeType")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                }
                                 entry.transfer_bytes = event
                                     .params
                                     .pointer("/response/content/size")
                                     .and_then(Value::as_u64);
-                                entry.elapsed_ms = Some(0.0);
+                                entry.elapsed_ms =
+                                    elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
                                 har_recorder_task.record_for(top_context, entry).await;
                             }
                         }
@@ -1864,11 +1878,18 @@ impl FirefoxCompanionWorker {
                                 ..
                             }) = har_pending_task.write().await.remove(&id)
                             {
-                                entry.error_text = event
-                                    .params
-                                    .get("errorText")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
+                                if har_recorder_task.exports_request_for(
+                                    top_context.as_deref(),
+                                    entry.started_unix_ms,
+                                ) {
+                                    entry.error_text = event
+                                        .params
+                                        .get("errorText")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                }
+                                entry.elapsed_ms =
+                                    elapsed_ms(entry.started_unix_ms, event_unix_ms(&event.params));
                                 har_recorder_task.record_for(top_context, entry).await;
                             }
                         }
@@ -7573,6 +7594,19 @@ fn now_unix_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn event_unix_ms(params: &Value) -> f64 {
+    params
+        .get("timestamp")
+        .and_then(Value::as_f64)
+        .filter(|timestamp| timestamp.is_finite() && *timestamp >= 0.0)
+        .unwrap_or_else(|| now_unix_seconds() * 1000.0)
+}
+
+fn elapsed_ms(started_unix_ms: f64, finished_unix_ms: f64) -> Option<f64> {
+    (started_unix_ms.is_finite() && finished_unix_ms.is_finite())
+        .then(|| (finished_unix_ms - started_unix_ms).max(0.0))
+}
+
 #[cfg(test)]
 mod cleanup_state_tests {
     use super::*;
@@ -7752,5 +7786,230 @@ mod enter_key_tests {
                 .all(|action| action["value"] != "\n" && action["value"] != "\r"),
             "a raw line break reached the BiDi key actions: {keys:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod har_export_tests {
+    use super::*;
+    use companion_protocol::{BrowserIdentity, CompanionCapabilities};
+    use tokio::sync::broadcast;
+    use types::{AttachmentId, CompanionId, ProfileId};
+
+    struct DummyTransport {
+        events: broadcast::Sender<BidiEvent>,
+    }
+
+    #[async_trait]
+    impl BidiTransport for DummyTransport {
+        async fn send(&self, method: &str, _params: Value) -> Result<Value, CommandError> {
+            if method == "script.addPreloadScript" {
+                return Ok(json!({"script": "preload-1"}));
+            }
+            Ok(json!({}))
+        }
+
+        fn subscribe_events(&self) -> Option<broadcast::Receiver<BidiEvent>> {
+            Some(self.events.subscribe())
+        }
+    }
+
+    struct DummyObserver;
+
+    #[async_trait]
+    impl ExtensionObserver for DummyObserver {
+        async fn begin_page_binding(
+            &self,
+            _lease: &AttachmentLease,
+            _page_id: &PageId,
+        ) -> Result<Box<dyn ExtensionPageBinding>, CommandError> {
+            panic!("HAR export test must not begin a binding")
+        }
+
+        async fn observe(
+            &self,
+            _lease: &AttachmentLease,
+            _page_id: &PageId,
+            _command: &InspectCommand,
+        ) -> Result<ExtensionObservation, CommandError> {
+            panic!("HAR export test must not observe")
+        }
+
+        async fn release_page_binding(
+            &self,
+            _lease: &AttachmentLease,
+            _page_id: &PageId,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_export_requests_strip_url_and_omit_raw_metadata_even_when_completed_later() {
+        let (events, _) = broadcast::channel(8);
+        let transport = Arc::new(DummyTransport {
+            events: events.clone(),
+        });
+        let lease = AttachmentLease {
+            attachment_id: AttachmentId::new(),
+            companion_id: CompanionId::new(),
+            profile_id: ProfileId::new(),
+            identity: BrowserIdentity {
+                engine: BrowserEngine::Firefox,
+                browser_name: "Firefox".into(),
+                browser_version: "140.0".into(),
+                os: "test".into(),
+                profile_label: "default-release".into(),
+            },
+            capabilities: CompanionCapabilities {
+                observe: true,
+                navigate: true,
+                native_input: true,
+                tabs: true,
+                frames: true,
+                native_dialogs: false,
+            },
+            expires_at: Instant::now() + Duration::from_secs(30),
+        };
+        let worker = FirefoxCompanionWorker::new(
+            WorkerId::new(),
+            PathBuf::from("ff-har-test"),
+            lease,
+            transport,
+            Arc::new(DummyObserver),
+        )
+        .await
+        .unwrap();
+
+        events
+            .send(BidiEvent {
+                method: "network.beforeRequestSent".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "request": {"request": "req-ok", "url": "https://user:pass@example.test/ok?token=secret#frag", "method": "GET"}
+                }),
+            })
+            .unwrap();
+        events
+            .send(BidiEvent {
+                method: "network.beforeRequestSent".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "request": {"request": "req-err", "url": "https://example.test/err?secret=2", "method": "GET"}
+                }),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Start export for ctx-1 while both requests are still in flight.
+        let (since_1, started) = worker.har_recorder.start_export_for("ctx-1");
+        assert!(started);
+
+        events
+            .send(BidiEvent {
+                method: "network.responseCompleted".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "request": {"request": "req-ok"},
+                    "response": {"status": 200, "statusText": "Secret OK", "mimeType": "application/json", "content": {"size": 10}}
+                }),
+            })
+            .unwrap();
+        events
+            .send(BidiEvent {
+                method: "network.fetchError".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "request": {"request": "req-err"},
+                    "errorText": "SECRET_ERROR_TEXT"
+                }),
+            })
+            .unwrap();
+        // Queued pre-export event on ctx-1 delivered after start_export_for,
+        // carrying browser timestamps before export started.
+        let queued_start = since_1 - 1000.0;
+        let queued_end = since_1 - 920.0;
+        events
+            .send(BidiEvent {
+                method: "network.beforeRequestSent".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "timestamp": queued_start,
+                    "request": {"request": "req-queued", "url": "https://example.test/queued?secret=3", "method": "GET"}
+                }),
+            })
+            .unwrap();
+        events
+            .send(BidiEvent {
+                method: "network.responseCompleted".into(),
+                params: json!({
+                    "context": "ctx-1",
+                    "timestamp": queued_end,
+                    "request": {"request": "req-queued"},
+                    "response": {"status": 200, "statusText": "Queued Secret", "mimeType": "text/plain", "content": {"size": 4}}
+                }),
+            })
+            .unwrap();
+        // Post-export request on ctx-2 must stay redacted because only ctx-1 exported.
+        events
+            .send(BidiEvent {
+                method: "network.beforeRequestSent".into(),
+                params: json!({
+                    "context": "ctx-2",
+                    "request": {"request": "req-other", "url": "https://other.test/api?token=priv", "method": "GET"}
+                }),
+            })
+            .unwrap();
+        events
+            .send(BidiEvent {
+                method: "network.responseCompleted".into(),
+                params: json!({
+                    "context": "ctx-2",
+                    "request": {"request": "req-other"},
+                    "response": {"status": 200, "statusText": "Other Secret", "mimeType": "application/json", "content": {"size": 5}}
+                }),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.har_recorder.take(false).await.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let entries = worker.har_recorder.take(false).await;
+        let ok = entries
+            .iter()
+            .find(|entry| entry.url == "https://example.test/ok")
+            .expect("stripped ok url missing");
+        assert_eq!(ok.status, Some(200));
+        assert_eq!(ok.status_text, None);
+        assert_eq!(ok.mime_type, None);
+        assert!(ok.elapsed_ms.unwrap_or(0.0) >= 5.0);
+
+        let err = entries
+            .iter()
+            .find(|entry| entry.url == "https://example.test/err")
+            .expect("stripped err url missing");
+        assert_eq!(err.error_text, None);
+        assert!(err.elapsed_ms.unwrap_or(0.0) >= 5.0);
+
+        let queued = entries
+            .iter()
+            .find(|entry| entry.url == "https://example.test/queued")
+            .expect("stripped queued url missing");
+        assert_eq!(queued.status_text, None);
+        assert_eq!(queued.mime_type, None);
+        assert_eq!(queued.started_unix_ms, queued_start);
+        assert_eq!(queued.elapsed_ms, Some(80.0));
+
+        let other = entries
+            .iter()
+            .find(|entry| entry.url == "https://other.test/api")
+            .expect("stripped ctx-2 url missing");
+        assert_eq!(other.status_text, None);
+        assert_eq!(other.mime_type, None);
     }
 }

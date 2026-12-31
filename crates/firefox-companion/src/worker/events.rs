@@ -403,23 +403,29 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
         page_id: &PageId,
         command: &types::NetworkLogCommand,
     ) -> Result<Vec<Evidence>, CommandError> {
-        let entries = self.har_recorder.take(command.clear).await;
-        let page_url = String::new();
+        let context = self.context(page_id).await?;
+        let artifacts = self.artifacts.as_ref().ok_or_else(|| {
+            driver_error(
+                ErrorCode::BrowserCommandFailed,
+                "Firefox HAR artifact storage is not configured",
+                false,
+            )
+        })?;
+        let session_id = self.session_id.as_ref().ok_or_else(page_missing)?;
+        let (since, recording_started) = self.har_recorder.start_export_for(&context);
+        let entries = self
+            .har_recorder
+            .take_since_for(command.clear, since, &context)
+            .await;
+        let page_url = worker_pool::ObservationEngine::current_url(self, page_id)
+            .await
+            .unwrap_or_default();
         let document = worker_pool::har_document(&entries, &page_url);
         let bytes = serde_json::to_vec(&document)
             .map_err(|error| driver_error(ErrorCode::Internal, error.to_string(), false))?;
-        let record = self
-            .artifacts
-            .as_ref()
-            .ok_or_else(|| {
-                driver_error(
-                    ErrorCode::BrowserCommandFailed,
-                    "Firefox HAR artifact storage is not configured",
-                    false,
-                )
-            })?
+        let record = artifacts
             .put(
-                self.session_id.as_ref().ok_or_else(page_missing)?,
+                session_id,
                 page_id,
                 "application/json",
                 "har",
@@ -430,13 +436,20 @@ impl worker_pool::EventsEngine for FirefoxCompanionWorker {
             .map_err(|error| {
                 driver_error(ErrorCode::BrowserCommandFailed, error.to_string(), false)
             })?;
-        Ok(vec![Evidence::HarArtifact {
+        let mut evidence = vec![Evidence::HarArtifact {
             artifact_id: record.artifact_id,
             media_type: record.media_type,
             bytes: record.bytes,
             sha256: record.sha256,
             entries: entries.len() as u32,
-        }])
+        }];
+        if recording_started {
+            evidence.push(Evidence::Configuration {
+                name: "networkRecordingStarted".into(),
+                value: "true".into(),
+            });
+        }
+        Ok(evidence)
     }
 
     async fn handle_dialog(

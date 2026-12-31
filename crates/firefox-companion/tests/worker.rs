@@ -277,7 +277,21 @@ impl BidiTransport for FakeBidi {
             return Ok(json!({"result": {"type": "boolean", "value": true}}));
         }
         if method == "browsingContext.getTree" {
-            return Ok(self.tree.lock().await.clone());
+            let tree = self.tree.lock().await.clone();
+            if let Some(root) = params.get("root").and_then(Value::as_str) {
+                if let Some(matched) =
+                    tree.get("contexts")
+                        .and_then(Value::as_array)
+                        .and_then(|contexts| {
+                            contexts.iter().find(|ctx| {
+                                ctx.get("context").and_then(Value::as_str) == Some(root)
+                            })
+                        })
+                {
+                    return Ok(json!({"contexts": [matched.clone()]}));
+                }
+            }
+            return Ok(tree);
         }
         if method == "script.evaluate"
             && params["expression"]
@@ -6755,4 +6769,328 @@ async fn typed_file_targets_keep_existing_semantic_resolution() {
         let (result, _) = hidden_upload(1, Some(target)).await;
         result.unwrap();
     }
+}
+
+async fn read_har_json(
+    artifacts: &ArtifactStore,
+    session: &SessionId,
+    evidence: &[Evidence],
+) -> (u32, Value) {
+    match &evidence[0] {
+        Evidence::HarArtifact {
+            artifact_id,
+            media_type,
+            entries,
+            ..
+        } => {
+            assert_eq!(media_type, "application/json");
+            let bytes = artifacts.get(session, artifact_id).await.unwrap();
+            let doc: Value = serde_json::from_slice(&bytes).unwrap();
+            (*entries, doc)
+        }
+        other => panic!("expected HarArtifact, got {other:?}"),
+    }
+}
+
+fn has_recording_started(evidence: &[Evidence]) -> bool {
+    evidence.iter().any(|item| {
+        matches!(
+            item,
+            Evidence::Configuration { name, value }
+                if name == "networkRecordingStarted" && value == "true"
+        )
+    })
+}
+
+async fn wait_for_network_activity_count(
+    worker: &FirefoxCompanionWorker,
+    page: &PageId,
+    expected: usize,
+) -> Vec<types::NetworkRequestSummary> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(Evidence::NetworkActivity { requests }) =
+                worker_pool::events_or_default(worker.events())
+                    .network_activity(page, 0.0)
+                    .await
+            {
+                if requests.iter().filter(|req| !req.pending).count() >= expected {
+                    return requests;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected completed network activity entries")
+}
+
+#[tokio::test]
+async fn network_log_isolates_pages_defers_export_and_reports_timing_and_url() {
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = ArtifactStore::new(root.path().join("artifacts"), 1024 * 1024, 4096);
+    let session = SessionId::new();
+    let bidi = FakeBidi::new(vec![
+        Ok(json!({"context": "context-1"})),
+        Ok(json!({"context": "context-2"})),
+    ]);
+    bidi.set_tree(json!({"contexts": [
+        {"context": "context-1", "url": "https://one.test/app", "children": []},
+        {"context": "context-2", "url": "https://two.test/dashboard", "children": []},
+    ]}))
+    .await;
+    let worker = worker(bidi.clone(), FakeObserver::new(observation()))
+        .await
+        .with_runtime_storage(
+            session.clone(),
+            artifacts.clone(),
+            root.path().join("downloads"),
+        );
+    let page_a = PageId::new();
+    let page_b = PageId::new();
+    worker.open_page(page_a.clone()).await.unwrap();
+    worker.open_page(page_b.clone()).await.unwrap();
+
+    // Register a child iframe under context-1.
+    bidi.emit(
+        "browsingContext.contextCreated",
+        json!({"context": "frame-a", "parent": "context-1"}),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Pre-export request on context-1 must appear in diagnostic activity (stripped)
+    // but must NOT be exported by the first network_log call.
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "context-1",
+            "request": {"request": "pre-1", "url": "https://one.test/pre?secret=token", "method": "GET"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({
+            "context": "context-1",
+            "request": {"request": "pre-1", "url": "https://one.test/pre?secret=token"},
+            "response": {"status": 200, "statusText": "Pre OK", "mimeType": "text/plain", "content": {"size": 7}}
+        }),
+    );
+    let pre_activity = wait_for_network_activity_count(&worker, &page_a, 1).await;
+    assert_eq!(pre_activity[0].url.as_deref(), Some("https://one.test/pre"));
+    assert_eq!(pre_activity[0].status, Some(200));
+
+    let events = worker_pool::events_or_default(worker.events());
+    let first = events
+        .network_log(&page_a, &types::NetworkLogCommand { clear: false })
+        .await
+        .unwrap();
+    assert!(
+        has_recording_started(&first),
+        "first network_log call must emit networkRecordingStarted: {first:?}"
+    );
+    let (first_count, first_doc) = read_har_json(&artifacts, &session, &first).await;
+    assert_eq!(
+        first_count, 0,
+        "pre-export request must not be included in first HAR"
+    );
+    assert_eq!(
+        first_doc["log"]["pages"][0]["title"],
+        "https://one.test/app"
+    );
+
+    // Post-export request on context-1 with measurable latency.
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "context-1",
+            "request": {"request": "a-1", "url": "https://one.test/api?k=1", "method": "POST"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({
+            "context": "context-1",
+            "request": {"request": "a-1", "url": "https://one.test/api?k=1"},
+            "response": {"status": 200, "statusText": "OK", "mimeType": "application/json", "content": {"size": 42}}
+        }),
+    );
+    wait_for_network_activity_count(&worker, &page_a, 2).await;
+
+    // Post-export request in child frame of context-1 belongs to page_a.
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "frame-a",
+            "request": {"request": "a-frame", "url": "https://one.test/frame?k=f", "method": "GET"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({
+            "context": "frame-a",
+            "request": {"request": "a-frame", "url": "https://one.test/frame?k=f"},
+            "response": {"status": 204, "statusText": "No Content", "mimeType": "text/plain", "content": {"size": 0}}
+        }),
+    );
+    wait_for_network_activity_count(&worker, &page_a, 3).await;
+
+    // Even after page_a started exporting, a request on page_b (before page_b
+    // calls network_log) must stay excluded, and page_b's first call must emit
+    // networkRecordingStarted.
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-pre", "url": "https://two.test/pre?secret=b", "method": "GET"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-pre", "url": "https://two.test/pre?secret=b"},
+            "response": {"status": 200, "statusText": "B Pre Secret", "mimeType": "text/plain", "content": {"size": 3}}
+        }),
+    );
+    let b_pre_activity = wait_for_network_activity_count(&worker, &page_b, 1).await;
+    assert_eq!(
+        b_pre_activity[0].url.as_deref(),
+        Some("https://two.test/pre")
+    );
+    let b_first = events
+        .network_log(&page_b, &types::NetworkLogCommand { clear: false })
+        .await
+        .unwrap();
+    assert!(
+        has_recording_started(&b_first),
+        "page_b's first network_log call must emit networkRecordingStarted: {b_first:?}"
+    );
+    let (b_first_count, b_first_doc) = read_har_json(&artifacts, &session, &b_first).await;
+    assert_eq!(
+        b_first_count, 0,
+        "page_b pre-export request must not be exported after page_a started exporting"
+    );
+    assert_eq!(
+        b_first_doc["log"]["pages"][0]["title"],
+        "https://two.test/dashboard"
+    );
+
+    // Post-export requests on context-2 (one completed, one fetchError).
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-1", "url": "https://two.test/api?k=2", "method": "GET"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    bidi.emit(
+        "network.responseCompleted",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-1", "url": "https://two.test/api?k=2"},
+            "response": {"status": 201, "statusText": "Created", "mimeType": "application/json", "content": {"size": 12}}
+        }),
+    );
+    wait_for_network_activity_count(&worker, &page_b, 2).await;
+
+    bidi.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-err", "url": "https://two.test/fail?k=3", "method": "GET"}
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    bidi.emit(
+        "network.fetchError",
+        json!({
+            "context": "context-2",
+            "request": {"request": "b-err", "url": "https://two.test/fail?k=3"},
+            "errorText": "NS_ERROR_FAILURE"
+        }),
+    );
+    wait_for_network_activity_count(&worker, &page_b, 3).await;
+
+    // Reading and clearing page_a returns only page_a's post-export entries.
+    let a_log = events
+        .network_log(&page_a, &types::NetworkLogCommand { clear: true })
+        .await
+        .unwrap();
+    assert!(
+        !has_recording_started(&a_log),
+        "subsequent network_log call must not emit networkRecordingStarted: {a_log:?}"
+    );
+    let (a_count, a_doc) = read_har_json(&artifacts, &session, &a_log).await;
+    assert_eq!(
+        a_count, 2,
+        "page_a must only receive context-1 + frame-a: {a_doc}"
+    );
+    assert_eq!(a_doc["log"]["pages"][0]["title"], "https://one.test/app");
+    let a_entries = a_doc["log"]["entries"].as_array().unwrap();
+    let api_entry = a_entries
+        .iter()
+        .find(|entry| entry["request"]["url"] == "https://one.test/api?k=1")
+        .expect("page_a API entry missing");
+    assert_eq!(api_entry["response"]["status"], 200);
+    assert_eq!(api_entry["response"]["statusText"], "OK");
+    assert_eq!(
+        api_entry["response"]["content"]["mimeType"],
+        "application/json"
+    );
+    assert_eq!(api_entry["response"]["content"]["size"], 42);
+    let elapsed = api_entry["time"].as_f64().unwrap();
+    assert!(
+        elapsed >= 10.0,
+        "expected real elapsed_ms >= 10.0, got {elapsed}"
+    );
+    assert_eq!(api_entry["timings"]["wait"].as_f64().unwrap(), elapsed);
+    assert!(
+        a_entries
+            .iter()
+            .any(|entry| entry["request"]["url"] == "https://one.test/frame?k=f"),
+        "child frame request must be attributed to page_a: {a_doc}"
+    );
+
+    // page_a is now empty.
+    let a_empty = events
+        .network_log(&page_a, &types::NetworkLogCommand { clear: false })
+        .await
+        .unwrap();
+    let (a_empty_count, _) = read_har_json(&artifacts, &session, &a_empty).await;
+    assert_eq!(a_empty_count, 0);
+
+    // page_b entries were NOT cleared by page_a's clear: true.
+    let b_log = events
+        .network_log(&page_b, &types::NetworkLogCommand { clear: true })
+        .await
+        .unwrap();
+    assert!(!has_recording_started(&b_log));
+    let (b_count, b_doc) = read_har_json(&artifacts, &session, &b_log).await;
+    assert_eq!(b_count, 2, "page_b must retain its own entries: {b_doc}");
+    assert_eq!(
+        b_doc["log"]["pages"][0]["title"],
+        "https://two.test/dashboard"
+    );
+    let b_entries = b_doc["log"]["entries"].as_array().unwrap();
+    let b_err = b_entries
+        .iter()
+        .find(|entry| entry["request"]["url"] == "https://two.test/fail?k=3")
+        .expect("page_b fetchError entry missing");
+    assert_eq!(b_err["response"]["statusText"], "NS_ERROR_FAILURE");
+    assert!(
+        b_err["time"].as_f64().unwrap() >= 5.0,
+        "fetchError must report real elapsed_ms: {b_err}"
+    );
+
+    let b_empty = events
+        .network_log(&page_b, &types::NetworkLogCommand { clear: false })
+        .await
+        .unwrap();
+    let (b_empty_count, _) = read_har_json(&artifacts, &session, &b_empty).await;
+    assert_eq!(b_empty_count, 0);
 }
