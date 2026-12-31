@@ -384,3 +384,141 @@ async fn event_stream_emits_sse_frames_with_cursor_ids() {
     assert!(text.contains("id: 2"), "{text}");
     assert!(text.contains(r#"data: {"n":2}"#), "{text}");
 }
+
+#[tokio::test]
+async fn event_stream_closes_on_mid_stream_revocation_without_emitting_buffered_or_new_events() {
+    use futures_util::StreamExt;
+
+    let authority = AuthorityStore::in_memory();
+    let admin_token = issue(&authority, 99, [Capability::AuthorityAdmin]).await;
+    let subscriber_uuid = Uuid::from_u128(42);
+    let subscriber_id = PrincipalId::from_uuid(subscriber_uuid);
+    let subscriber_token = issue(&authority, 42, [Capability::SessionRead]).await;
+    let events = EventStore::new(8);
+    // Append two events up front so the first poll pulls both into `cursor.pending`
+    // and emits only event 1, leaving event 2 buffered across revocation.
+    events
+        .append_for(
+            subscriber_id.clone(),
+            Event::new("first", json!({ "n": 1 })),
+        )
+        .await;
+    events
+        .append_for(
+            subscriber_id.clone(),
+            Event::new("buffered", json!({ "n": 2 })),
+        )
+        .await;
+    let app = app(
+        authority,
+        InterfaceConfig::default(),
+        events.clone(),
+        ArtifactCatalog::default(),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(authorized(
+            "GET",
+            "/v1/events?stream=1&after=0&limit=8",
+            &subscriber_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("first frame arrived")
+        .expect("stream is open")
+        .unwrap();
+    let first_text = std::str::from_utf8(&first).unwrap();
+    assert!(first_text.contains("event: first"), "{first_text}");
+
+    let revoke = app
+        .oneshot(authorized(
+            "DELETE",
+            &format!("/v1/principals/{subscriber_uuid}"),
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+
+    // Also append a post-revocation event to ensure neither buffered nor new events leak.
+    events
+        .append_for(subscriber_id, Event::new("post_revoke", json!({ "n": 3 })))
+        .await;
+
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("stream closed promptly after revocation");
+    assert!(
+        next.is_none(),
+        "expected closed stream after revocation, got {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn event_stream_closes_after_credential_expiry() {
+    use futures_util::StreamExt;
+
+    let authority = AuthorityStore::in_memory();
+    let subscriber_id = PrincipalId::from_uuid(Uuid::from_u128(43));
+    let subscriber_token = authority
+        .issue(
+            subscriber_id.clone(),
+            [Capability::SessionRead],
+            types::WireTimestamp::now() + Duration::from_millis(250),
+        )
+        .await
+        .unwrap()
+        .expose_once();
+    let events = EventStore::new(8);
+    events
+        .append_for(
+            subscriber_id.clone(),
+            Event::new("first", json!({ "n": 1 })),
+        )
+        .await;
+    let app = app(
+        authority,
+        InterfaceConfig::default(),
+        events.clone(),
+        ArtifactCatalog::default(),
+    );
+
+    let response = app
+        .oneshot(authorized(
+            "GET",
+            "/v1/events?stream=1&after=0&limit=8",
+            &subscriber_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("first frame arrived")
+        .expect("stream is open")
+        .unwrap();
+    assert!(std::str::from_utf8(&first)
+        .unwrap()
+        .contains("event: first"));
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    events
+        .append_for(subscriber_id, Event::new("after_expiry", json!({ "n": 2 })))
+        .await;
+
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("stream closed promptly after expiry");
+    assert!(
+        next.is_none(),
+        "expected closed stream after expiry, got {next:?}"
+    );
+}
