@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    future::Future,
+    future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    task::Poll,
     time::Duration as StdDuration,
 };
 
@@ -3099,7 +3100,7 @@ where
 async fn write_response_if<W>(
     output: &Mutex<W>,
     response: Option<Value>,
-    should_write: impl FnOnce() -> bool,
+    should_write: impl Fn() -> bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -3114,10 +3115,24 @@ where
         serde_json::to_vec(&oversized_response(&response)).map_err(io::Error::other)?
     };
     let mut output = output.lock().await;
-    if !should_write() {
+    // A pending first write leaves authorization subject to change.
+    let first_write = poll_fn(|cx| {
+        if !should_write() {
+            return Poll::Ready(Ok(None));
+        }
+        Pin::new(&mut *output)
+            .poll_write(cx, &serialized)
+            .map_ok(Some)
+    })
+    .await?;
+    let Some(written) = first_write else {
         return Ok(());
+    };
+    if written == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
     }
-    output.write_all(&serialized).await?;
+    // Once a frame has started, finish it before releasing the output lock.
+    output.write_all(&serialized[written..]).await?;
     output.write_all(b"\n").await?;
     output.flush().await
 }
@@ -3125,6 +3140,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conditional_response_drops_frame_if_first_write_loses_authorization() {
+        use std::cell::Cell;
+        use tokio::io::AsyncReadExt;
+
+        let (mut reader, mut writer) = tokio::io::duplex(1);
+        writer.write_all(b"x").await.unwrap();
+
+        let send = async {
+            let output = Mutex::new(writer);
+            let authorized = Cell::new(true);
+            let response = json!({"method": EVENT_METHOD});
+            let write = write_response_if(&output, Some(response), || authorized.get());
+            tokio::pin!(write);
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+            authorized.set(false);
+            write.await.unwrap();
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let ((), bytes) = tokio::join!(biased; send, receive);
+
+        assert_eq!(bytes, b"x", "revoked frame must write no bytes");
+    }
 
     #[test]
     fn submit_evidence_key_uses_the_observed_url_without_a_screenshot() {
