@@ -19,7 +19,7 @@ use launch::{
     SHARED_MEMORY_ON_DISK,
 };
 #[cfg(test)]
-use observers::chromium_initiator_url;
+use observers::chromium_initiator_is_extension;
 mod download;
 mod input;
 mod wait;

@@ -1692,18 +1692,17 @@ async fn close_removes_disposable_profile_but_terminate_preserves_it() {
 }
 
 #[test]
-fn chromium_initiator_url_uses_direct_url_and_ignores_stack_frame() {
+fn chromium_initiator_classifies_direct_url_and_ignores_stack_frame() {
     use chromiumoxide::cdp::browser_protocol::network::Initiator;
 
-    let direct: Initiator = serde_json::from_value(serde_json::json!({
+    let mut direct: Initiator = serde_json::from_value(serde_json::json!({
         "type": "parser",
         "url": "chrome-extension://abcdef/content.js"
     }))
     .unwrap();
-    assert_eq!(
-        super::chromium_initiator_url(&direct).as_deref(),
-        Some("chrome-extension://abcdef/content.js")
-    );
+    assert_eq!(super::chromium_initiator_is_extension(&direct), Some(true));
+    direct.url = Some("https://example.test/".to_owned());
+    assert_eq!(super::chromium_initiator_is_extension(&direct), Some(false));
 
     let from_stack: Initiator = serde_json::from_value(serde_json::json!({
         "type": "script",
@@ -1719,11 +1718,11 @@ fn chromium_initiator_url_uses_direct_url_and_ignores_stack_frame() {
         }
     }))
     .unwrap();
-    assert_eq!(super::chromium_initiator_url(&from_stack), None);
+    assert_eq!(super::chromium_initiator_is_extension(&from_stack), None);
 
     let empty: Initiator = serde_json::from_value(serde_json::json!({
         "type": "other"
     }))
     .unwrap();
-    assert_eq!(super::chromium_initiator_url(&empty), None);
+    assert_eq!(super::chromium_initiator_is_extension(&empty), None);
 }

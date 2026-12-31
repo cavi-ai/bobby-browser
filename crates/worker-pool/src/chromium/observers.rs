@@ -185,12 +185,12 @@ impl ChromiumWorker {
             let mut urls = crate::page_health::PendingRequestUrls::<RequestId>::default();
             while let Some(event) = events.next().await {
                 let event = event.as_any();
-                let (kind, message, source, initiator) =
+                let (kind, message, source, extension_initiated) =
                     if let Some(event) = event.downcast_ref::<EventRequestWillBeSent>() {
                         urls.insert(
                             event.request_id.clone(),
                             event.request.url.clone(),
-                            chromium_initiator_url(&event.initiator),
+                            chromium_initiator_is_extension(&event.initiator),
                         );
                         continue;
                     } else if let Some(event) = event.downcast_ref::<EventLoadingFinished>() {
@@ -201,24 +201,24 @@ impl ChromiumWorker {
                         if event.canceled == Some(true) {
                             continue;
                         }
-                        let (url, initiator) = match pending {
-                            Some(pending) => (Some(pending.url), pending.initiator),
-                            None => (None, None),
+                        let (url, extension_initiated) = match pending {
+                            Some(pending) => (Some(pending.url), pending.extension_initiated),
+                            None => (None, false),
                         };
                         (
                             PageHealthKind::RequestFailed,
                             event.error_text.clone(),
                             url,
-                            initiator,
+                            extension_initiated,
                         )
                     } else if let Some(event) = event.downcast_ref::<EventResponseReceived>() {
                         // A response can still fail while its body is loading.
                         if event.response.status < 400 {
                             continue;
                         }
-                        let initiator = urls
+                        let extension_initiated = urls
                             .get(&event.request_id)
-                            .and_then(|pending| pending.initiator.clone());
+                            .is_some_and(|pending| pending.extension_initiated);
                         let message = format!(
                             "HTTP {} {}",
                             event.response.status, event.response.status_text
@@ -227,7 +227,7 @@ impl ChromiumWorker {
                             PageHealthKind::HttpError,
                             message,
                             Some(event.response.url.clone()),
-                            initiator,
+                            extension_initiated,
                         )
                     } else if let Some(event) = event.downcast_ref::<EventConsoleApiCalled>() {
                         if !matches!(
@@ -256,7 +256,7 @@ impl ChromiumWorker {
                             .as_ref()
                             .and_then(|trace| trace.call_frames.first())
                             .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1));
-                        (PageHealthKind::ConsoleError, message, source, None)
+                        (PageHealthKind::ConsoleError, message, source, false)
                     } else if let Some(event) = event.downcast_ref::<EventExceptionThrown>() {
                         let details = &event.exception_details;
                         let message = details
@@ -269,17 +269,17 @@ impl ChromiumWorker {
                             .url
                             .as_ref()
                             .map(|url| format!("{url}:{}", details.line_number + 1));
-                        (PageHealthKind::Exception, message, source, None)
+                        (PageHealthKind::Exception, message, source, false)
                     } else {
                         continue;
                     };
                 let Some(logs) = logs.upgrade() else { break };
-                logs.record_with_initiator(
+                logs.record_with_extension_initiator(
                     &key,
                     kind,
                     &message,
                     source.as_deref(),
-                    initiator.as_deref(),
+                    extension_initiated,
                 );
             }
         });
@@ -328,13 +328,13 @@ impl ChromiumWorker {
     }
 }
 
-pub(super) fn chromium_initiator_url(
+pub(super) fn chromium_initiator_is_extension(
     initiator: &chromiumoxide::cdp::browser_protocol::network::Initiator,
-) -> Option<String> {
+) -> Option<bool> {
     initiator
         .url
         .as_deref()
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|url| !url.is_empty())
-        .map(str::to_owned)
+        .map(crate::page_health::is_extension_url)
 }

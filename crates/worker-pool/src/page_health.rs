@@ -19,10 +19,10 @@ const EXTENSION_SCHEMES: [&str; 3] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingRequest {
     pub(crate) url: String,
-    pub(crate) initiator: Option<String>,
+    pub(crate) extension_initiated: bool,
 }
 
-/// Bounded FIFO map of in-flight request IDs to URL and initiator metadata.
+/// Bounded FIFO map of in-flight request IDs to URLs and extension attribution.
 /// Evicts the oldest inserted entry once `cap` is reached.
 pub(crate) struct PendingRequestUrls<K> {
     cap: usize,
@@ -39,15 +39,14 @@ impl<K: Eq + Hash + Clone> PendingRequestUrls<K> {
         }
     }
 
-    pub(crate) fn insert(&mut self, key: K, url: String, initiator: Option<String>) {
+    pub(crate) fn insert(&mut self, key: K, url: String, extension_initiated: Option<bool>) {
         if self.cap == 0 {
             return;
         }
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.url = url;
-            if initiator.is_some() {
-                existing.initiator = initiator;
-            }
+            existing.extension_initiated =
+                extension_initiated.unwrap_or(existing.extension_initiated);
             return;
         }
         while self.entries.len() >= self.cap {
@@ -57,7 +56,13 @@ impl<K: Eq + Hash + Clone> PendingRequestUrls<K> {
             self.entries.remove(&oldest);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, PendingRequest { url, initiator });
+        self.entries.insert(
+            key,
+            PendingRequest {
+                url,
+                extension_initiated: extension_initiated.unwrap_or_default(),
+            },
+        );
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<&PendingRequest> {
@@ -127,21 +132,21 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 
     pub fn record(&self, key: &K, kind: PageHealthKind, message: &str, source: Option<&str>) {
-        self.record_with_initiator(key, kind, message, source, None);
+        self.record_with_extension_initiator(key, kind, message, source, false);
     }
 
-    pub fn record_with_initiator(
+    pub(crate) fn record_with_extension_initiator(
         &self,
         key: &K,
         kind: PageHealthKind,
         message: &str,
         source: Option<&str>,
-        initiator: Option<&str>,
+        extension_initiated: bool,
     ) {
         if matches!(
             kind,
             PageHealthKind::RequestFailed | PageHealthKind::HttpError
-        ) && (source.is_some_and(is_extension_url) || initiator.is_some_and(is_extension_url))
+        ) && (extension_initiated || source.is_some_and(is_extension_url))
         {
             return;
         }
@@ -217,7 +222,7 @@ impl<K: Eq + Hash + Clone> PageHealthLogs<K> {
     }
 }
 
-fn is_extension_url(url: &str) -> bool {
+pub(crate) fn is_extension_url(url: &str) -> bool {
     let trimmed = url.trim_start();
     EXTENSION_SCHEMES.iter().any(|scheme| {
         trimmed.len() >= scheme.len()
@@ -307,21 +312,16 @@ mod tests {
     #[test]
     fn pending_request_urls_update_in_place_and_keep_order_in_sync() {
         let mut urls = PendingRequestUrls::new(3);
-        urls.insert(
-            "a",
-            "https://example.test/1".to_owned(),
-            Some("chrome-extension://abc/content.js".to_owned()),
-        );
+        urls.insert("a", "https://example.test/1".to_owned(), Some(true));
         urls.insert("b", "https://example.test/2".to_owned(), None);
         urls.insert("a", "https://example.test/1b".to_owned(), None);
         assert_eq!(
             urls.get(&"a")
-                .map(|entry| (entry.url.as_str(), entry.initiator.as_deref())),
-            Some((
-                "https://example.test/1b",
-                Some("chrome-extension://abc/content.js"),
-            ))
+                .map(|entry| (entry.url.as_str(), entry.extension_initiated)),
+            Some(("https://example.test/1b", true))
         );
+        urls.insert("a", "https://example.test/1c".to_owned(), Some(false));
+        assert!(!urls.get(&"a").unwrap().extension_initiated);
         urls.insert("c", "https://example.test/3".to_owned(), None);
         urls.insert("d", "https://example.test/4".to_owned(), None);
         assert_eq!(urls.entries.len(), 3);
@@ -363,29 +363,28 @@ mod tests {
                 "CHROME-EXTENSION://uppercase/content.js",
             ),
         ] {
-            logs.record_with_initiator(
+            logs.record_with_extension_initiator(
                 &1,
                 kind,
                 "HTTP 403 Forbidden",
                 Some("https://example.test/api"),
-                Some(initiator),
+                is_extension_url(initiator),
             );
         }
         assert!(logs.read(&1, false).0.is_empty());
 
-        logs.record_with_initiator(
+        logs.record_with_extension_initiator(
             &1,
             PageHealthKind::RequestFailed,
             "net::ERR_FAILED",
             Some("https://example.test/api"),
-            Some("https://example.test/app.js"),
+            is_extension_url("https://example.test/app.js"),
         );
-        logs.record_with_initiator(
+        logs.record(
             &1,
             PageHealthKind::HttpError,
             "HTTP 500 Internal Server Error",
             Some("https://example.test/data"),
-            None,
         );
         // Existing URL-scheme filter still drops extension URLs without initiator.
         logs.record(
@@ -395,12 +394,12 @@ mod tests {
             Some("chrome-extension://abcdef/probe.js"),
         );
         // Console/exception entries from extension initiators are not filtered by network rule.
-        logs.record_with_initiator(
+        logs.record_with_extension_initiator(
             &1,
             PageHealthKind::ConsoleError,
             "extension log",
             Some("https://example.test/page"),
-            Some("chrome-extension://abcdef/content.js"),
+            true,
         );
         let (entries, _) = logs.read(&1, false);
         assert_eq!(entries.len(), 3);
