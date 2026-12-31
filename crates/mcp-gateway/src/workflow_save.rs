@@ -408,7 +408,7 @@ fn hide_secrets(
     });
 }
 
-/// Whether an absolute URL holds a password in its authority or discloses a
+/// Whether an absolute URL holds userinfo in its authority or discloses a
 /// secret in its path, query or fragment.
 fn credential_url(text: &str) -> bool {
     let Some((scheme, rest)) = text.split_once("://") else {
@@ -417,11 +417,26 @@ fn credential_url(text: &str) -> bool {
     if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let has_userinfo = if scheme.eq_ignore_ascii_case("file") {
+        false
+    } else {
+        let stripped = rest.replace(['\t', '\r', '\n'], "");
+        let special = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp"
+        );
+        let authority = if special {
+            let rest = stripped.trim_start_matches(['/', '\\']);
+            &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())]
+        } else {
+            &stripped[..stripped.find(['/', '?', '#']).unwrap_or(stripped.len())]
+        };
+        authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| !userinfo.is_empty())
+    };
     let contains_secret = worker_pool::secret_material::contains_secret_material;
-    authority
-        .rsplit_once('@')
-        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    has_userinfo
         || contains_secret(text)
         || (text.contains('%')
             && contains_secret(&percent_encoding::percent_decode_str(text).decode_utf8_lossy()))
@@ -757,6 +772,37 @@ mod tests {
                     {"id":"navigate4","tool":"navigate","args":{"url":{"$input":"url3"}}}]})
         );
         crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_url_with_username_only_authority_is_saved_as_an_input_with_no_default() {
+        let recorder = Recorder::default();
+        let ok = json!({"status":"completed","sessionId":"s1"});
+        recorder.record(
+            "workflow_start",
+            &json!({"url":"https://my-api-token@127.0.0.1:4100/join"}),
+            &ok,
+        );
+
+        let saved = build("join", None, &Map::new(), &recorded(&recorder)).unwrap();
+        let text = saved.definition.to_string();
+        assert!(!text.contains("my-api-token"), "{text}");
+        assert_eq!(
+            saved.definition,
+            json!({"name":"join",
+                "inputs":{
+                    "url":{"type":"string","description":URL_SECRET}},
+                "steps":[
+                    {"id":"navigate1","tool":"navigate","args":{"url":{"$input":"url"}}}]})
+        );
+        assert!(saved.definition["inputs"]["url"].get("default").is_none());
+        crate::workflows::parse("join", saved.definition.to_string().as_bytes()).unwrap();
+
+        assert!(credential_url("http:///demo-user@127.0.0.1/join"));
+        assert!(credential_url("http://\t/demo-user@127.0.0.1/join"));
+        assert!(credential_url("sftp://alice:demo\\word@example.test/inbox"));
+        assert!(!credential_url("http://127.0.0.1\\@alice"));
+        assert!(!credential_url("file:///team@local/report.html"));
     }
 
     #[test]
