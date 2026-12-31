@@ -4562,12 +4562,16 @@ const NOTIFY_PRINCIPAL_B: uuid::Uuid = uuid!("10000000-0000-0000-0000-0000000000
 /// holds, matching the broker's shape: one retained log shared by every
 /// principal's `Server`. Appending through that store is the same call
 /// `Server::submit_envelope` and `POST /v1/commands` make.
-async fn notify_fixture(principal: uuid::Uuid, events: EventStore) -> Server {
+async fn notify_fixture_with(
+    principal: uuid::Uuid,
+    events: EventStore,
+    capabilities: impl IntoIterator<Item = Capability>,
+) -> (AuthorityStore, Server) {
     let authority = AuthorityStore::with_capacity(1);
     let token = authority
         .issue(
             PrincipalId::from_uuid(principal),
-            [Capability::SessionRead],
+            capabilities,
             types::WireTimestamp::now() + Duration::from_hours(1),
         )
         .await
@@ -4579,7 +4583,13 @@ async fn notify_fixture(principal: uuid::Uuid, events: EventStore) -> Server {
     ));
     let server = Server::for_interface(runtime, handle, events, ArtifactResources::default());
     initialize(&server).await;
-    server
+    (authority, server)
+}
+
+async fn notify_fixture(principal: uuid::Uuid, events: EventStore) -> Server {
+    notify_fixture_with(principal, events, [Capability::SessionRead])
+        .await
+        .1
 }
 
 async fn next_notification(stream: &mut mcp_gateway::NotificationStream) -> Value {
@@ -4911,6 +4921,288 @@ async fn the_stdio_transport_writes_notifications_as_unsolicited_frames() {
         .expect("an unsolicited notification is on stdout");
     assert_eq!(notification["method"], "notifications/bobby/event");
     assert_eq!(notification["params"]["payload"]["commandId"], "c-2");
+}
+
+#[tokio::test]
+async fn the_stdio_transport_withholds_events_without_subscribe_capability() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let events = EventStore::new(64);
+    let (_, server) = notify_fixture_with(
+        NOTIFY_PRINCIPAL_A,
+        events.clone(),
+        [Capability::ArtifactRead],
+    )
+    .await;
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut reader = BufReader::new(client_read);
+
+    let driver = async {
+        client_write
+            .write_all(format!("{}\n", request(51, "ping", json!({}))).as_bytes())
+            .await
+            .expect("ping writes");
+
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("pong reads");
+        let pong: Value = serde_json::from_str(line.trim()).expect("one JSON object per line");
+        assert_eq!(pong["id"], json!(51));
+        assert!(pong["result"].is_object(), "{pong}");
+
+        events
+            .append_for(
+                PrincipalId::from_uuid(NOTIFY_PRINCIPAL_A),
+                Event::new("command.outcome", json!({"commandId": "denied-1"})),
+            )
+            .await;
+
+        let mut leak_line = String::new();
+        let leaked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            reader.read_line(&mut leak_line),
+        )
+        .await;
+        assert!(
+            leaked.is_err(),
+            "event notification must not be sent without SubscribeEvents: {leak_line}"
+        );
+
+        server.notify_tools_list_changed();
+        let mut control_line = String::new();
+        reader
+            .read_line(&mut control_line)
+            .await
+            .expect("control frame reads");
+        serde_json::from_str::<Value>(control_line.trim()).expect("one JSON object per line")
+    };
+
+    let control = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            result = server.serve(server_read, server_write) => {
+                panic!("serve returned before control frame arrived: {result:?}")
+            }
+            control = driver => control,
+        }
+    })
+    .await
+    .expect("control frame reaches stdout");
+
+    assert_eq!(control["method"], "notifications/tools/list_changed");
+}
+
+#[tokio::test]
+async fn the_stdio_transport_stops_emitting_events_after_revocation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let events = EventStore::new(64);
+    let (authority, server) = notify_fixture_with(
+        NOTIFY_PRINCIPAL_A,
+        events.clone(),
+        [Capability::SessionRead],
+    )
+    .await;
+    let principal = PrincipalId::from_uuid(NOTIFY_PRINCIPAL_A);
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut reader = BufReader::new(client_read);
+
+    let driver = async {
+        client_write
+            .write_all(format!("{}\n", request(61, "ping", json!({}))).as_bytes())
+            .await
+            .expect("ping writes");
+
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("pong reads");
+        let pong: Value = serde_json::from_str(line.trim()).expect("one JSON object per line");
+        assert_eq!(pong["id"], json!(61));
+
+        // Prove events flow before revocation.
+        events
+            .append_for(
+                principal.clone(),
+                Event::new("command.outcome", json!({"commandId": "before-revoke"})),
+            )
+            .await;
+        let mut before_line = String::new();
+        reader
+            .read_line(&mut before_line)
+            .await
+            .expect("event before revocation reads");
+        let before: Value =
+            serde_json::from_str(before_line.trim()).expect("one JSON object per line");
+        assert_eq!(before["method"], "notifications/bobby/event");
+        assert_eq!(before["params"]["payload"]["commandId"], "before-revoke");
+
+        // Revoke while `serve_connection` is blocked on the notification subscription.
+        authority.revoke(&principal).await.unwrap();
+        events
+            .append_for(
+                principal,
+                Event::new("command.outcome", json!({"commandId": "after-revoke"})),
+            )
+            .await;
+
+        let mut leak_line = String::new();
+        let leaked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            reader.read_line(&mut leak_line),
+        )
+        .await;
+        assert!(
+            leaked.is_err(),
+            "event notification must not be sent after revocation: {leak_line}"
+        );
+
+        server.notify_tools_list_changed();
+        let mut control_line = String::new();
+        reader
+            .read_line(&mut control_line)
+            .await
+            .expect("control frame reads");
+        serde_json::from_str::<Value>(control_line.trim()).expect("one JSON object per line")
+    };
+
+    let control = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            result = server.serve(server_read, server_write) => {
+                panic!("serve returned before control frame arrived: {result:?}")
+            }
+            control = driver => control,
+        }
+    })
+    .await
+    .expect("control frame reaches stdout");
+
+    assert_eq!(control["method"], "notifications/tools/list_changed");
+}
+
+#[tokio::test]
+async fn the_stdio_transport_drops_queued_event_writes_if_revoked_before_output_lock() {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    struct SharedWriterState {
+        hold_first: bool,
+        first_entered: bool,
+        waker: Option<Waker>,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct GatedWriter {
+        state: Arc<Mutex<SharedWriterState>>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut state = self.state.lock().unwrap();
+            if state.hold_first {
+                if !state.first_entered {
+                    state.first_entered = true;
+                    self.entered.notify_one();
+                }
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let events = EventStore::new(64);
+    let (authority, server) = notify_fixture_with(
+        NOTIFY_PRINCIPAL_A,
+        events.clone(),
+        [Capability::SessionRead],
+    )
+    .await;
+    let principal = PrincipalId::from_uuid(NOTIFY_PRINCIPAL_A);
+    let (mut client_write, server_read) = tokio::io::duplex(4096);
+    let state = Arc::new(Mutex::new(SharedWriterState {
+        hold_first: true,
+        first_entered: false,
+        waker: None,
+        bytes: Vec::new(),
+    }));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let writer = GatedWriter {
+        state: Arc::clone(&state),
+        entered: Arc::clone(&entered),
+    };
+
+    let server_task = tokio::spawn(async move { server.serve(server_read, writer).await });
+
+    // First response acquires `output.lock()` and stalls inside `poll_write`.
+    client_write
+        .write_all(format!("{}\n", request(71, "ping", json!({}))).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("pong write acquires output lock");
+
+    // Queue an event notification while `events_authorized()` is still true;
+    // it stalls waiting for `output.lock()`.
+    events
+        .append_for(
+            principal.clone(),
+            Event::new(
+                "command.outcome",
+                json!({"commandId": "queued-before-revoke"}),
+            ),
+        )
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Revoke before the lock is released.
+    authority.revoke(&principal).await.unwrap();
+    {
+        let mut guard = state.lock().unwrap();
+        guard.hold_first = false;
+        if let Some(waker) = guard.waker.take() {
+            waker.wake();
+        }
+    }
+
+    // Wait for the pong response and verify the queued event was dropped.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(client_write);
+    server_task.await.unwrap().unwrap();
+
+    let output = String::from_utf8(state.lock().unwrap().bytes.clone()).unwrap();
+    let frames: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .collect();
+    assert!(
+        frames.iter().any(|frame| frame["id"] == json!(71)),
+        "pong response missing: {output}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["method"] != "notifications/bobby/event"),
+        "queued event notification must not be written after revocation: {output}"
+    );
 }
 
 /// A subscription starts at the store's tail, so another principal's traffic

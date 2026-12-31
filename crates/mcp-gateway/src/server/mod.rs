@@ -26,7 +26,7 @@ use crate::catalog::{
     descriptor, legacy_observation_grant, required_capabilities, required_operation,
     tool_annotations, tool_description, tool_title,
 };
-use crate::notify::{tools_list_changed_frame, NotificationSink};
+use crate::notify::{tools_list_changed_frame, NotificationSink, EVENT_METHOD};
 use crate::protocol::{
     error, negotiate_protocol_version, success, INTERFACE_ERROR, INTERNAL_ERROR, INVALID_PARAMS,
     INVALID_REQUEST, MAX_EVENT_LIMIT, MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_REQUEST_ID_BYTES,
@@ -776,6 +776,15 @@ impl Server {
         result
     }
 
+    fn events_authorized(&self) -> bool {
+        let now = types::WireTimestamp::now();
+        self.handle.is_valid_at(now)
+            && types::InterfaceOperation::SubscribeEvents
+                .required()
+                .iter()
+                .all(|capability| self.handle.capabilities().contains(*capability))
+    }
+
     async fn serve_connection<R, W>(&self, input: R, output: W) -> io::Result<()>
     where
         R: AsyncRead + Unpin + Send,
@@ -791,6 +800,9 @@ impl Server {
             Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>,
         > = FuturesUnordered::new();
         let mut notifications = self.notifications.subscribe().await;
+        if !self.events_authorized() {
+            notifications = notifications.control_only();
+        }
         let mut notifications_open = true;
         let mut compact_tool_text = false;
         // Notification writes are queued, not awaited inline, so a client that
@@ -804,6 +816,7 @@ impl Server {
         let outstanding = Arc::new(AtomicUsize::new(0));
         let mut frame = FrameBuffer::default();
         loop {
+            notifications.set_events_open(self.events_authorized());
             tokio::select! {
                 notification = notifications.recv(),
                     if notifications_open
@@ -815,11 +828,24 @@ impl Server {
                         // sanitized to 16 KiB and a kind to 128 B, three orders
                         // of magnitude under `MAX_FRAME_BYTES`.
                         Some(notification) => {
+                            let is_event = notification.get("method").and_then(Value::as_str)
+                                == Some(EVENT_METHOD);
+                            if is_event && !self.events_authorized() {
+                                notifications.set_events_open(false);
+                                continue;
+                            }
                             let output = output.clone();
                             let outstanding = outstanding.clone();
                             outstanding.fetch_add(1, Ordering::Release);
                             pending.push(Box::pin(async move {
-                                let result = write_response(&output, Some(notification)).await;
+                                let result = if is_event {
+                                    write_response_if(&output, Some(notification), || {
+                                        self.events_authorized()
+                                    })
+                                    .await
+                                } else {
+                                    write_response(&output, Some(notification)).await
+                                };
                                 outstanding.fetch_sub(1, Ordering::Release);
                                 result
                             }));
@@ -3067,6 +3093,17 @@ async fn write_response<W>(output: &Mutex<W>, response: Option<Value>) -> io::Re
 where
     W: AsyncWrite + Unpin,
 {
+    write_response_if(output, response, || true).await
+}
+
+async fn write_response_if<W>(
+    output: &Mutex<W>,
+    response: Option<Value>,
+    should_write: impl FnOnce() -> bool,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let Some(response) = response else {
         return Ok(());
     };
@@ -3077,6 +3114,9 @@ where
         serde_json::to_vec(&oversized_response(&response)).map_err(io::Error::other)?
     };
     let mut output = output.lock().await;
+    if !should_write() {
+        return Ok(());
+    }
     output.write_all(&serialized).await?;
     output.write_all(b"\n").await?;
     output.flush().await
