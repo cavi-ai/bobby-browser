@@ -25,6 +25,7 @@ use crate::navigation_settle::{
     interactive_settle_expression, navigation_settle_expression, parse_settled, run_settle,
     ProbeStep, SettleSession, NAVIGATION_SETTLE_CAP,
 };
+use crate::page_health::PendingRequestUrls;
 use crate::pointer_hit::PointerHit;
 use crate::secret_material::{page_title_evidence, redact_secret_material};
 use crate::targeting::iframe_hop_ordinal;
@@ -45,6 +46,7 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
 };
+use chromiumoxide::cdp::browser_protocol::network::{EventLoadingFailed, RequestId};
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, EventJavascriptDialogClosed, EventJavascriptDialogOpening, FrameId,
     NavigateParams, Viewport,
@@ -70,8 +72,8 @@ use types::{
     CaptureScreenshotCommand, ClickAndWaitForDownloadCommand, ClickAndWaitForPopupCommand,
     ClickCommand, ClosePageCommand, CommandError, ControlActionCommand, ErrorCode, ErrorLayer,
     EvaluateJavaScriptCommand, Evidence, FormControlTarget, InspectCommand, ListPagesCommand,
-    NavigateCommand, OpenPageCommand, PageEvidence, PageId, ScreenshotMode, SessionId,
-    SetEmulatedMediaCommand, SetFocusEmulationCommand, TargetSpec, TypeTextCommand,
+    NavigateCommand, OpenPageCommand, PageEvidence, PageHealthKind, PageId, ScreenshotMode,
+    SessionId, SetEmulatedMediaCommand, SetFocusEmulationCommand, TargetSpec, TypeTextCommand,
     UploadFilesCommand, WaitCondition, WaitUntil, WorkerId,
 };
 use zeroize::Zeroizing;
@@ -2379,19 +2381,33 @@ impl ChromiumWorker {
         Ok(())
     }
 
+    fn request_failure(
+        urls: &mut PendingRequestUrls<RequestId>,
+        event: &EventLoadingFailed,
+    ) -> Option<(PageHealthKind, String, Option<String>)> {
+        // Without the request URL, the log cannot filter extension probes.
+        let url = urls.remove(&event.request_id)?;
+        if event.canceled == Some(true) {
+            return None;
+        }
+        Some((
+            PageHealthKind::RequestFailed,
+            event.error_text.clone(),
+            Some(url),
+        ))
+    }
+
     /// Feed this page's health record from its console, exception and network events.
     /// Console and exception events flow only while the session records page
     /// errors (see `set_runtime_events`); network problems always do.
     async fn watch_page_health(&self, page_id: &PageId, page: &Page) {
         use chromiumoxide::cdp::browser_protocol::network::{
-            EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-            EventResponseReceived, RequestId,
+            EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
         };
         use chromiumoxide::cdp::js_protocol::runtime::{
             ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown,
         };
         use chromiumoxide::MethodType;
-        use types::PageHealthKind;
 
         let Ok(mut events) = page
             .ordered_event_listener(vec![
@@ -2409,7 +2425,7 @@ impl ChromiumWorker {
         let logs = Arc::downgrade(&self.page_health);
         let key = page_id.clone();
         let task = tokio::spawn(async move {
-            let mut urls = crate::page_health::PendingRequestUrls::<RequestId>::default();
+            let mut urls = PendingRequestUrls::default();
             while let Some(event) = events.next().await {
                 let event = event.as_any();
                 let (kind, message, source) =
@@ -2420,11 +2436,10 @@ impl ChromiumWorker {
                         urls.remove(&event.request_id);
                         continue;
                     } else if let Some(event) = event.downcast_ref::<EventLoadingFailed>() {
-                        let url = urls.remove(&event.request_id);
-                        if event.canceled == Some(true) {
+                        let Some(failure) = Self::request_failure(&mut urls, event) else {
                             continue;
-                        }
-                        (PageHealthKind::RequestFailed, event.error_text.clone(), url)
+                        };
+                        failure
                     } else if let Some(event) = event.downcast_ref::<EventResponseReceived>() {
                         // A response can still fail while its body is loading.
                         if event.response.status < 400 {
@@ -6165,6 +6180,43 @@ fn compact_ax_tree_from(
 #[cfg(test)]
 mod tests {
     use super::bound_observed;
+
+    #[test]
+    fn page_health_ignores_request_failures_after_url_eviction() {
+        use super::{
+            ChromiumWorker, EventLoadingFailed, PageHealthKind, PendingRequestUrls, RequestId,
+        };
+
+        let mut urls = PendingRequestUrls::new(1);
+        urls.insert(
+            RequestId::new("extension"),
+            "chrome-extension://probe/icon.png".into(),
+        );
+        urls.insert(
+            RequestId::new("current"),
+            "https://example.test/resource".into(),
+        );
+
+        let mut event: EventLoadingFailed = serde_json::from_value(serde_json::json!({
+            "requestId": "extension",
+            "timestamp": 1.0,
+            "type": "Image",
+            "errorText": "net::ERR_FAILED",
+            "canceled": false,
+        }))
+        .unwrap();
+        assert!(ChromiumWorker::request_failure(&mut urls, &event).is_none());
+
+        event.request_id = RequestId::new("current");
+        assert_eq!(
+            ChromiumWorker::request_failure(&mut urls, &event),
+            Some((
+                PageHealthKind::RequestFailed,
+                "net::ERR_FAILED".into(),
+                Some("https://example.test/resource".into()),
+            )),
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
