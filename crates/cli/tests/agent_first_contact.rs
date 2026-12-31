@@ -246,7 +246,13 @@ fn eval_fixture_is_local_to_the_requesting_agent_in_either_startup_order() {
             "{actual}"
         );
         let missing = ordinary.request(2, "tools/call", observe);
-        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+        assert!(missing.get("error").is_none(), "{missing}");
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        let rejection = &missing["result"]["structuredContent"];
+        assert_eq!(rejection["status"], "rejected", "{missing}");
+        assert_eq!(rejection["reason"], "schemaViolation", "{missing}");
+        assert_eq!(rejection["pointer"], "/sessionId", "{missing}");
+        assert_eq!(rejection["constraint"], "required", "{missing}");
         ordinary.finish();
         eval.finish();
     }
