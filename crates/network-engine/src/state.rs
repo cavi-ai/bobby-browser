@@ -47,6 +47,6 @@ pub struct HttpStateSnapshot {
 pub struct ResponseStateDelta {
     pub cookies: Vec<HttpCookie>,
     /// Cached validators keyed by `url` for `ETag` and
-    /// `last-modified:<url>` for `Last-Modified`.
+    /// `last-modified:<url>` for `Last-Modified`. Empty values remove entries.
     pub cache_validators: BTreeMap<String, String>,
 }

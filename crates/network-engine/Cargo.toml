@@ -12,6 +12,7 @@ hex = { workspace = true }
 anyhow.workspace = true
 cookie.workspace = true
 futures-util.workspace = true
+httpdate = "1.0.3"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

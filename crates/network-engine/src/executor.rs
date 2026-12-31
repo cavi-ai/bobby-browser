@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use cookie::Cookie;
 use futures_util::StreamExt;
-use reqwest::header::{self, HeaderMap};
+use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -158,8 +158,7 @@ impl DirectHttpExecutor {
                     if let Some(etag) = snapshot
                         .cache_validators
                         .get(key)
-                        .map(|value| value.trim())
-                        .filter(|value| is_valid_etag(value))
+                        .and_then(|value| etag_header(value))
                     {
                         request = request.header(header::IF_NONE_MATCH, etag);
                         sent_conditional = true;
@@ -167,6 +166,7 @@ impl DirectHttpExecutor {
                     if let Some(last_modified) = snapshot
                         .cache_validators
                         .get(&last_modified_validator_key(key))
+                        .and_then(|value| valid_last_modified(value))
                     {
                         request = request.header(header::IF_MODIFIED_SINCE, last_modified);
                         sent_conditional = true;
@@ -179,7 +179,13 @@ impl DirectHttpExecutor {
                 bound_headers(response.headers(), self.network.max_header_bytes)?;
                 if response.status() == StatusCode::NOT_MODIFIED {
                     if sent_conditional {
-                        collect_state(response.headers(), &url, &mut state)?;
+                        collect_state(
+                            response.headers(),
+                            &url,
+                            response.status(),
+                            snapshot,
+                            &mut state,
+                        )?;
                         allow_validators = false;
                         continue;
                     }
@@ -189,7 +195,13 @@ impl DirectHttpExecutor {
                 }
                 break response;
             };
-            collect_state(response.headers(), &url, &mut state)?;
+            collect_state(
+                response.headers(),
+                &url,
+                response.status(),
+                snapshot,
+                &mut state,
+            )?;
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if hop == self.network.max_redirects {
                     return Err(transfer_error("redirect limit exceeded"));
@@ -263,14 +275,28 @@ fn validator_url_key(url: &Url) -> Option<String> {
 }
 
 fn is_valid_etag(value: &str) -> bool {
-    let trimmed = value.trim();
-    let tag = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-    tag.len() >= 2
-        && tag.starts_with('"')
-        && tag.ends_with('"')
-        && tag[1..tag.len() - 1]
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+    let value = value.trim_matches([' ', '\t']);
+    let tag = value.strip_prefix("W/").unwrap_or(value);
+    tag.strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| {
+            tag.chars()
+                .all(|ch| matches!(ch, '!' | '#'..='~' | '\u{0080}'..='\u{00ff}'))
+        })
+}
+
+fn etag_header(value: &str) -> Option<HeaderValue> {
+    let value = value.trim_matches([' ', '\t']);
+    if !is_valid_etag(value) {
+        return None;
+    }
+    let bytes: Vec<u8> = value.chars().map(|ch| ch as u8).collect();
+    HeaderValue::from_bytes(&bytes).ok()
+}
+
+fn valid_last_modified(value: &str) -> Option<&str> {
+    let value = value.trim_matches([' ', '\t']);
+    httpdate::parse_http_date(value).ok().map(|_| value)
 }
 
 fn bound_headers(headers: &HeaderMap, limit: usize) -> Result<(), CommandError> {
@@ -321,6 +347,9 @@ fn cookie_header(
     }
     let mut sent = Vec::new();
     for cookie in jar.into_values() {
+        if cookie.expires_unix.is_some_and(|expiry| expiry <= now) {
+            continue;
+        }
         if cookie.same_site.as_deref().is_some_and(|value| {
             value.eq_ignore_ascii_case("strict") || value.eq_ignore_ascii_case("lax")
         }) && (url.scheme() != top_level.scheme()
@@ -341,9 +370,7 @@ fn cookie_header(
                 "SameSite=None cookie requires Secure HTTPS",
             ));
         }
-        if cookie.expires_unix.is_some_and(|expiry| expiry <= now)
-            || (cookie.secure && url.scheme() != "https")
-        {
+        if cookie.secure && url.scheme() != "https" {
             continue;
         }
         let domain = cookie.domain.trim_start_matches('.');
@@ -389,6 +416,8 @@ fn cookie_header(
 fn collect_state(
     headers: &HeaderMap,
     url: &Url,
+    status: StatusCode,
+    snapshot: &HttpStateSnapshot,
     state: &mut ResponseStateDelta,
 ) -> Result<(), CommandError> {
     for value in headers.get_all(header::SET_COOKIE) {
@@ -418,9 +447,18 @@ fn collect_state(
             secure: cookie.secure().unwrap_or(false),
             http_only: cookie.http_only().unwrap_or(false),
             same_site: cookie.same_site().map(|v| format!("{v:?}")),
-            expires_unix: cookie
-                .expires_datetime()
-                .map(|expiry| expiry.unix_timestamp() as f64),
+            expires_unix: match cookie.max_age() {
+                Some(age) if age.is_positive() => Some(
+                    cookie::time::OffsetDateTime::now_utc()
+                        .saturating_add(age)
+                        .unix_timestamp() as f64,
+                ),
+                // Chromium requires a positive Unix timestamp.
+                Some(_) => Some(1.0),
+                None => cookie
+                    .expires_datetime()
+                    .map(|expiry| expiry.unix_timestamp() as f64),
+            },
             priority: None,
             source_scheme: Some(
                 if url.scheme() == "https" {
@@ -445,22 +483,34 @@ fn collect_state(
         state.cookies.push(response_cookie);
     }
     if let Some(safe_url) = validator_url_key(url) {
-        let mut validators = BTreeMap::new();
-        if let Some(value) = headers
-            .get(header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|value| is_valid_etag(value))
-        {
-            validators.insert(safe_url.clone(), value.to_owned());
-        }
-        if let Some(value) = headers
+        // Encode each opaque ETag byte as the corresponding Unicode code point.
+        let etag = headers.get(header::ETAG).and_then(|header| {
+            let value: String = header.as_bytes().iter().copied().map(char::from).collect();
+            let trimmed = value.trim_matches([' ', '\t']);
+            is_valid_etag(trimmed).then(|| trimmed.to_owned())
+        });
+        let last_modified = headers
             .get(header::LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
-        {
-            validators.insert(last_modified_validator_key(&safe_url), value.to_owned());
+            .and_then(valid_last_modified)
+            .map(str::to_owned);
+        let date_key = last_modified_validator_key(&safe_url);
+        let date_was_cached = snapshot.cache_validators.contains_key(&date_key);
+        let etag_was_cached = snapshot
+            .cache_validators
+            .get(&safe_url)
+            .is_some_and(|value| is_valid_etag(value));
+        let complete = status.is_success() && status != StatusCode::PARTIAL_CONTENT;
+        for (key, value, was_cached) in [
+            (date_key, last_modified, date_was_cached),
+            (safe_url, etag, etag_was_cached),
+        ] {
+            if let Some(value) = value {
+                state.cache_validators.insert(key, value);
+            } else if complete && (was_cached || state.cache_validators.contains_key(&key)) {
+                state.cache_validators.insert(key, String::new());
+            }
         }
-        state.cache_validators.extend(validators);
     }
     Ok(())
 }
@@ -978,6 +1028,122 @@ mod cache_validator_tests {
         assert_eq!(
             seen[1].1.get("cookie").map(String::as_str),
             Some("sid=rotated")
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_retry_honors_cookie_max_age_over_expires() {
+        let (url, server) = spawn_validator_server(vec![
+            (
+                "304 Not Modified",
+                vec![(
+                    "Set-Cookie",
+                    "sid=; Max-Age=0; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/",
+                )],
+                "",
+            ),
+            ("200 OK", vec![], "fresh"),
+        ])
+        .await;
+        let executor = DirectHttpExecutor::new(loopback_policy());
+        let snapshot =
+            snapshot_with_validators(&url, BTreeMap::from([(url.clone(), "\"v1\"".into())]));
+        let result = executor
+            .download(&snapshot, &command(&url))
+            .await
+            .expect("retry should return full body");
+
+        let seen = server.await.expect("server join");
+        assert_eq!(seen[1].1.get("cookie"), None);
+        let expiry = result.state.cookies[0]
+            .expires_unix
+            .expect("deletion expiry");
+        let now = cookie::time::OffsetDateTime::now_utc().unix_timestamp() as f64;
+        assert!(expiry > 0.0 && expiry < now);
+    }
+
+    #[tokio::test]
+    async fn complete_response_removes_etag_missing_after_conditional_retry() {
+        let last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let (url, server) = spawn_validator_server(vec![
+            ("304 Not Modified", vec![("ETag", "\"v1\"")], ""),
+            ("200 OK", vec![("Last-Modified", last_modified)], "fresh"),
+        ])
+        .await;
+        let executor = DirectHttpExecutor::new(loopback_policy());
+        let snapshot =
+            snapshot_with_validators(&url, BTreeMap::from([(url.clone(), "\"v1\"".into())]));
+        let result = executor
+            .download(&snapshot, &command(&url))
+            .await
+            .expect("retry should return full body");
+
+        let seen = server.await.expect("server join");
+        assert_eq!(seen[1].1.get("if-none-match"), None);
+        assert_eq!(
+            result.state.cache_validators.get(&url).map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            result
+                .state
+                .cache_validators
+                .get(&last_modified_validator_key(&url))
+                .map(String::as_str),
+            Some(last_modified)
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_last_modified_is_neither_sent_nor_stored() {
+        let (url, server) =
+            spawn_validator_server(vec![("200 OK", vec![("Last-Modified", "yesterday")], "ok")])
+                .await;
+        let key = last_modified_validator_key(&url);
+        let snapshot =
+            snapshot_with_validators(&url, BTreeMap::from([(key.clone(), "yesterday".into())]));
+        let result = DirectHttpExecutor::new(loopback_policy())
+            .download(&snapshot, &command(&url))
+            .await
+            .expect("download");
+
+        let seen = server.await.expect("server join");
+        assert_eq!(seen[0].1.get("if-modified-since"), None);
+        assert!(result
+            .state
+            .cache_validators
+            .get(&key)
+            .is_none_or(String::is_empty));
+    }
+
+    #[tokio::test]
+    async fn opaque_etag_is_replayed_with_the_same_wire_bytes() {
+        let etag = "\"café\"";
+        let (url, server) = spawn_validator_server(vec![
+            ("200 OK", vec![("ETag", etag)], "ok"),
+            ("200 OK", vec![("ETag", etag)], "ok"),
+        ])
+        .await;
+        let executor = DirectHttpExecutor::new(loopback_policy());
+        let first = executor
+            .download(
+                &snapshot_with_validators(&url, BTreeMap::new()),
+                &command(&url),
+            )
+            .await
+            .expect("first download");
+        executor
+            .download(
+                &snapshot_with_validators(&url, first.state.cache_validators),
+                &command(&url),
+            )
+            .await
+            .expect("second download");
+
+        let seen = server.await.expect("server join");
+        assert_eq!(
+            seen[1].1.get("if-none-match").map(String::as_str),
+            Some(etag)
         );
     }
 
